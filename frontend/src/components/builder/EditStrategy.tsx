@@ -6,6 +6,7 @@ import { ButtonLink } from "@/components/ui/button";
 import { Alert } from "@/components/ui/misc";
 import { ApiError, api } from "@/lib/api";
 import { errorMessage } from "@/lib/format";
+import { routes } from "@/lib/routes";
 import { cachedStrategy, rememberStrategy } from "@/lib/store";
 import type { Strategy, StrategyConfig } from "@/lib/types";
 import { StrategyBuilder } from "./StrategyBuilder";
@@ -38,7 +39,7 @@ export default function EditStrategy({ id }: { id: string }) {
   const onSave = async (name: string, config: StrategyConfig) => {
     const saved = await api.updateStrategy(id, name, config);
     rememberStrategy(saved);
-    router.push(`/strategy/${id}/results`);
+    router.push(routes.results(id));
   };
 
   if (error) {
@@ -63,7 +64,7 @@ export default function EditStrategy({ id }: { id: string }) {
       autoRun
       onSave={onSave}
       actions={
-        <ButtonLink href={`/strategy/${id}/results`} size="sm" variant="ghost" icon="arrowLeft">
+        <ButtonLink href={routes.results(id)} size="sm" variant="ghost" icon="arrowLeft">
           Results
         </ButtonLink>
       }

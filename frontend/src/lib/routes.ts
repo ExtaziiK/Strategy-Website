@@ -1,0 +1,15 @@
+// Strategy pages take the id as a query parameter, so the whole site can be served as static files
+// (GitHub Pages cannot serve a page for every possible /strategy/<id>/...).
+const q = (id: string) => encodeURIComponent(id);
+
+export const routes = {
+  results: (id: string) => `/strategy/results?id=${q(id)}`,
+  edit: (id: string) => `/strategy/edit?id=${q(id)}`,
+  duplicate: (id: string) => `/strategy/new?from=${q(id)}`,
+};
+
+/** Old-style /strategy/<id>/results|edit paths, still found in bookmarks. */
+export function legacyRoute(pathname: string): string | null {
+  const m = /\/strategy\/([0-9a-f-]{36})\/(results|edit)\/?$/i.exec(pathname);
+  return m ? routes[m[2] as "results" | "edit"](m[1]) : null;
+}

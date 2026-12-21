@@ -6,6 +6,7 @@ import { ButtonLink } from "@/components/ui/button";
 import { Alert } from "@/components/ui/misc";
 import { api } from "@/lib/api";
 import { errorMessage } from "@/lib/format";
+import { routes } from "@/lib/routes";
 import { cachedStrategy, rememberStrategy } from "@/lib/store";
 import { findTemplate } from "@/lib/templates";
 import { defaultConfig, type Strategy, type StrategyConfig } from "@/lib/types";
@@ -48,7 +49,7 @@ export default function NewStrategy() {
   const onSave = async (name: string, config: StrategyConfig) => {
     const strategy = await api.createStrategy(name, config);
     rememberStrategy(strategy);
-    router.push(`/strategy/${strategy.id}/results`);
+    router.push(routes.results(strategy.id));
   };
 
   if (fromId && !source) {

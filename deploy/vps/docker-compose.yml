@@ -1,0 +1,34 @@
+# Backtester API on the VPS, next to the self-hosted Supabase stack (/opt/supabase).
+#
+#   cd /opt/backtester && git pull && docker compose -f deploy/vps/docker-compose.yml up -d --build
+#
+# Settings live in deploy/vps/api.env (not in git): SUPABASE_URL, SUPABASE_KEY, SUPABASE_SCHEMA, ALLOWED_ORIGINS.
+# The API listens on 127.0.0.1:8010 only; Tailscale Funnel publishes it over HTTPS.
+name: backtester
+
+services:
+  api:
+    build: ../../backend
+    image: backtester-api
+    container_name: backtester-api
+    restart: unless-stopped
+    env_file: api.env
+    ports:
+      - "127.0.0.1:8010:8000"
+    networks: [supabase]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  # Supabase's network, so the API reaches its gateway at http://kong:8000 without leaving the host.
+  supabase:
+    external: true
+    name: supabase_default

@@ -2,12 +2,13 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { preloadCharts } from "@/components/charts";
-import { PageHeaderSkeleton, ResultsSkeleton } from "@/components/states";
+import { PageHeaderSkeleton, ResultsSkeleton, StrategyNotFound } from "@/components/states";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Spinner } from "@/components/ui/misc";
 import { ApiError, api } from "@/lib/api";
 import { cn, errorMessage, exchangeLabel, periodLabel, timeframeLabel } from "@/lib/format";
+import { routes } from "@/lib/routes";
 import { describeRules } from "@/lib/rules";
 import { cachedStrategy, rememberResult, rememberStrategy } from "@/lib/store";
 import type { BacktestResponse, Strategy } from "@/lib/types";
@@ -62,10 +63,10 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
         <Button size="sm" variant="ghost" icon="refresh" onClick={onRerun} disabled={running} title="Run again on the latest candles">
           Run again
         </Button>
-        <ButtonLink href={`/strategy/new?from=${id}`} size="sm" variant="secondary" icon="copy">
+        <ButtonLink href={routes.duplicate(id)} size="sm" variant="secondary" icon="copy">
           Duplicate
         </ButtonLink>
-        <ButtonLink href={`/strategy/${id}/edit`} size="sm" variant="primary" icon="edit">
+        <ButtonLink href={routes.edit(id)} size="sm" variant="primary" icon="edit">
           Edit strategy
         </ButtonLink>
       </div>
@@ -117,17 +118,7 @@ export default function StrategyResults({ id }: { id: string }) {
     setAttempt((a) => a + 1);
   };
 
-  if (error?.status === 404) {
-    return (
-      <div className="mx-auto flex max-w-md flex-col items-center py-24 text-center">
-        <h1 className="text-2xl font-semibold tracking-tight">Strategy not found</h1>
-        <p className="mt-2 text-sm text-muted">It may have been deleted.</p>
-        <ButtonLink href="/" variant="primary" icon="arrowLeft" className="mt-6">
-          Back to strategies
-        </ButtonLink>
-      </div>
-    );
-  }
+  if (error?.status === 404) return <StrategyNotFound />;
 
   const config = strategy?.config;
   return (
@@ -140,7 +131,7 @@ export default function StrategyResults({ id }: { id: string }) {
           title="The backtest failed"
           action={
             error.status === 422 ? (
-              <ButtonLink href={`/strategy/${id}/edit`} size="sm" icon="edit">
+              <ButtonLink href={routes.edit(id)} size="sm" icon="edit">
                 Open editor
               </ButtonLink>
             ) : (

@@ -1,4 +1,17 @@
+import { ButtonLink } from "./ui/button";
 import { Skeleton, Spinner } from "./ui/misc";
+
+export function StrategyNotFound() {
+  return (
+    <div className="mx-auto flex max-w-md flex-col items-center py-24 text-center">
+      <h1 className="text-2xl font-semibold tracking-tight">Strategy not found</h1>
+      <p className="mt-2 text-sm text-muted">It may have been deleted, or the link is incomplete.</p>
+      <ButtonLink href="/" variant="primary" icon="arrowLeft" className="mt-6">
+        Back to strategies
+      </ButtonLink>
+    </div>
+  );
+}
 
 export function ResultsSkeleton({ label = "Fetching candles and simulating trades…" }: { label?: string }) {
   return (

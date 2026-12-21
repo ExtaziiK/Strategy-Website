@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Badge } from "@/components/ui/misc";
 import { cn, errorMessage, formatPct, formatUsd, periodLabel, timeAgo, timeframeLabel } from "@/lib/format";
+import { routes } from "@/lib/routes";
 import { describeRules } from "@/lib/rules";
 import { EXCHANGES, type Strategy } from "@/lib/types";
 
@@ -63,7 +64,7 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
       <header className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-[15px] font-semibold">
-            <Link href={`/strategy/${id}/results`} className="rounded hover:text-white focus-visible:outline-2 focus-visible:outline-brand">
+            <Link href={routes.results(id)} className="rounded hover:text-white focus-visible:outline-2 focus-visible:outline-brand">
               {name}
             </Link>
           </h2>
@@ -116,14 +117,14 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
           </div>
         ) : (
           <>
-            <ButtonLink href={`/strategy/${id}/results`} size="sm" variant="primary" icon="play">
+            <ButtonLink href={routes.results(id)} size="sm" variant="primary" icon="play">
               {r ? "Results" : "Run backtest"}
             </ButtonLink>
-            <ButtonLink href={`/strategy/${id}/edit`} size="sm" variant="secondary" icon="edit">
+            <ButtonLink href={routes.edit(id)} size="sm" variant="secondary" icon="edit">
               Edit
             </ButtonLink>
             <div className="ml-auto flex items-center gap-0.5">
-              <ButtonLink href={`/strategy/new?from=${id}`} size="sm" variant="ghost" icon="copy" aria-label={`Duplicate ${name}`} title="Duplicate" />
+              <ButtonLink href={routes.duplicate(id)} size="sm" variant="ghost" icon="copy" aria-label={`Duplicate ${name}`} title="Duplicate" />
               <Button size="sm" variant="danger-ghost" icon="trash" aria-label={`Delete ${name}`} title="Delete" onClick={() => setConfirming(true)} />
             </div>
           </>
