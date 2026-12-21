@@ -121,6 +121,20 @@ export const TEMPLATES: Template[] = [
     },
   },
   {
+    key: "bollinger-middle-reversion",
+    name: "Bollinger middle reversion",
+    description: "Buy lower-band dips above EMA 200 and take profit at the middle band.",
+    config: {
+      ...base,
+      timeframe: "4h",
+      lookback_days: 1095,
+      buy_rules: [rule("price", "crosses_below", "bb_lower_20")],
+      sell_rules: [rule("price", "crosses_above", "bb_middle_20")],
+      filters: [rule("price", ">", "ema_200")],
+      stop_loss_pct: 6,
+    },
+  },
+  {
     key: "donchian-breakout",
     name: "Donchian breakout + volume",
     description: "Trade 20-candle breakouts confirmed by above-average volume.",
