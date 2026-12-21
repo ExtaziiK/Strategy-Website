@@ -112,6 +112,19 @@ export function isIntraday(tf: string): boolean {
 
 export function periodLabel(config: Pick<StrategyConfig, "lookback_days" | "start_date" | "end_date">): string {
   if (config.start_date) {
+    if (config.end_date) {
+      const startYear =
+        config.start_date === "2017-08-17"
+          ? 2017
+          : /^(\d{4})-01-01$/.test(config.start_date)
+            ? Number(config.start_date.slice(0, 4))
+            : NaN;
+      const endYear = /^(\d{4})-12-31$/.test(config.end_date) ? Number(config.end_date.slice(0, 4)) : NaN;
+      if (Number.isInteger(startYear) && Number.isInteger(endYear) && endYear >= startYear) {
+        if (startYear === endYear) return startYear === 2017 ? "2017 (Aug–Dec)" : String(startYear);
+        return `${startYear}–${endYear}`;
+      }
+    }
     const start = formatLongDate(config.start_date);
     return config.end_date ? `${start} – ${formatLongDate(config.end_date)}` : `Since ${start}`;
   }

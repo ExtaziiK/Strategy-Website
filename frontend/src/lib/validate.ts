@@ -54,7 +54,7 @@ export function validateDraft(draft: Draft): FormErrors {
     errors.cooldown_candles = "Cooldown must be a whole number of candles from 0 to 500.";
   }
 
-  if (draft.periodMode === "custom") {
+  if (draft.periodMode === "custom" || draft.periodMode === "years") {
     if (!c.start_date) errors.dates = "Pick a start date.";
     else if (c.start_date > todayUTC()) errors.dates = "The start date is in the future.";
     else if (c.end_date && c.end_date < c.start_date) errors.dates = "The end date is before the start date.";
