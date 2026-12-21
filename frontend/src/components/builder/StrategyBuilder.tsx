@@ -376,7 +376,7 @@ function SingleResults({ run, stale, onRun, shortcut }: { run?: Run; stale: bool
         </Alert>
       )}
       <div aria-busy={updating} className={cn("transition-opacity duration-200", updating && "pointer-events-none opacity-50")}>
-        <BacktestView data={run.data} config={run.config} name={run.name ?? "backtest"} tradesOpen={false} />
+        <BacktestView data={run.data} config={run.config} name={run.name ?? "backtest"} storageKey="builder:A" tradesOpen={false} />
       </div>
     </div>
   );

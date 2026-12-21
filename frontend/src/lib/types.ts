@@ -1,11 +1,15 @@
 export interface StrategyRule {
-  indicator: string; // price | ema | rsi | atr | macd | macd_signal | macd_hist
-  params: Record<string, number>; // { period } for ema / rsi / atr
+  indicator: string; // price | ema | sma | rsi | atr | macd* | bb_* | donchian_* | stoch_* | adx | roc | volume_ratio | drawdown | fear_greed
+  params: Record<string, number>; // { period } for the indicators that take one
   comparator: string; // > | < | crosses_above | crosses_below
-  value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, ...
+  value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, fear_greed, ...
   delta_pct: number; // offset applied to a series value, in %
 }
 
+/**
+ * Everything added after the first release is optional, so strategies saved by an older version
+ * (which simply omit those keys) still load and edit cleanly.
+ */
 export interface StrategyConfig {
   buy_rules: StrategyRule[];
   sell_rules: StrategyRule[];
@@ -19,6 +23,19 @@ export interface StrategyConfig {
   end_date: string | null;
   trailing_stop_atr: number | null;
   trailing_stop_atr_period: number;
+  /** "and" = every rule must hold, "or" = any one of them. */
+  buy_logic?: "and" | "or";
+  sell_logic?: "and" | "or";
+  /** % below the entry price. */
+  stop_loss_pct?: number | null;
+  /** % above the entry price. */
+  take_profit_pct?: number | null;
+  /** % below the high watermark since entry. */
+  trailing_stop_pct?: number | null;
+  /** Portfolio circuit breaker: liquidate and stop trading below this drawdown from peak equity. */
+  max_drawdown_pct?: number | null;
+  /** Candles to wait after closing a trade before re-entering. */
+  cooldown_candles?: number;
 }
 
 export interface StrategySummary {
@@ -39,7 +56,13 @@ export interface Strategy {
   last_result?: StrategySummary | null;
 }
 
-export type ExitReason = "sell_rule" | "trailing_stop" | "end_of_data";
+export type ExitReason =
+  | "sell_rule"
+  | "trailing_stop"
+  | "stop_loss"
+  | "take_profit"
+  | "max_drawdown"
+  | "end_of_data";
 
 export interface TradeRecord {
   entry_date: string;
@@ -67,6 +90,9 @@ export interface BacktestResult {
   sharpe_ratio: number | null;
   winning_trades: number;
   losing_trades: number;
+  /** The max-drawdown circuit breaker liquidated the position and stopped the run. */
+  halted_by_drawdown?: boolean;
+  drawdown_halt_date?: string | null;
   trades: TradeRecord[];
 }
 
@@ -83,12 +109,14 @@ export interface Candles {
 export interface BacktestResponse {
   result: BacktestResult;
   candles: Candles;
-  /** ema_N, rsi_N, atr_N, macd, macd_signal, macd_hist; aligned with candles.time. */
+  /** ema_N, sma_N, rsi_N, bb_upper_N, stoch_k_N, adx_N, macd, fear_greed, …; aligned with candles.time. */
   indicators: Record<string, (number | null)[]>;
   /** Mark-to-market equity at each candle close. */
   equity: number[];
-  /** Trailing stop level while in a position (only when the stop is enabled). */
+  /** Exit levels while in a position; each is only present when that exit is enabled. */
   trailing_stop?: (number | null)[];
+  stop_loss?: (number | null)[];
+  take_profit?: (number | null)[];
 }
 
 export const EXCHANGES = [
@@ -134,5 +162,12 @@ export function defaultConfig(): StrategyConfig {
     end_date: null,
     trailing_stop_atr: null,
     trailing_stop_atr_period: 14,
+    buy_logic: "and",
+    sell_logic: "and",
+    stop_loss_pct: null,
+    take_profit_pct: null,
+    trailing_stop_pct: null,
+    max_drawdown_pct: null,
+    cooldown_candles: 0,
   };
 }

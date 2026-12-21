@@ -49,7 +49,7 @@ export function Select({
   ...props
 }: Omit<SelectHTMLAttributes<HTMLSelectElement>, "size"> & { size?: "sm" | "md" }) {
   return (
-    <select className={cn(CONTROL, size === "sm" ? CONTROL_SM : CONTROL_MD, size === "sm" ? "pl-2.5" : "pl-3", fill(className), "select-chevron cursor-pointer appearance-none", className)} {...props}>
+    <select className={cn(CONTROL, size === "sm" ? CONTROL_SM : CONTROL_MD, size === "sm" ? "pl-2.5" : "pl-3", fill(className), "select-chevron cursor-pointer appearance-none truncate", className)} {...props}>
       {children}
     </select>
   );

@@ -8,7 +8,7 @@ from fastapi.responses import ORJSONResponse
 
 from app.config import settings
 from app.routers import backtest, strategies
-from app.services import data_fetcher
+from app.services import data_fetcher, sentiment_fetcher
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -17,6 +17,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 async def lifespan(_app: FastAPI):
     yield
     data_fetcher.close()
+    sentiment_fetcher.close()
 
 
 app = FastAPI(title="BTC Backtester API", default_response_class=ORJSONResponse, lifespan=lifespan)

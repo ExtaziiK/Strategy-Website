@@ -11,9 +11,33 @@ from collections.abc import Iterable
 import numpy as np
 import pandas as pd
 
+from app.services.sentiment_fetcher import get_fear_greed_series
+
 MACD_COLUMNS = ("macd", "macd_signal", "macd_hist")
-DEFAULT_PERIODS = {"ema": 20, "rsi": 14, "atr": 14}
-_PERIOD_REF_RE = re.compile(r"^(ema|rsi|atr)_(\d+)$")
+SENTIMENT_COLUMNS = ("fear_greed",)
+PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS  # indicators without a period suffix
+
+DEFAULT_PERIODS = {
+    "ema": 20,
+    "sma": 50,
+    "rsi": 14,
+    "atr": 14,
+    "bb_upper": 20,
+    "bb_middle": 20,
+    "bb_lower": 20,
+    "donchian_high": 20,
+    "donchian_low": 20,
+    "stoch_k": 14,
+    "stoch_d": 14,
+    "adx": 14,
+    "roc": 14,
+    "volume_ratio": 20,
+    "drawdown": 90,
+}
+# Longest name first so the alternation never settles for a shorter prefix.
+_PERIOD_REF_RE = re.compile(
+    r"^(" + "|".join(sorted(DEFAULT_PERIODS, key=lambda k: (-len(k), k))) + r")_(\d+)$"
+)
 
 
 # ── Column naming ────────────────────────────────────────────────────────────
@@ -25,7 +49,7 @@ def indicator_column(indicator: str, params: dict | None) -> str | None:
         return "close"
     if ind in DEFAULT_PERIODS:
         return f"{ind}_{int((params or {}).get('period', DEFAULT_PERIODS[ind]))}"
-    if ind in MACD_COLUMNS:
+    if ind in PLAIN_COLUMNS:
         return ind
     return None
 
@@ -37,7 +61,7 @@ def value_column(value) -> str | None:
     ref = value.strip().lower()
     if ref == "price":
         return "close"
-    if ref in MACD_COLUMNS or _PERIOD_REF_RE.match(ref):
+    if ref in PLAIN_COLUMNS or _PERIOD_REF_RE.match(ref):
         return ref
     return None
 
@@ -107,17 +131,155 @@ def add_macd(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def add_sma(df: pd.DataFrame, period: int = 50) -> pd.DataFrame:
+    """Add an ``sma_{period}`` column."""
+    df[f"sma_{period}"] = df["close"].rolling(period, min_periods=1).mean()
+    return df
+
+
+def add_bollinger_bands(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``bb_middle_{period}`` plus the two bands at +/- 2 population standard deviations."""
+    middle = df["close"].rolling(period, min_periods=1).mean()
+    std = df["close"].rolling(period, min_periods=1).std(ddof=0).fillna(0.0)
+    df[f"bb_middle_{period}"] = middle
+    df[f"bb_upper_{period}"] = middle + 2.0 * std
+    df[f"bb_lower_{period}"] = middle - 2.0 * std
+    return df
+
+
+def add_donchian(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``donchian_high_{period}`` / ``donchian_low_{period}`` from the *prior* bars.
+
+    The channel is shifted by one candle, so "price crosses above the channel high" compares
+    the current candle against a level that was already known when it opened.
+    """
+    df[f"donchian_high_{period}"] = (
+        df["high"].shift(1).rolling(period, min_periods=1).max().fillna(df["high"])
+    )
+    df[f"donchian_low_{period}"] = (
+        df["low"].shift(1).rolling(period, min_periods=1).min().fillna(df["low"])
+    )
+    return df
+
+
+def add_stochastic(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add ``stoch_k_{period}`` (%K) and ``stoch_d_{period}`` (its 3-candle average)."""
+    low_n = df["low"].rolling(period, min_periods=1).min()
+    high_n = df["high"].rolling(period, min_periods=1).max()
+    span = high_n - low_n
+    # A flat range has no position to report: 50 is the neutral middle.
+    k = np.where(span > 0, (df["close"] - low_n) / span.where(span > 0, 1.0) * 100.0, 50.0)
+    df[f"stoch_k_{period}"] = k
+    df[f"stoch_d_{period}"] = pd.Series(k, index=df.index).rolling(3, min_periods=1).mean()
+    return df
+
+
+def add_adx(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add an ``adx_{period}`` column (Wilder's ADX, 0-100, 0 on flat or too-short series)."""
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    n = len(close)
+    adx = np.zeros(n)
+    if n > 1:
+        up, down = np.diff(high), -np.diff(low)
+        plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+        minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+        true_range = np.maximum.reduce([
+            high[1:] - low[1:],
+            np.abs(high[1:] - close[:-1]),
+            np.abs(low[1:] - close[:-1]),
+        ])
+        def smooth(x: np.ndarray) -> np.ndarray:
+            return pd.Series(x).ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean().to_numpy()
+
+        atr, plus, minus = smooth(true_range), smooth(plus_dm), smooth(minus_dm)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            plus_di = np.where(atr > 0, plus / np.where(atr > 0, atr, 1.0) * 100.0, 0.0)
+            minus_di = np.where(atr > 0, minus / np.where(atr > 0, atr, 1.0) * 100.0, 0.0)
+            total = plus_di + minus_di
+            dx = np.where(total > 0, np.abs(plus_di - minus_di) / np.where(total > 0, total, 1.0) * 100.0, 0.0)
+        adx[1:] = smooth(dx)
+    df[f"adx_{period}"] = np.clip(adx, 0.0, 100.0)
+    return df
+
+
+def add_roc(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add a ``roc_{period}`` column: % change over ``period`` candles (NaN until it is defined)."""
+    close = df["close"].to_numpy(dtype=np.float64)
+    n = len(close)
+    roc = np.full(n, np.nan)
+    if n > period:
+        past = close[:-period]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            roc[period:] = np.where(past != 0, (close[period:] / np.where(past != 0, past, 1.0) - 1.0) * 100.0,
+                                    np.nan)
+    df[f"roc_{period}"] = roc
+    return df
+
+
+def add_volume_ratio(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add a ``volume_ratio_{period}`` column: volume over its rolling average (1.0 = average)."""
+    avg = df["volume"].rolling(period, min_periods=1).mean()
+    df[f"volume_ratio_{period}"] = np.where(avg > 0, df["volume"] / avg.where(avg > 0, 1.0), 1.0)
+    return df
+
+
+def add_drawdown(df: pd.DataFrame, period: int = 90) -> pd.DataFrame:
+    """Add a ``drawdown_{period}`` column: % below the highest high of the last ``period`` candles.
+
+    0 means the price is at that high, 25 means it is 25% below it.
+    """
+    rolling_high = df["high"].rolling(period, min_periods=1).max()
+    df[f"drawdown_{period}"] = np.where(
+        rolling_high > 0,
+        np.maximum(0.0, (rolling_high - df["close"]) / rolling_high.where(rolling_high > 0, 1.0) * 100.0),
+        0.0,
+    )
+    return df
+
+
+def add_fear_greed(df: pd.DataFrame) -> pd.DataFrame:
+    """Add a ``fear_greed`` column with the Crypto Fear & Greed Index for each candle."""
+    if "fear_greed" not in df.columns:
+        df["fear_greed"] = get_fear_greed_series(df["timestamp"])
+    return df
+
+
+# Every period indicator's column name -> the function that adds it. Functions that produce
+# several columns at once (Bollinger, Donchian, stochastic) appear under each of them.
+_ADDERS = {
+    "ema": add_ema,
+    "sma": add_sma,
+    "rsi": add_rsi,
+    "atr": add_atr,
+    "bb_upper": add_bollinger_bands,
+    "bb_middle": add_bollinger_bands,
+    "bb_lower": add_bollinger_bands,
+    "donchian_high": add_donchian,
+    "donchian_low": add_donchian,
+    "stoch_k": add_stochastic,
+    "stoch_d": add_stochastic,
+    "adx": add_adx,
+    "roc": add_roc,
+    "volume_ratio": add_volume_ratio,
+    "drawdown": add_drawdown,
+}
+
+
 def ensure_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
     """Compute the indicator behind ``col`` if it is not there yet."""
     if col in df.columns:
         return df
     if col in MACD_COLUMNS:
         return add_macd(df)
+    if col == "fear_greed":
+        return add_fear_greed(df)
     match = _PERIOD_REF_RE.match(col)
     if not match:
         raise ValueError(f"Unknown indicator column '{col}'")
     name, period = match.group(1), int(match.group(2))
-    return {"ema": add_ema, "rsi": add_rsi, "atr": add_atr}[name](df, period)
+    return _ADDERS[name](df, period)
 
 
 def compute_indicators(df: pd.DataFrame, rules: Iterable, extra_columns: Iterable[str] = ()) -> pd.DataFrame:

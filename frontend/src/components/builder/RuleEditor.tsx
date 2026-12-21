@@ -4,9 +4,10 @@ import { Select } from "@/components/ui/field";
 import { NumberInput } from "@/components/ui/number-input";
 import { cn } from "@/lib/format";
 import {
+  BOUNDED_INDICATORS,
   COMPARATORS,
   DEFAULT_PERIODS,
-  INDICATORS,
+  INDICATOR_GROUPS,
   MAX_PERIOD,
   PERIOD_INDICATORS,
   buildValue,
@@ -14,12 +15,37 @@ import {
   defaultValue,
   describeRule,
   parseValue,
+  seriesLabel,
   valueKindsFor,
   type DraftRule,
   type ValueKind,
 } from "@/lib/rules";
 
-const valueStep = (indicator: string) => (indicator === "rsi" ? 1 : indicator === "price" || indicator === "ema" ? 100 : indicator === "atr" ? 10 : 0.5);
+/** Price-like indicators move in hundreds of dollars; oscillators in points. */
+const STEPS: Record<string, number> = {
+  price: 100,
+  ema: 100,
+  sma: 100,
+  bb_upper: 100,
+  bb_middle: 100,
+  bb_lower: 100,
+  donchian_high: 100,
+  donchian_low: 100,
+  atr: 10,
+  volume_ratio: 0.1,
+  roc: 0.5,
+  macd: 0.5,
+  macd_signal: 0.5,
+  macd_hist: 0.5,
+};
+
+const SUFFIXES: Record<string, string> = { roc: "%", drawdown: "%", volume_ratio: "×" };
+
+/** A one-line reminder of how to read the less obvious indicators. */
+const HINTS: Record<string, string> = {
+  fear_greed: "0–24 Extreme Fear · 25–44 Fear · 45–55 Neutral · 56–74 Greed · 75–100 Extreme Greed",
+  drawdown: "% below the N-candle rolling high; 0 = at high",
+};
 
 export function RuleEditor({
   rule,
@@ -35,6 +61,8 @@ export function RuleEditor({
   const value = parseValue(rule.value);
   const hasPeriod = PERIOD_INDICATORS.has(rule.indicator);
   const isSeries = value.kind !== "number";
+  const bounded = BOUNDED_INDICATORS.has(rule.indicator);
+  const hint = HINTS[rule.indicator];
 
   const setKind = (kind: ValueKind) =>
     onChange({
@@ -53,16 +81,20 @@ export function RuleEditor({
           onChange={(e) => onChange({ ...changeIndicator(rule, e.target.value), id: rule.id })}
           className="flex-[1.1]"
         >
-          {INDICATORS.map((ind) => (
-            <option key={ind.value} value={ind.value}>
-              {ind.label}
-            </option>
+          {INDICATOR_GROUPS.map((group) => (
+            <optgroup key={group.label} label={group.label}>
+              {group.options.map((ind) => (
+                <option key={ind.value} value={ind.value}>
+                  {ind.label}
+                </option>
+              ))}
+            </optgroup>
           ))}
         </Select>
         {hasPeriod && (
           <NumberInput
             size="sm"
-            aria-label={`${rule.indicator.toUpperCase()} period`}
+            aria-label={`${seriesLabel(rule.indicator)} period`}
             title="Period"
             integer
             min={1}
@@ -100,9 +132,10 @@ export function RuleEditor({
             size="sm"
             aria-label="Value"
             value={value.number}
-            step={valueStep(rule.indicator)}
-            min={rule.indicator === "rsi" ? 0 : -Infinity}
-            max={rule.indicator === "rsi" ? 100 : Infinity}
+            step={STEPS[rule.indicator] ?? 1}
+            min={bounded ? 0 : rule.indicator === "volume_ratio" ? 0 : -Infinity}
+            max={bounded ? 100 : Infinity}
+            suffix={SUFFIXES[rule.indicator]}
             onChange={(n) => onChange({ ...rule, value: n })}
             className="w-[5.5rem] shrink-0"
           />
@@ -110,7 +143,7 @@ export function RuleEditor({
         {PERIOD_INDICATORS.has(value.kind) && (
           <NumberInput
             size="sm"
-            aria-label={`${value.kind.toUpperCase()} period to compare with`}
+            aria-label={`${seriesLabel(value.kind)} period to compare with`}
             title="Period"
             integer
             min={1}
@@ -136,6 +169,7 @@ export function RuleEditor({
           />
         )}
       </div>
+      {hint && !error && <p className="mt-1.5 truncate text-[11px] leading-4 text-faint" title={hint}>{hint}</p>}
       {error && <p className="mt-1.5 text-xs text-down">{error}</p>}
     </div>
   );

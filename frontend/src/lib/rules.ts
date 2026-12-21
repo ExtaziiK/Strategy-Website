@@ -1,15 +1,60 @@
 import { formatNumber, splitTimeframe } from "./format";
 import type { StrategyConfig, StrategyRule } from "./types";
 
-export const INDICATORS = [
-  { value: "price", label: "Price" },
-  { value: "ema", label: "EMA" },
-  { value: "rsi", label: "RSI" },
-  { value: "atr", label: "ATR" },
-  { value: "macd", label: "MACD" },
-  { value: "macd_signal", label: "MACD signal" },
-  { value: "macd_hist", label: "MACD hist" },
-] as const;
+export interface IndicatorOption {
+  value: string;
+  label: string;
+}
+
+export interface IndicatorGroup {
+  label: string;
+  options: IndicatorOption[];
+}
+
+/** Grouped for the rule editor's <optgroup>s; must stay in sync with models.INDICATORS. */
+export const INDICATOR_GROUPS: IndicatorGroup[] = [
+  {
+    label: "Price & Trend",
+    options: [
+      { value: "price", label: "Price" },
+      { value: "ema", label: "EMA" },
+      { value: "sma", label: "SMA" },
+      { value: "bb_upper", label: "Bollinger Upper" },
+      { value: "bb_middle", label: "Bollinger Middle" },
+      { value: "bb_lower", label: "Bollinger Lower" },
+      { value: "donchian_high", label: "Donchian High" },
+      { value: "donchian_low", label: "Donchian Low" },
+    ],
+  },
+  {
+    label: "Momentum & Oscillators",
+    options: [
+      { value: "rsi", label: "RSI" },
+      { value: "macd", label: "MACD" },
+      { value: "macd_signal", label: "MACD signal" },
+      { value: "macd_hist", label: "MACD hist" },
+      { value: "stoch_k", label: "Stochastic %K" },
+      { value: "stoch_d", label: "Stochastic %D" },
+      { value: "roc", label: "Rate of Change %" },
+    ],
+  },
+  {
+    label: "Volatility, Trend & Volume",
+    options: [
+      { value: "atr", label: "ATR" },
+      { value: "adx", label: "ADX" },
+      { value: "volume_ratio", label: "Volume Ratio" },
+      { value: "drawdown", label: "Drawdown from High %" },
+    ],
+  },
+  {
+    label: "Sentiment",
+    options: [{ value: "fear_greed", label: "Fear & Greed Index" }],
+  },
+];
+
+/** The same indicators as a flat list. */
+export const INDICATORS: readonly IndicatorOption[] = INDICATOR_GROUPS.flatMap((group) => group.options);
 
 export const COMPARATORS = [
   { value: ">", label: "is above" },
@@ -18,37 +63,135 @@ export const COMPARATORS = [
   { value: "crosses_below", label: "crosses below" },
 ] as const;
 
-export const PERIOD_INDICATORS: ReadonlySet<string> = new Set(["ema", "rsi", "atr"]);
-export const DEFAULT_PERIODS: Record<string, number> = { ema: 20, rsi: 14, atr: 14 };
+/** indicator -> default period. Must stay in sync with models.PERIOD_INDICATORS. */
+export const DEFAULT_PERIODS: Record<string, number> = {
+  ema: 20,
+  sma: 50,
+  rsi: 14,
+  atr: 14,
+  bb_upper: 20,
+  bb_middle: 20,
+  bb_lower: 20,
+  donchian_high: 20,
+  donchian_low: 20,
+  stoch_k: 14,
+  stoch_d: 14,
+  adx: 14,
+  roc: 14,
+  volume_ratio: 20,
+  drawdown: 90,
+};
+
+export const PERIOD_INDICATORS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_PERIODS));
 export const MAX_PERIOD = 1000;
 
-export type ValueKind = "number" | "price" | "ema" | "rsi" | "atr" | "macd" | "macd_signal" | "macd_hist";
+/** Indicators whose natural range is 0–100, so number inputs can be clamped. */
+export const BOUNDED_INDICATORS: ReadonlySet<string> = new Set([
+  "rsi",
+  "stoch_k",
+  "stoch_d",
+  "adx",
+  "fear_greed",
+  "drawdown",
+]);
+
+export type ValueKind =
+  | "number"
+  | "price"
+  | "ema"
+  | "sma"
+  | "bb_upper"
+  | "bb_middle"
+  | "bb_lower"
+  | "donchian_high"
+  | "donchian_low"
+  | "rsi"
+  | "stoch_k"
+  | "stoch_d"
+  | "macd"
+  | "macd_signal"
+  | "macd_hist"
+  | "atr"
+  | "adx"
+  | "roc"
+  | "volume_ratio"
+  | "drawdown"
+  | "fear_greed";
 
 const KIND_LABELS: Record<ValueKind, string> = {
   number: "Number",
   price: "Price",
   ema: "EMA",
+  sma: "SMA",
+  bb_upper: "Bollinger Upper",
+  bb_middle: "Bollinger Middle",
+  bb_lower: "Bollinger Lower",
+  donchian_high: "Donchian High",
+  donchian_low: "Donchian Low",
   rsi: "RSI",
-  atr: "ATR",
+  stoch_k: "Stochastic %K",
+  stoch_d: "Stochastic %D",
   macd: "MACD",
   macd_signal: "MACD signal",
   macd_hist: "MACD hist",
+  atr: "ATR",
+  adx: "ADX",
+  roc: "Rate of Change %",
+  volume_ratio: "Volume Ratio",
+  drawdown: "Drawdown from High %",
+  fear_greed: "Fear & Greed Index",
 };
 
-type Family = "price" | "rsi" | "atr" | "macd";
+type Family =
+  | "price"
+  | "rsi"
+  | "stoch"
+  | "macd"
+  | "atr"
+  | "adx"
+  | "roc"
+  | "volume_ratio"
+  | "drawdown"
+  | "fear_greed";
+
+const FAMILIES: Record<string, Family> = {
+  price: "price",
+  ema: "price",
+  sma: "price",
+  bb_upper: "price",
+  bb_middle: "price",
+  bb_lower: "price",
+  donchian_high: "price",
+  donchian_low: "price",
+  rsi: "rsi",
+  stoch_k: "stoch",
+  stoch_d: "stoch",
+  macd: "macd",
+  macd_signal: "macd",
+  macd_hist: "macd",
+  atr: "atr",
+  adx: "adx",
+  roc: "roc",
+  volume_ratio: "volume_ratio",
+  drawdown: "drawdown",
+  fear_greed: "fear_greed",
+};
 
 function family(indicator: string): Family {
-  if (indicator === "price" || indicator === "ema") return "price";
-  if (indicator === "rsi") return "rsi";
-  if (indicator === "atr") return "atr";
-  return "macd";
+  return FAMILIES[indicator] ?? "price";
 }
 
 const FAMILY_KINDS: Record<Family, ValueKind[]> = {
-  price: ["number", "price", "ema"],
+  price: ["number", "price", "ema", "sma", "bb_upper", "bb_middle", "bb_lower", "donchian_high", "donchian_low"],
   rsi: ["number", "rsi"],
-  atr: ["number", "atr"],
+  stoch: ["number", "stoch_k", "stoch_d"],
   macd: ["number", "macd", "macd_signal", "macd_hist"],
+  atr: ["number", "atr"],
+  adx: ["number", "adx"],
+  roc: ["number", "roc"],
+  volume_ratio: ["number", "volume_ratio"],
+  drawdown: ["number", "drawdown"],
+  fear_greed: ["number"],
 };
 
 /** Comparison targets that make sense for an indicator (plus the current one, if unusual). */
@@ -57,6 +200,11 @@ export function valueKindsFor(indicator: string, current: ValueKind): { value: V
   if (!kinds.includes(current)) kinds.push(current);
   return kinds.map((k) => ({ value: k, label: KIND_LABELS[k] }));
 }
+
+// Longest alternative first, so "bb_upper_20" never matches a shorter prefix (same as the backend).
+const PERIOD_PATTERN = [...PERIOD_INDICATORS].sort((a, b) => b.length - a.length || a.localeCompare(b)).join("|");
+const PERIOD_RE = new RegExp(`^(${PERIOD_PATTERN})_(\\d+)$`);
+const PLAIN_SERIES: ReadonlySet<string> = new Set(["price", "macd", "macd_signal", "macd_hist", "fear_greed"]);
 
 export interface ParsedValue {
   kind: ValueKind;
@@ -69,11 +217,9 @@ export function parseValue(value: number | string): ParsedValue {
   const text = value.trim().toLowerCase();
   const asNumber = Number(text);
   if (text !== "" && Number.isFinite(asNumber)) return { kind: "number", period: 0, number: asNumber };
-  const match = /^(ema|rsi|atr)_(\d+)$/.exec(text);
+  const match = PERIOD_RE.exec(text);
   if (match) return { kind: match[1] as ValueKind, period: Number(match[2]), number: 0 };
-  if (text === "price" || text === "macd" || text === "macd_signal" || text === "macd_hist") {
-    return { kind: text, period: 0, number: 0 };
-  }
+  if (PLAIN_SERIES.has(text)) return { kind: text as ValueKind, period: 0, number: 0 };
   return { kind: "number", period: 0, number: 0 };
 }
 
@@ -83,42 +229,78 @@ export function buildValue(kind: ValueKind, period: number, number: number): num
   return kind;
 }
 
-/** A sensible comparison value when switching a rule to `kind`. */
-export function defaultValue(indicator: string, kind: ValueKind): number | string {
-  switch (kind) {
-    case "number":
-      if (indicator === "rsi") return 50;
-      if (indicator === "atr") return 500;
-      if (family(indicator) === "macd") return 0;
-      return 50_000;
-    case "ema":
-      return "ema_50";
+/** A slower period reads better as a comparison target than the indicator's own default. */
+const COMPARE_PERIODS: Record<string, number> = { ema: 50, sma: 200 };
+
+const comparePeriod = (kind: string) => COMPARE_PERIODS[kind] ?? DEFAULT_PERIODS[kind] ?? 14;
+
+/** A sensible threshold when comparing `indicator` with a plain number. */
+function defaultThreshold(indicator: string): number {
+  switch (family(indicator)) {
     case "rsi":
-      return "rsi_14";
+      return 50;
+    case "stoch":
+      return 20;
+    case "adx":
+      return 25;
+    case "roc":
+      return 0;
+    case "volume_ratio":
+      return 1.5;
+    case "drawdown":
+      return 20;
+    case "fear_greed":
+      return 25;
     case "atr":
-      return "atr_14";
+      return 500;
+    case "macd":
+      return 0;
     default:
-      return kind;
+      return 50_000;
   }
 }
 
+/** A sensible comparison value when switching a rule to `kind`. */
+export function defaultValue(indicator: string, kind: ValueKind): number | string {
+  if (kind === "number") return defaultThreshold(indicator);
+  if (PERIOD_INDICATORS.has(kind)) return `${kind}_${comparePeriod(kind)}`;
+  return kind;
+}
+
+/**
+ * The condition each indicator starts with: the way it is most often used.
+ * Band rules read from the band's side ("Bollinger Lower > Price" = price under the lower band),
+ * because the band is the left-hand side of the rule.
+ */
+const DEFAULT_RULES: Record<string, [comparator: string, value: number | string]> = {
+  price: ["crosses_above", "ema_50"],
+  ema: ["crosses_above", "ema_50"],
+  sma: ["crosses_above", "sma_200"],
+  bb_upper: ["<", "price"],
+  bb_middle: ["<", "price"],
+  bb_lower: [">", "price"],
+  donchian_high: ["<", "price"],
+  donchian_low: [">", "price"],
+  rsi: ["<", 30],
+  macd: ["crosses_above", "macd_signal"],
+  macd_signal: ["crosses_below", "macd"],
+  macd_hist: ["crosses_above", 0],
+  stoch_k: ["<", 20],
+  stoch_d: ["<", 20],
+  roc: [">", 0],
+  atr: [">", 500],
+  adx: [">", 25],
+  volume_ratio: [">", 1.5],
+  drawdown: [">", 20],
+  fear_greed: ["<", 25],
+};
+
 export function defaultRule(indicator = "rsi"): StrategyRule {
-  switch (indicator) {
-    case "price":
-      return { indicator, params: {}, comparator: "crosses_above", value: "ema_50", delta_pct: 0 };
-    case "ema":
-      return { indicator, params: { period: 20 }, comparator: "crosses_above", value: "ema_50", delta_pct: 0 };
-    case "atr":
-      return { indicator, params: { period: 14 }, comparator: ">", value: 500, delta_pct: 0 };
-    case "macd":
-      return { indicator, params: {}, comparator: "crosses_above", value: "macd_signal", delta_pct: 0 };
-    case "macd_signal":
-      return { indicator, params: {}, comparator: "crosses_below", value: "macd", delta_pct: 0 };
-    case "macd_hist":
-      return { indicator, params: {}, comparator: "crosses_above", value: 0, delta_pct: 0 };
-    default:
-      return { indicator: "rsi", params: { period: 14 }, comparator: "<", value: 30, delta_pct: 0 };
-  }
+  const preset = DEFAULT_RULES[indicator];
+  if (!preset) return { indicator: "rsi", params: { period: 14 }, comparator: "<", value: 30, delta_pct: 0 };
+  const period = DEFAULT_PERIODS[indicator];
+  const [comparator, value] = preset;
+  return { indicator, params: period ? { period } : {}, comparator, value, delta_pct: 0 };
 }
 
 /** Switch the indicator, keeping the rest of the rule when it still makes sense. */
@@ -130,14 +312,28 @@ export function changeIndicator(rule: StrategyRule, indicator: string): Strategy
   return { ...rule, indicator, params };
 }
 
+/** Compact names used in rule descriptions and chart legends. */
 const SERIES_LABELS: Record<string, string> = {
   price: "Price",
   ema: "EMA",
+  sma: "SMA",
+  bb_upper: "Bollinger Upper",
+  bb_middle: "Bollinger Middle",
+  bb_lower: "Bollinger Lower",
+  donchian_high: "Donchian High",
+  donchian_low: "Donchian Low",
   rsi: "RSI",
-  atr: "ATR",
+  stoch_k: "Stoch %K",
+  stoch_d: "Stoch %D",
   macd: "MACD",
   macd_signal: "MACD signal",
   macd_hist: "MACD hist",
+  atr: "ATR",
+  adx: "ADX",
+  roc: "ROC",
+  volume_ratio: "Volume Ratio",
+  drawdown: "Drawdown",
+  fear_greed: "Fear & Greed",
 };
 
 export function indicatorLabel(indicator: string, params?: Record<string, number>): string {
@@ -146,11 +342,20 @@ export function indicatorLabel(indicator: string, params?: Record<string, number
   return `${base}(${params?.period ?? DEFAULT_PERIODS[indicator]})`;
 }
 
-/** "ema_50" -> "EMA 50", "macd_signal" -> "MACD signal". */
+/** "ema_50" -> "EMA 50", "bb_upper_20" -> "Bollinger Upper 20", "macd_signal" -> "MACD signal". */
 export function seriesLabel(key: string): string {
-  const match = /^(ema|rsi|atr)_(\d+)$/.exec(key);
+  const match = PERIOD_RE.exec(key);
   if (match) return `${SERIES_LABELS[match[1]]} ${match[2]}`;
   return SERIES_LABELS[key] ?? key;
+}
+
+/** The Fear & Greed Index band a reading falls in. */
+export function fearGreedZone(value: number): string {
+  if (value < 25) return "Extreme Fear";
+  if (value < 45) return "Fear";
+  if (value <= 55) return "Neutral";
+  if (value <= 74) return "Greed";
+  return "Extreme Greed";
 }
 
 export function valueLabel(value: number | string): string {
@@ -173,23 +378,59 @@ export function describeRule(rule: StrategyRule): string {
   let text = `${lhs} ${cmp} ${valueLabel(rule.value)}`;
   if (rule.delta_pct && parseValue(rule.value).kind !== "number") {
     const below = rule.comparator === "<" || rule.comparator === "crosses_below";
-    text += ` ${below ? "\u2212" : "+"}${formatNumber(rule.delta_pct)}%`;
+    text += ` ${below ? "−" : "+"}${formatNumber(rule.delta_pct)}%`;
   }
   return text;
 }
 
-export function describeRules(rules: StrategyRule[]): string {
-  return rules.map(describeRule).join(" and ");
+/** "RSI(14) > 75 or Fear & Greed > 75". */
+export function describeRules(rules: StrategyRule[], logic: "and" | "or" = "and"): string {
+  return rules.map(describeRule).join(logic === "or" ? " or " : " and ");
+}
+
+/** Everything that can close a position, as one readable line. */
+export function describeExits(config: StrategyConfig): string {
+  return [
+    config.sell_rules.length ? describeRules(config.sell_rules, config.sell_logic ?? "and") : "",
+    config.trailing_stop_atr ? `trailing stop ${formatNumber(config.trailing_stop_atr)}× ATR(${config.trailing_stop_atr_period})` : "",
+    config.trailing_stop_pct ? `trailing stop ${formatNumber(config.trailing_stop_pct)}%` : "",
+    config.stop_loss_pct ? `stop loss ${formatNumber(config.stop_loss_pct)}%` : "",
+    config.take_profit_pct ? `take profit ${formatNumber(config.take_profit_pct)}%` : "",
+  ]
+    .filter(Boolean)
+    .join(" or ");
+}
+
+/** Short risk-management labels for the badge rows on cards and results. */
+export function riskBadges(config: StrategyConfig): string[] {
+  const badges: string[] = [];
+  if (config.stop_loss_pct) badges.push(`SL ${formatNumber(config.stop_loss_pct)}%`);
+  if (config.take_profit_pct) badges.push(`TP ${formatNumber(config.take_profit_pct)}%`);
+  if (config.trailing_stop_atr) badges.push(`Trail ${formatNumber(config.trailing_stop_atr)}× ATR`);
+  if (config.trailing_stop_pct) badges.push(`Trail ${formatNumber(config.trailing_stop_pct)}%`);
+  if (config.max_drawdown_pct) badges.push(`Max DD ${formatNumber(config.max_drawdown_pct)}%`);
+  if (config.cooldown_candles) badges.push(`Cooldown ${config.cooldown_candles}`);
+  return badges;
 }
 
 // ── Drafts: editable copies of a config with stable ids for React keys ─────────
 
 export type DraftRule = StrategyRule & { id: string };
 
-export interface DraftConfig extends Omit<StrategyConfig, "buy_rules" | "sell_rules" | "filters"> {
+type DraftOnly = "buy_rules" | "sell_rules" | "filters" | "buy_logic" | "sell_logic" | "stop_loss_pct" | "take_profit_pct" | "trailing_stop_pct" | "max_drawdown_pct" | "cooldown_candles";
+
+/** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
+export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   buy_rules: DraftRule[];
   sell_rules: DraftRule[];
   filters: DraftRule[];
+  buy_logic: "and" | "or";
+  sell_logic: "and" | "or";
+  stop_loss_pct: number | null;
+  take_profit_pct: number | null;
+  trailing_stop_pct: number | null;
+  max_drawdown_pct: number | null;
+  cooldown_candles: number;
 }
 
 export interface Draft {
@@ -210,6 +451,15 @@ const withId = (rule: StrategyRule): DraftRule => ({
   id: newRuleId(),
 });
 
+/** 0, negatives and junk all mean "off" (older configs and the editor's empty state). */
+const positive = (value: number | null | undefined): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+const logic = (value: string | null | undefined): "and" | "or" => (value === "or" ? "or" : "and");
+
+const count = (value: number | null | undefined): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+
 export function toDraft(name: string, config: StrategyConfig): Draft {
   return {
     name,
@@ -219,6 +469,13 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
       buy_rules: config.buy_rules.map(withId),
       sell_rules: config.sell_rules.map(withId),
       filters: (config.filters ?? []).map(withId),
+      buy_logic: logic(config.buy_logic),
+      sell_logic: logic(config.sell_logic),
+      stop_loss_pct: positive(config.stop_loss_pct),
+      take_profit_pct: positive(config.take_profit_pct),
+      trailing_stop_pct: positive(config.trailing_stop_pct),
+      max_drawdown_pct: positive(config.max_drawdown_pct),
+      cooldown_candles: count(config.cooldown_candles),
     },
   };
 }
@@ -253,6 +510,13 @@ export function fromDraft(draft: Draft): StrategyConfig {
     end_date: custom ? c.end_date || null : null,
     trailing_stop_atr: c.trailing_stop_atr,
     trailing_stop_atr_period: c.trailing_stop_atr_period,
+    buy_logic: c.buy_logic,
+    sell_logic: c.sell_logic,
+    stop_loss_pct: c.stop_loss_pct,
+    take_profit_pct: c.take_profit_pct,
+    trailing_stop_pct: c.trailing_stop_pct,
+    max_drawdown_pct: c.max_drawdown_pct,
+    cooldown_candles: c.cooldown_candles,
   };
 }
 

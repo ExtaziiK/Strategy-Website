@@ -13,12 +13,14 @@ interface Props {
   data: BacktestResponse;
   config: StrategyConfig;
   name: string;
+  /** Key for persisting user chart drawings in localStorage. */
+  storageKey?: string;
   /** Trade history starts collapsed on the builder pages. */
   tradesOpen?: boolean;
   showMetrics?: boolean;
 }
 
-export function BacktestView({ data, config, name, tradesOpen = true, showMetrics = true }: Props) {
+export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
@@ -28,7 +30,7 @@ export function BacktestView({ data, config, name, tradesOpen = true, showMetric
     <div className="space-y-4">
       {showMetrics && <MetricsPanel result={data.result} initialBalance={config.initial_balance} />}
 
-      <BacktestChart data={data} config={config} focus={focus} />
+      <BacktestChart data={data} config={config} focus={focus} storageKey={storageKey ?? name} />
 
       <Card>
         <CardHeader title="Equity" meta="Mark-to-market value at each candle close" />

@@ -105,9 +105,9 @@ def _patch_db(monkeypatch, factory):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """Tests never reach the real Supabase project or Binance."""
+    """Tests never reach the real Supabase project, Binance or Alternative.me."""
     from app.database import DatabaseNotConfigured
-    from app.services import data_fetcher
+    from app.services import data_fetcher, sentiment_fetcher
 
     def no_db():
         raise DatabaseNotConfigured("Database is not configured (tests)")
@@ -117,9 +117,12 @@ def _isolated(monkeypatch):
 
     _patch_db(monkeypatch, no_db)
     monkeypatch.setattr(data_fetcher, "_http", no_network)
+    monkeypatch.setattr(sentiment_fetcher, "_http", no_network)
     data_fetcher.clear_cache()
+    sentiment_fetcher.clear_cache()
     yield
     data_fetcher.clear_cache()
+    sentiment_fetcher.clear_cache()
 
 
 @pytest.fixture

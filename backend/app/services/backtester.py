@@ -13,12 +13,23 @@ Execution model
 - Crossings of other indicators (EMA vs EMA, MACD vs signal, RSI vs 30, ...) are only known at
   the close, so they fill at the close.
 - Crossing state persists across candles: a cross that happened while another rule blocked the
-  trade stays "armed" for as long as the condition still holds.
+  trade stays "armed" for as long as the condition still holds. This only applies to "and" logic;
+  under "or" logic a cross either triggers the trade immediately or is spent.
 - Within one candle, a bearish candle is assumed to print its high before its low (so a buy can
   be followed by a sell on the same candle) and a bullish candle its low before its high (so a
   sell can be followed by a re-entry).
-- Filters gate new entries only; exits (sell rules and the trailing stop) are always evaluated.
+- Filters gate new entries only; exits (sell rules and the protective stops) are always evaluated.
 - Fees are charged on both sides; trade P&L is measured against the full cash outlay.
+
+Risk management
+- A fixed stop loss and take profit are measured from the entry price; the trailing stop (ATR
+  multiple, percentage, or the tighter of the two) trails the high watermark since entry. They
+  are evaluated from the candle after the entry onwards.
+- If a protective stop and the take profit fall inside the same candle, a gapped open decides;
+  otherwise the assumed candle path does (a bullish candle prints its low first).
+- ``cooldown_candles`` blocks new entries for N candles after an exit.
+- ``max_drawdown_pct`` is a portfolio circuit breaker: once mark-to-market equity falls that far
+  below its peak, any open position is closed at that candle's close and trading stops for good.
 """
 from __future__ import annotations
 
@@ -47,8 +58,10 @@ _ONE_MS = pd.Timedelta(1, "ms")
 @dataclass
 class BacktestOutput:
     result: BacktestResultResponse
-    equity: np.ndarray      # mark-to-market equity at each candle close (aligned with the candles)
-    stop_level: np.ndarray  # trailing stop level while in a position, NaN otherwise
+    equity: np.ndarray             # mark-to-market equity at each candle close (candle-aligned)
+    stop_level: np.ndarray         # trailing stop level while in a position, NaN otherwise
+    stop_loss_level: np.ndarray    # fixed stop loss level while in a position, NaN otherwise
+    take_profit_level: np.ndarray  # take profit level while in a position, NaN otherwise
 
 
 @dataclass(slots=True)
@@ -140,13 +153,35 @@ def _compile(rule, cols: _Columns) -> _Rule:
     return _Rule(kind=_LEVEL, ok=ok.tolist())  # NaN comparisons are already False
 
 
-def _evaluate(rules: list[_Rule], states: list, i: int) -> tuple[bool, list]:
-    """Evaluate all rules on candle ``i``; returns (all triggered, new crossing states)."""
+def _evaluate(rules: list[_Rule], states: list, i: int, logic: str = "and") -> tuple[bool, list, list[int]]:
+    """Evaluate all rules on candle ``i``.
+
+    Returns (triggered, new crossing states, indices of the rules that are satisfied). Under
+    "and" logic every rule must hold, so the satisfied indices are either all of them or none.
+    """
     if not rules:
-        return False, states
+        return False, states, []
     new_states = list(states)
+    if logic == "or":
+        fired: list[int] = []
+        for j, rule in enumerate(rules):
+            if rule.kind == _LEVEL:
+                if rule.ok[i]:
+                    fired.append(j)
+                continue
+            if not rule.valid[i]:
+                continue  # undefined values: no signal, keep the previous state
+            prev = states[j]
+            new_states[j] = rule.close_above[i]
+            # Nothing can block an "or" rule, so a cross is never left armed for later.
+            if prev is None:
+                continue  # the first defined candle only initialises the state
+            if (rule.hit[i] and not prev) if rule.kind == _CROSS_ABOVE else (rule.hit[i] and prev):
+                fired.append(j)
+        return bool(fired), new_states, fired
+
     all_true = True
-    fired = None
+    crossed: list[int] = []
     for j, rule in enumerate(rules):
         if rule.kind == _LEVEL:
             if not rule.ok[i]:
@@ -160,21 +195,20 @@ def _evaluate(rules: list[_Rule], states: list, i: int) -> tuple[bool, list]:
         if prev is None:
             all_true = False  # first defined candle only initialises the state
         elif (rule.hit[i] and not prev) if rule.kind == _CROSS_ABOVE else (rule.hit[i] and prev):
-            if fired is None:
-                fired = [j]
-            else:
-                fired.append(j)
+            crossed.append(j)
         else:
             all_true = False
     # A cross that fired while another rule blocked the trade stays armed.
-    if fired and not all_true:
-        for j in fired:
+    if crossed and not all_true:
+        for j in crossed:
             new_states[j] = states[j]
-    return all_true, new_states
+    return all_true, new_states, list(range(len(rules))) if all_true else []
 
 
-def _fill_price(rules: list[_Rule], i: int, fallback: float) -> float:
-    for rule in rules:
+def _fill_price(rules: list[_Rule], i: int, fallback: float, fired_indices: list[int] | None = None) -> float:
+    """Fill price for candle ``i``, only considering the rules that actually triggered."""
+    for j in (range(len(rules)) if fired_indices is None else fired_indices):
+        rule = rules[j]
         if rule.fill is not None:
             price = rule.fill[i]
             if price == price:  # not NaN
@@ -189,6 +223,11 @@ def _seed_states(rules: list[_Rule]) -> list:
     and come back for a crosses_above sell (state False); symmetrically for buys after a sell.
     """
     return [True if r.kind == _CROSS_BELOW else False if r.kind == _CROSS_ABOVE else None for r in rules]
+
+
+def _logic(mode: str | None) -> str:
+    """"or" only when it is explicitly asked for; stored configs may predate the setting."""
+    return "or" if isinstance(mode, str) and mode.strip().lower() == "or" else "and"
 
 
 def _epoch_ms(timestamps: pd.Series) -> np.ndarray:
@@ -235,6 +274,14 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
         if atr_col in df.columns:
             atr = cols.get(atr_col).tolist()
 
+    buy_logic = _logic(config.buy_logic)
+    sell_logic = _logic(config.sell_logic)
+    sl_pct = config.stop_loss_pct or 0.0
+    tp_pct = config.take_profit_pct or 0.0
+    trail_pct = config.trailing_stop_pct or 0.0
+    max_dd_pct = config.max_drawdown_pct or 0.0
+    cooldown = max(int(config.cooldown_candles or 0), 0)
+
     balance = initial
     total_fees = 0.0
     pos: _Position | None = None
@@ -242,10 +289,23 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
     equity = np.empty(n)
     in_position = np.zeros(n, dtype=bool)
     stop_levels = np.full(n, np.nan)
+    stop_loss_levels = np.full(n, np.nan)
+    take_profit_levels = np.full(n, np.nan)
+
+    last_exit_index: int | None = None
+    peak_equity = initial
+    halted = False
+    halt_date: str | None = None
 
     buy_states: list = [None] * len(buy)
     sell_states: list = [None] * len(sell)
     filter_states: list = [None] * len(filters)
+
+    def can_open(i: int) -> bool:
+        """Entries are blocked after a circuit breaker, and during the cooldown after an exit."""
+        if halted:
+            return False
+        return cooldown == 0 or last_exit_index is None or i - last_exit_index > cooldown
 
     def open_position(i: int, price: float) -> _Position:
         nonlocal balance, total_fees
@@ -257,7 +317,8 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
         return _Position(entry_price=price, entry_index=i, qty=qty, cost=allocated, highest=H[i])
 
     def close_position(p: _Position, i: int, price: float, reason: str) -> None:
-        nonlocal balance, total_fees
+        nonlocal balance, total_fees, last_exit_index
+        last_exit_index = i
         gross = p.qty * price
         fee = gross * fee_rate
         total_fees += fee
@@ -281,57 +342,114 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
         # Filters are evaluated on every candle so their crossing state stays current.
         filter_ok = True
         if filters:
-            filter_ok, filter_states = _evaluate(filters, filter_states, i)
+            filter_ok, filter_states, _ = _evaluate(filters, filter_states, i)
 
         bearish = C[i] < O[i]
 
         if pos is None:
-            if filter_ok:
-                triggered, buy_states = _evaluate(buy, buy_states, i)
+            if filter_ok and can_open(i):
+                triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
                 if triggered:
-                    pos = open_position(i, _fill_price(buy, i, price))
+                    pos = open_position(i, _fill_price(buy, i, price, buy_fired))
                     sell_states = _seed_states(sell)
                     # Bearish candle: the high came first, so the low can still hit a sell.
                     if bearish:
-                        triggered, sell_states = _evaluate(sell, sell_states, i)
+                        triggered, sell_states, sell_fired = _evaluate(sell, sell_states, i, sell_logic)
                         if triggered:
-                            close_position(pos, i, _fill_price(sell, i, price), "sell_rule")
+                            close_position(pos, i, _fill_price(sell, i, price, sell_fired), "sell_rule")
                             pos = None
                             buy_states = _seed_states(buy)
         else:
             if H[i] > pos.highest:
                 pos.highest = H[i]
-            stop_price = None
+
+            # Protective levels for this candle.
+            sl_level = pos.entry_price * (1.0 - sl_pct / 100.0) if sl_pct else None
+            tp_level = pos.entry_price * (1.0 + tp_pct / 100.0) if tp_pct else None
+            trail_level = None
             if atr is not None:
                 atr_now = atr[i]
                 if atr_now == atr_now:  # not NaN
-                    level = pos.highest - stop_mult * atr_now
-                    stop_levels[i] = level
-                    if L[i] <= level:
-                        stop_price = O[i] if O[i] <= level else level
+                    trail_level = pos.highest - stop_mult * atr_now
+            if trail_pct:
+                pct_trail = pos.highest * (1.0 - trail_pct / 100.0)
+                trail_level = pct_trail if trail_level is None else max(trail_level, pct_trail)
+            if sl_level is not None:
+                stop_loss_levels[i] = sl_level
+            if tp_level is not None:
+                take_profit_levels[i] = tp_level
+            if trail_level is not None:
+                stop_levels[i] = trail_level
 
-            triggered, sell_states = _evaluate(sell, sell_states, i)
-            if stop_price is not None or triggered:
-                if stop_price is not None and triggered:
-                    exec_price = min(stop_price, _fill_price(sell, i, price))
-                    reason = "trailing_stop" if exec_price == stop_price else "sell_rule"
-                elif stop_price is not None:
-                    exec_price, reason = stop_price, "trailing_stop"
+            # The tightest (highest) downside protection wins; a tie reports as the stop loss.
+            if sl_level is not None and (trail_level is None or sl_level >= trail_level):
+                downside_level, downside_reason = sl_level, "stop_loss"
+            elif trail_level is not None:
+                downside_level, downside_reason = trail_level, "trailing_stop"
+            else:
+                downside_level, downside_reason = None, ""
+
+            down_fill = None
+            if downside_level is not None and L[i] <= downside_level:
+                down_fill = O[i] if O[i] <= downside_level else downside_level
+            tp_fill = None
+            if tp_level is not None and H[i] >= tp_level:
+                tp_fill = O[i] if O[i] >= tp_level else tp_level
+
+            # Both protective levels inside one candle: a gapped open decides, otherwise the
+            # assumed candle path does (a bullish candle prints its low before its high).
+            if down_fill is not None and tp_fill is not None:
+                if O[i] <= downside_level:
+                    tp_fill = None
+                elif O[i] >= tp_level:
+                    down_fill = None
+                elif C[i] >= O[i]:
+                    tp_fill = None
                 else:
-                    exec_price, reason = _fill_price(sell, i, price), "sell_rule"
+                    down_fill = None
+
+            triggered, sell_states, sell_fired = _evaluate(sell, sell_states, i, sell_logic)
+            exec_price, reason = None, ""
+            if down_fill is not None:
+                exec_price, reason = down_fill, downside_reason
+            elif tp_fill is not None:
+                exec_price, reason = tp_fill, "take_profit"
+            if triggered:
+                rule_price = _fill_price(sell, i, price, sell_fired)
+                if exec_price is None:
+                    exec_price, reason = rule_price, "sell_rule"
+                elif reason != "take_profit" and rule_price < exec_price:
+                    # Both are downside exits: whichever is worse was reached first.
+                    exec_price, reason = rule_price, "sell_rule"
+
+            if exec_price is not None:
                 close_position(pos, i, exec_price, reason)
                 pos = None
                 buy_states = _seed_states(buy)
                 # Bullish candle: the low came first, so the high can still trigger a re-entry.
-                if not bearish and filter_ok:
-                    triggered, buy_states = _evaluate(buy, buy_states, i)
+                if not bearish and filter_ok and can_open(i):
+                    triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
                     if triggered:
-                        pos = open_position(i, _fill_price(buy, i, price))
+                        pos = open_position(i, _fill_price(buy, i, price, buy_fired))
                         sell_states = _seed_states(sell)
 
         # Mark to market after this candle's trades.
         equity[i] = balance + (pos.qty * price if pos else 0.0)
         in_position[i] = pos is not None
+
+        # Portfolio circuit breaker: liquidate at this close and stop trading for good.
+        if equity[i] > peak_equity:
+            peak_equity = equity[i]
+        if max_dd_pct and not halted and peak_equity > 0 \
+                and (peak_equity - equity[i]) / peak_equity * 100.0 >= max_dd_pct:
+            if pos is not None:
+                close_position(pos, i, price, "max_drawdown")
+                pos = None
+                buy_states = _seed_states(buy)
+                equity[i] = balance
+                in_position[i] = False
+            halted = True
+            halt_date = _iso(int(times_ms[i]))
 
     # Close anything still open at the last close.
     if pos is not None:
@@ -351,6 +469,8 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
         total_fees=round(total_fees, 2),
         winning_trades=winning,
         losing_trades=losing,
+        halted_by_drawdown=halted,
+        drawdown_halt_date=halt_date,
         trades=trades,
     )
 
@@ -366,4 +486,10 @@ def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
         gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
         result.profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else None
         result.avg_trade_pct = round(sum(t.pnl_pct for t in trades) / len(trades), 2)
-    return BacktestOutput(result=result, equity=equity, stop_level=stop_levels)
+    return BacktestOutput(
+        result=result,
+        equity=equity,
+        stop_level=stop_levels,
+        stop_loss_level=stop_loss_levels,
+        take_profit_level=take_profit_levels,
+    )

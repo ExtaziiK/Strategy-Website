@@ -1,4 +1,5 @@
-import { cn, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
+import { Alert } from "@/components/ui/misc";
+import { cn, formatDateUTC, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import type { BacktestResult } from "@/lib/types";
 
 interface Tile {
@@ -92,6 +93,13 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
           </div>
         ))}
       </dl>
+      {result.halted_by_drawdown && (
+        <Alert tone="warn" title="Max drawdown circuit breaker triggered">
+          {result.drawdown_halt_date
+            ? `Trading stopped on ${formatDateUTC(result.drawdown_halt_date)} UTC after equity fell past your max drawdown limit.`
+            : "Trading stopped after equity fell past your max drawdown limit."}
+        </Alert>
+      )}
     </div>
   );
 }

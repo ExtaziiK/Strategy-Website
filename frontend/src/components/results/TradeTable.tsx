@@ -14,9 +14,12 @@ interface Row extends TradeRecord {
   duration: number;
 }
 
-const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" }> = {
+const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" | "up" | "down" }> = {
   sell_rule: { label: "Exit rule", tone: "neutral" },
   trailing_stop: { label: "Trailing stop", tone: "sell" },
+  stop_loss: { label: "Stop loss", tone: "down" },
+  take_profit: { label: "Take profit", tone: "up" },
+  max_drawdown: { label: "Max drawdown", tone: "warn" },
   end_of_data: { label: "End of data", tone: "warn" },
 };
 

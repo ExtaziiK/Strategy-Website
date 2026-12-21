@@ -5,7 +5,7 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { Badge } from "@/components/ui/misc";
 import { cn, errorMessage, formatPct, formatUsd, periodLabel, timeAgo, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
-import { describeRules } from "@/lib/rules";
+import { describeExits, describeRules, riskBadges } from "@/lib/rules";
 import { EXCHANGES, type Strategy } from "@/lib/types";
 
 function RuleLine({ label, dot, text }: { label: string; dot: string; text: string }) {
@@ -29,12 +29,8 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const exchange = EXCHANGES.find((e) => e.value === config.exchange)?.label ?? config.exchange;
-  const exits = [
-    config.sell_rules.length ? describeRules(config.sell_rules) : "",
-    config.trailing_stop_atr ? `trailing stop ${config.trailing_stop_atr}× ATR(${config.trailing_stop_atr_period})` : "",
-  ]
-    .filter(Boolean)
-    .join(" or ");
+  const exits = describeExits(config);
+  const risks = riskBadges(config);
 
   const remove = async () => {
     setDeleting(true);
@@ -73,6 +69,11 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
             <Badge>{periodLabel(config)}</Badge>
             <Badge>{exchange}</Badge>
             {config.position_size_pct < 100 && <Badge>{config.position_size_pct}% size</Badge>}
+            {risks.map((label) => (
+              <Badge key={label} tone="brand">
+                {label}
+              </Badge>
+            ))}
           </div>
         </div>
         {r?.roi_pct != null && (
@@ -86,7 +87,7 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
       </header>
 
       <dl className="mt-4 space-y-1 text-xs">
-        <RuleLine label="Buy" dot="bg-buy" text={describeRules(config.buy_rules) || "—"} />
+        <RuleLine label="Buy" dot="bg-buy" text={describeRules(config.buy_rules, config.buy_logic) || "—"} />
         <RuleLine label="Sell" dot="bg-sell" text={exits || "End of period"} />
         {config.filters.length > 0 && <RuleLine label="Only if" dot="bg-faint" text={describeRules(config.filters)} />}
       </dl>

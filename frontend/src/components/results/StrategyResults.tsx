@@ -9,7 +9,7 @@ import { Alert, Badge, Spinner } from "@/components/ui/misc";
 import { ApiError, api } from "@/lib/api";
 import { cn, errorMessage, exchangeLabel, periodLabel, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
-import { describeRules } from "@/lib/rules";
+import { describeExits, describeRules, riskBadges } from "@/lib/rules";
 import { cachedStrategy, rememberResult, rememberStrategy } from "@/lib/store";
 import type { BacktestResponse, Strategy } from "@/lib/types";
 import { BacktestView } from "./BacktestView";
@@ -22,12 +22,8 @@ interface LoadError {
 function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null; id: string; running: boolean; onRerun: () => void }) {
   if (!strategy) return <PageHeaderSkeleton />;
   const { config } = strategy;
-  const exits = [
-    config.sell_rules.length ? describeRules(config.sell_rules) : "",
-    config.trailing_stop_atr ? `trailing stop ${config.trailing_stop_atr}× ATR(${config.trailing_stop_atr_period})` : "",
-  ]
-    .filter(Boolean)
-    .join(" or ");
+  const exits = describeExits(config);
+  const risks = riskBadges(config);
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
       <div className="min-w-0 flex-1">
@@ -41,11 +37,16 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
           <Badge>{exchangeLabel(config.exchange)}</Badge>
           <Badge>${config.initial_balance.toLocaleString("en-US")} start</Badge>
           {config.position_size_pct < 100 && <Badge>{config.position_size_pct}% position size</Badge>}
+          {risks.map((label) => (
+            <Badge key={label} tone="brand">
+              {label}
+            </Badge>
+          ))}
         </div>
         <dl className="mt-3 grid max-w-4xl gap-1 text-xs">
           <div className="flex gap-2">
             <dt className="w-14 shrink-0 text-faint">Buy</dt>
-            <dd className="text-muted">{describeRules(config.buy_rules)}</dd>
+            <dd className="text-muted">{describeRules(config.buy_rules, config.buy_logic)}</dd>
           </div>
           <div className="flex gap-2">
             <dt className="w-14 shrink-0 text-faint">Sell</dt>
@@ -155,7 +156,7 @@ export default function StrategyResults({ id }: { id: string }) {
             </p>
           )}
           <div aria-busy={running} className={cn("transition-opacity duration-200", running && "pointer-events-none opacity-50")}>
-            <BacktestView data={data} config={config} name={strategy.name} />
+            <BacktestView data={data} config={config} name={strategy.name} storageKey={`strategy:${id}`} />
           </div>
         </div>
       )}

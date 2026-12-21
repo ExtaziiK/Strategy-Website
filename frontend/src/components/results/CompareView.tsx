@@ -173,6 +173,7 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
           data={selected.data}
           config={selected.config}
           name={selected.name ?? selected.id}
+          storageKey={`compare:${selected.id}`}
           tradesOpen={false}
           showMetrics={false}
         />

@@ -15,8 +15,14 @@ from app.services.indicators import compute_indicators
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-CHART_COLUMN_PREFIXES = ("ema_", "rsi_", "atr_")
-CHART_COLUMNS = ("macd", "macd_signal", "macd_hist")
+CHART_COLUMN_PREFIXES = (
+    "ema_", "sma_", "rsi_", "atr_",
+    "bb_upper_", "bb_middle_", "bb_lower_",
+    "donchian_high_", "donchian_low_",
+    "stoch_k_", "stoch_d_",
+    "adx_", "roc_", "volume_ratio_", "drawdown_",
+)
+CHART_COLUMNS = ("macd", "macd_signal", "macd_hist", "fear_greed")
 STORED_EQUITY_POINTS = 1500  # stored curves are downsampled; the live response has every candle
 
 
@@ -98,8 +104,11 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
         "indicators": indicators,
         "equity": np.round(output.equity, 2),
     }
-    if np.isfinite(output.stop_level).any():
-        payload["trailing_stop"] = np.round(output.stop_level, 2)
+    for key, series in (("trailing_stop", output.stop_level),
+                        ("stop_loss", output.stop_loss_level),
+                        ("take_profit", output.take_profit_level)):
+        if np.isfinite(series).any():
+            payload[key] = np.round(series, 2)
     return payload
 
 
@@ -126,7 +135,11 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
-    df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters, extra)
+    try:
+        # Sentiment indicators are fetched on demand, so this can fail on the network too.
+        df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters, extra)
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     output = run_backtest(df, config)
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
 

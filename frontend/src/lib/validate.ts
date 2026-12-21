@@ -20,18 +20,40 @@ function ruleError(rule: DraftRule): string | null {
 
 const todayUTC = () => new Date().toISOString().slice(0, 10);
 
+/** `null` means "off", so only a value that is set has to be in range. */
+function rangeError(value: number | null, max: number, unit = "%"): string | null {
+  if (value === null) return null;
+  if (!(Number.isFinite(value) && value > 0 && value <= max)) return `Enter a value between 0 and ${max}${unit}.`;
+  return null;
+}
+
 /** Problems that would stop a backtest; keyed by field ("rule:<id>" for single rules). */
 export function validateDraft(draft: Draft): FormErrors {
   const errors: FormErrors = {};
   const c = draft.config;
   if (c.buy_rules.length === 0) errors.buy_rules = "Add at least one entry condition.";
-  if (c.sell_rules.length === 0 && !c.trailing_stop_atr) {
-    errors.sell_rules = "Add an exit condition or turn on the trailing stop.";
+  if (c.sell_rules.length === 0 && !c.trailing_stop_atr && !c.trailing_stop_pct && !c.stop_loss_pct && !c.take_profit_pct) {
+    errors.sell_rules = "Add an exit condition or enable a stop loss, take profit, or trailing stop.";
   }
   for (const rule of [...c.buy_rules, ...c.sell_rules, ...c.filters]) {
     const message = ruleError(rule);
     if (message) errors[`rule:${rule.id}`] = message;
   }
+
+  const bounds: [keyof typeof c, number][] = [
+    ["stop_loss_pct", 99],
+    ["take_profit_pct", 10_000],
+    ["trailing_stop_pct", 99],
+    ["max_drawdown_pct", 99],
+  ];
+  for (const [key, max] of bounds) {
+    const message = rangeError(c[key] as number | null, max);
+    if (message) errors[key] = message;
+  }
+  if (!(Number.isInteger(c.cooldown_candles) && c.cooldown_candles >= 0 && c.cooldown_candles <= 500)) {
+    errors.cooldown_candles = "Cooldown must be a whole number of candles from 0 to 500.";
+  }
+
   if (draft.periodMode === "custom") {
     if (!c.start_date) errors.dates = "Pick a start date.";
     else if (c.start_date > todayUTC()) errors.dates = "The start date is in the future.";

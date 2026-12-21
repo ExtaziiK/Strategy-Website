@@ -269,3 +269,321 @@ def test_empty_frame():
     out = run_backtest(df, config)
     assert out.result.total_trades == 0 and out.result.final_balance == 10000.0
     assert len(out.equity) == 0
+
+
+# ── Stop loss / take profit ──────────────────────────────────────────────────
+
+def buy_then_hold(rows, **columns):
+    """Candles whose first one triggers ``rsi < 30``; nothing sells afterwards."""
+    return frame(rows, rsi_14=[20] + [50] * (len(rows) - 1), **columns)
+
+
+def risk_config(no_fees, **kwargs):
+    return StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        exchange=no_fees,
+        **kwargs,
+    )
+
+
+def test_stop_loss_fills_at_the_level(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 102, 96, 97), (97, 97, 94, 95)])
+    out = run_backtest(df, risk_config(no_fees, stop_loss_pct=5.0))
+    (trade,) = out.result.trades
+    # Entry 100 -> stop at 95; candle 1 holds above it, candle 2 trades through it.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 95.0, "stop_loss")
+    assert np.isnan(out.stop_loss_level[0])
+    assert out.stop_loss_level[1] == 95.0 and out.stop_loss_level[2] == 95.0
+    assert not np.isfinite(out.take_profit_level).any()
+
+
+def test_stop_loss_fills_at_a_gapped_open(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (90, 91, 89, 90)])
+    (trade,) = run_backtest(df, risk_config(no_fees, stop_loss_pct=5.0)).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (90.0, "stop_loss")
+
+
+def test_take_profit_fills_at_the_level(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 104, 100, 103), (103, 112, 103, 111)])
+    out = run_backtest(df, risk_config(no_fees, take_profit_pct=10.0))
+    (trade,) = out.result.trades
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 110.0, "take_profit")
+    assert out.take_profit_level[1] == pytest.approx(110.0)
+    assert not np.isfinite(out.stop_loss_level).any()
+
+
+def test_take_profit_fills_at_a_gapped_open(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (115, 116, 114, 115)])
+    (trade,) = run_backtest(df, risk_config(no_fees, take_profit_pct=10.0)).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (115.0, "take_profit")
+
+
+@pytest.mark.parametrize("candle, price, reason", [
+    ((90, 115, 89, 105), 90.0, "stop_loss"),      # gapped below the stop: the open decides
+    ((115, 116, 94, 100), 115.0, "take_profit"),  # gapped above the target
+    ((100, 115, 94, 105), 95.0, "stop_loss"),     # bullish: the low printed first
+    ((105, 115, 94, 100), 110.0, "take_profit"),  # bearish: the high printed first
+])
+def test_stop_and_target_in_the_same_candle(no_fees, candle, price, reason):
+    df = buy_then_hold([(100, 100, 100, 100), candle])
+    config = risk_config(no_fees, stop_loss_pct=5.0, take_profit_pct=10.0)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (price, reason)
+
+
+def test_percentage_trailing_stop_follows_the_high(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 110, 100, 108), (108, 110, 98, 99)])
+    out = run_backtest(df, risk_config(no_fees, trailing_stop_pct=10.0))
+    (trade,) = out.result.trades
+    # High watermark 110 -> stop at 99; candle 2 trades down through it.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 99.0, "trailing_stop")
+    assert out.stop_level[1] == 99.0
+
+
+def test_the_tighter_of_the_two_trailing_stops_wins(no_fees):
+    df = buy_then_hold(
+        [(100, 100, 100, 100), (109, 110, 109, 109.5), (109.5, 109.5, 108, 108.5)],
+        atr_14=[2, 2, 2],
+    )
+    config = risk_config(no_fees, trailing_stop_atr=2.0, trailing_stop_pct=1.0)
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # ATR stop 110 - 2x2 = 106, percentage stop 110 x 0.99 = 108.9: the percentage one is tighter.
+    assert out.stop_level[1] == pytest.approx(108.9)
+    assert trade.exit_price == pytest.approx(108.9) and trade.exit_reason == "trailing_stop"
+
+
+def test_a_tie_between_stop_loss_and_trailing_stop_reports_the_stop_loss(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 100, 94, 96)])
+    config = risk_config(no_fees, stop_loss_pct=5.0, trailing_stop_pct=5.0)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (95.0, "stop_loss")
+
+
+def test_a_tighter_trailing_stop_beats_a_wide_stop_loss(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (108, 110, 107, 109), (109, 109, 100, 101)])
+    config = risk_config(no_fees, stop_loss_pct=20.0, trailing_stop_pct=5.0)
+    (trade,) = run_backtest(df, config).result.trades
+    # The stop loss sits at 80, the trailing stop at 110 x 0.95 = 104.5.
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(104.5), "trailing_stop")
+
+
+def test_a_sell_rule_below_the_stop_wins(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 90, 92)], rsi_14=[20, 80])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        stop_loss_pct=5.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # The sell rule fills at the close (92), worse than the 95 stop: that happened first.
+    assert (trade.exit_price, trade.exit_reason) == (92.0, "sell_rule")
+
+
+def test_a_reached_take_profit_wins_over_a_sell_rule(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 115, 100, 105)], rsi_14=[20, 80])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        take_profit_pct=10.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (110.0, "take_profit")
+
+
+def test_risk_levels_are_not_reported_when_flat(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[50, 50, 50])
+    out = run_backtest(df, risk_config(no_fees, stop_loss_pct=5.0, take_profit_pct=5.0))
+    assert out.result.total_trades == 0
+    assert not np.isfinite(out.stop_loss_level).any()
+    assert not np.isfinite(out.take_profit_level).any()
+
+
+# ── Max drawdown circuit breaker ─────────────────────────────────────────────
+
+def test_max_drawdown_liquidates_and_halts(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 80, 80), (80, 80, 80, 80), (80, 80, 80, 80)],
+               rsi_14=[20, 50, 20, 20])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        max_drawdown_pct=15.0,
+        exchange=no_fees,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # Equity falls 20% below its 10,000 peak on candle 1: liquidate at that close, then stop.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 1), 80.0, "max_drawdown")
+    assert out.result.halted_by_drawdown is True
+    assert out.result.drawdown_halt_date == iso(df, 1)
+    assert out.result.total_trades == 1  # candles 2 and 3 would have bought again
+    assert out.result.final_balance == 8000.0
+    assert out.equity[1] == 8000.0 and out.equity[3] == 8000.0
+
+
+def test_max_drawdown_halts_without_a_second_exit(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 79, 80), (80, 80, 80, 80)], rsi_14=[20, 50, 20])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        stop_loss_pct=15.0,
+        max_drawdown_pct=15.0,
+        exchange=no_fees,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # The stop loss already closed the trade; the breaker only blocks further entries.
+    assert trade.exit_reason == "stop_loss" and trade.exit_price == 85.0
+    assert out.result.halted_by_drawdown is True
+    assert out.result.drawdown_halt_date == iso(df, 1)
+
+
+def test_no_halt_without_the_setting(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 50, 50)], rsi_14=[20, 50])
+    out = run_backtest(df, risk_config(no_fees))
+    assert out.result.halted_by_drawdown is False
+    assert out.result.drawdown_halt_date is None
+    assert out.result.max_drawdown == 50.0  # still reported, just not acted on
+
+
+# ── Cooldown ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("cooldown, entries", [(0, [0, 2]), (2, [0, 4]), (3, [0])])
+def test_cooldown_delays_the_next_entry(no_fees, cooldown, entries):
+    df = frame([(100, 100, 100, 100)] * 5, rsi_14=[20, 80, 20, 20, 20])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        cooldown_candles=cooldown,
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [t.entry_date for t in trades] == [iso(df, i) for i in entries]
+
+
+@pytest.mark.parametrize("cooldown, entries", [(0, [0, 1]), (1, [0, 3])])
+def test_cooldown_blocks_same_candle_re_entry(no_fees, cooldown, entries):
+    df = frame(
+        [(100, 100, 100, 100), (100, 105, 100, 105), (105, 105, 105, 105), (105, 110, 105, 110)],
+        rsi_14=[50, 80, 50, 50],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 0)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        cooldown_candles=cooldown,
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [t.entry_date for t in trades] == [iso(df, i) for i in entries]
+
+
+# ── Rule logic (and / or) ────────────────────────────────────────────────────
+
+def compile_rules(df, rules):
+    cols = backtester._Columns(df)
+    return [backtester._compile(r, cols) for r in rules]
+
+
+def test_evaluate_arms_crosses_under_and_but_not_under_or():
+    df = frame([(100, 100, 100, 100)] * 4,
+               ema_2=[1, 3, 3, 3], ema_5=[2, 2, 2, 2], rsi_14=[50, 50, 50, 20])
+    rules = compile_rules(df, [rule("ema", "crosses_above", "ema_5", period=2),
+                               rule("rsi", "<", 30, period=14)])
+
+    def per_candle(logic):
+        states = [None] * len(rules)
+        out = []
+        for i in range(len(df)):
+            triggered, states, fired = backtester._evaluate(rules, states, i, logic)
+            out.append((triggered, fired))
+        return out
+
+    # "and": the cross on candle 1 is blocked by the level rule and stays armed until candle 3.
+    assert per_candle("and") == [(False, []), (False, []), (False, []), (True, [0, 1])]
+    # "or": the cross triggers on its own, and is spent afterwards.
+    assert per_candle("or") == [(False, []), (True, [0]), (False, []), (True, [1])]
+
+
+def test_or_logic_triggers_on_any_rule(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[50, 50, 80], ema_10=[200, 50, 200])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14), rule("price", ">", "ema_10")],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        exchange=no_fees,
+    )
+    # Neither buy rule is ever true at the same time as the other, so "and" never fires.
+    assert run_backtest(df, config).result.total_trades == 0
+
+    config.buy_logic = "or"
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.entry_date, trade.exit_date) == (iso(df, 1), iso(df, 2))
+
+
+def test_or_sell_logic_exits_on_any_rule(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 50, 50], ema_10=[200, 200, 50])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14), rule("price", ">", "ema_10")],
+        sell_logic="or",
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_date, trade.exit_reason) == (iso(df, 2), "sell_rule")
+
+
+def test_or_logic_only_fills_from_the_rules_that_fired(no_fees):
+    """A price-cross rule that did not trigger must not lend its fill price to the trade."""
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[50, 20, 80], ema_3=[150, 150, 150])
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_above", "ema_3"), rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        buy_logic="or",
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Only the RSI rule fired, so the entry fills at the close, not at the untouched 150 level.
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 1), 100.0)
+
+
+def test_or_sell_logic_only_fills_from_the_rules_that_fired(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 80, 50], ema_3=[40, 40, 40])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("price", "crosses_below", "ema_3"), rule("rsi", ">", 70, period=14)],
+        sell_logic="or",
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_date, trade.exit_price) == (iso(df, 1), 100.0)
+
+
+def test_unknown_logic_values_fall_back_to_and(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[50, 50, 80], ema_10=[200, 50, 200])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14), rule("price", ">", "ema_10")],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        buy_logic="  OR  ",
+        exchange=no_fees,
+    )
+    assert run_backtest(df, config).result.total_trades == 1  # normalised to "or"
+    config.buy_logic = "nonsense"
+    assert run_backtest(df, config).result.total_trades == 0
+
+
+def test_an_or_rule_that_still_holds_re_enters_on_a_bullish_candle(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[50, 50, 80], ema_10=[200, 50, 50])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14), rule("price", ">", "ema_10")],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        buy_logic="or",
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    # Candle 2 sells on RSI, then buys straight back because price is still above the EMA.
+    assert [(t.entry_date, t.exit_reason) for t in trades] == [
+        (iso(df, 1), "sell_rule"),
+        (iso(df, 2), "end_of_data"),
+    ]

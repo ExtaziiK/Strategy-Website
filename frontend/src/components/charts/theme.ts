@@ -18,12 +18,29 @@ export const CHART = {
   zoneWin: "rgba(34,197,94,0.055)",
   zoneLoss: "rgba(239,68,68,0.055)",
   stop: "#fb923c",
+  stopLoss: "#f0525a",
+  takeProfit: "#22c55e",
   rsi: ["#a78bfa", "#2dd4bf", "#facc15"],
   macd: "#60a5fa",
   signal: "#fbbf24",
   histUp: "rgba(34,197,94,0.5)",
   histDown: "rgba(239,68,68,0.5)",
   atr: "#2dd4bf",
+  // Price-pane overlays added in milestone 2.
+  sma: ["#f0abfc", "#fbbf24", "#a3e635", "#22d3ee"],
+  bbUpper: "#5eead4",
+  bbMiddle: "#64748b",
+  bbLower: "#5eead4",
+  donchianHigh: "#93c5fd",
+  donchianLow: "#93c5fd",
+  // Sub-pane series added in milestone 2.
+  fearGreed: "#f59e0b",
+  stochK: "#38bdf8",
+  stochD: "#fb923c",
+  adx: "#c084fc",
+  roc: "#34d399",
+  volumeRatio: "#818cf8",
+  drawdown: "#f87171",
   level: "rgba(148,163,184,0.42)",
   benchmark: "#7c8698",
   seriesA: "#338ced",
@@ -42,6 +59,11 @@ const EMA_FALLBACK = ["#14b8a6", "#eab308", "#84cc16", "#f472b6", "#38bdf8", "#c
 
 export function emaColor(key: string, index: number): string {
   return EMA_COLORS[key] ?? EMA_FALLBACK[index % EMA_FALLBACK.length];
+}
+
+/** SMAs use their own palette so they never read as an EMA of the same period. */
+export function smaColor(index: number): string {
+  return CHART.sma[index % CHART.sma.length];
 }
 
 export const THIN: LineWidth = 1;

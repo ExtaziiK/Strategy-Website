@@ -1,7 +1,8 @@
 "use client";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   CandlestickSeries,
+  CrosshairMode,
   HistogramSeries,
   LineSeries,
   LineStyle,
@@ -22,10 +23,33 @@ import {
 import { Button } from "@/components/ui/button";
 import { ToggleChip } from "@/components/ui/segmented";
 import { cn, formatDateUTC, formatPct, formatPrice, formatUsd, isIntraday, timeframeLabel } from "@/lib/format";
-import { DEFAULT_PERIODS, parseValue, seriesLabel } from "@/lib/rules";
+import { DEFAULT_PERIODS, fearGreedZone, parseValue, seriesLabel } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { lineData, tradeSpans } from "./data";
-import { CHART, THIN, baseOptions, emaColor, lowerBound } from "./theme";
+import { DrawingRail, DrawingStatusBar } from "./drawings/DrawingToolbar";
+import {
+  anchorToPixel,
+  hitTestDrawing,
+  hitTestHandle,
+  medianStepSeconds,
+  moveDrawingHandle,
+  pixelToAnchor,
+  timeToX,
+  translateDrawing,
+  type ScreenPoint,
+} from "./drawings/geometry";
+import { DrawingLayer } from "./drawings/primitive";
+import { loadDrawings, saveDrawings } from "./drawings/storage";
+import {
+  DEFAULT_DRAWING_STYLE,
+  newDrawingId,
+  type AnchorPoint,
+  type Drawing,
+  type DrawingStyle,
+  type PositionDrawing,
+  type ToolType,
+} from "./drawings/types";
+import { CHART, THIN, baseOptions, emaColor, lowerBound, smaColor } from "./theme";
 import { TradeLines, type TradeSpans } from "./trade-lines";
 
 export interface FocusRequest {
@@ -37,24 +61,84 @@ interface Props {
   data: BacktestResponse;
   config: StrategyConfig;
   focus?: FocusRequest | null;
+  /** Key used to persist user drawings in localStorage per strategy/view. */
+  storageKey?: string;
 }
 
 /** Price labels on markers only while this few trades are in view. */
 const LABEL_LIMIT = 24;
+/** Sub-panes beyond this one stop adding height, so busy charts stay usable. */
+const MAX_SIZED_PANES = 4;
+
+/** One line inside a price-pane overlay (a Bollinger group has three). */
+interface OverlayPart {
+  key: string;
+  label: string;
+  color: string;
+  style: LineStyle;
+}
+
+/** A group of price-pane lines behind a single toggle chip. */
+interface Overlay {
+  key: string;
+  label: string;
+  color: string;
+  dashed: boolean;
+  parts: OverlayPart[];
+}
+
+/** An exit level drawn on the price pane (stepped, from a top-level response array). */
+interface LevelLine {
+  key: string;
+  label: string;
+  color: string;
+  values: (number | null)[];
+}
+
+interface PaneSeries {
+  key: string;
+  label: string;
+  color: string;
+}
+
+/** An oscillator pane: its series, reference lines and how to read its values. */
+interface PaneSpec {
+  id: string;
+  /** "macd" also draws the histogram; everything else is plain lines. */
+  kind: "lines" | "macd";
+  series: PaneSeries[];
+  levels: number[];
+  /** Fixed price range, for the 0–100 oscillators. */
+  range?: [number, number];
+  precision: number;
+  /** Price axis in dollars (ATR) instead of plain numbers. */
+  money?: boolean;
+  /** Legend readout. */
+  format: (value: number) => string;
+}
 
 interface Model {
   intraday: boolean;
-  emaKeys: string[];
-  rsiKeys: string[];
-  atrKeys: string[];
-  hasMacd: boolean;
-  hasStop: boolean;
-  rsiLevels: number[];
+  overlays: Overlay[];
+  levels: LevelLine[];
+  panes: PaneSpec[];
   spans: TradeSpans;
   subPanes: number;
 }
 
-const byPeriod = (a: string, b: string) => Number(a.split("_")[1]) - Number(b.split("_")[1]);
+/** "bb_upper_20" -> 20 (the period is always the last segment). */
+const periodOf = (key: string) => Number(key.slice(key.lastIndexOf("_") + 1));
+const byPeriod = (a: string, b: string) => periodOf(a) - periodOf(b);
+const keysWith = (keys: string[], prefix: string) => keys.filter((k) => k.startsWith(prefix)).sort(byPeriod);
+
+/** Distinct periods across a family's prefixes, ascending. */
+function periodsOf(keys: string[], prefixes: string[]): number[] {
+  const periods = new Set<number>();
+  for (const prefix of prefixes) for (const key of keysWith(keys, prefix)) periods.add(periodOf(key));
+  return [...periods].sort((a, b) => a - b);
+}
+
+const decimals = (precision: number) => (value: number) => value.toFixed(precision);
 
 function ruleColumns(config: StrategyConfig): Set<string> {
   const cols = new Set<string>();
@@ -65,34 +149,198 @@ function ruleColumns(config: StrategyConfig): Set<string> {
   return cols;
 }
 
-function buildModel(data: BacktestResponse, config: StrategyConfig): Model {
-  const keys = Object.keys(data.indicators);
-  const used = ruleColumns(config);
-  const emaKeys = keys.filter((k) => k.startsWith("ema_")).sort(byPeriod);
-  const rsiKeys = keys.filter((k) => k.startsWith("rsi_")).sort(byPeriod);
-  const atrKeys = keys.filter((k) => k.startsWith("atr_") && used.has(k)).sort(byPeriod);
-  const hasMacd = keys.includes("macd") && keys.includes("macd_signal");
+/** RSI thresholds the strategy actually uses, so the reference lines match the rules. */
+function rsiLevels(config: StrategyConfig): number[] {
   const levels = new Set<number>();
   for (const rule of [...config.buy_rules, ...config.sell_rules, ...config.filters]) {
     const value = parseValue(rule.value);
     if (rule.indicator === "rsi" && value.kind === "number") levels.add(value.number);
   }
+  return levels.size ? [...levels].sort((a, b) => a - b) : [30, 70];
+}
+
+function priceOverlays(keys: string[]): Overlay[] {
+  const overlays: Overlay[] = [];
+  keysWith(keys, "ema_").forEach((key, i) => {
+    const color = emaColor(key, i);
+    overlays.push({ key, label: seriesLabel(key), color, dashed: false, parts: [{ key, label: seriesLabel(key), color, style: LineStyle.Solid }] });
+  });
+  keysWith(keys, "sma_").forEach((key, i) => {
+    const color = smaColor(i);
+    overlays.push({ key, label: seriesLabel(key), color, dashed: false, parts: [{ key, label: seriesLabel(key), color, style: LineStyle.Solid }] });
+  });
+  // Bollinger Bands: one chip per period toggles the upper, middle and lower lines together.
+  for (const period of periodsOf(keys, ["bb_upper_", "bb_middle_", "bb_lower_"])) {
+    const parts: OverlayPart[] = [
+      { key: `bb_upper_${period}`, label: "Upper", color: CHART.bbUpper, style: LineStyle.Dashed },
+      { key: `bb_middle_${period}`, label: "Mid", color: CHART.bbMiddle, style: LineStyle.Dotted },
+      { key: `bb_lower_${period}`, label: "Lower", color: CHART.bbLower, style: LineStyle.Dashed },
+    ].filter((part) => keys.includes(part.key));
+    overlays.push({ key: `bb:${period}`, label: `BB ${period}`, color: CHART.bbUpper, dashed: true, parts });
+  }
+  for (const period of periodsOf(keys, ["donchian_high_", "donchian_low_"])) {
+    const parts: OverlayPart[] = [
+      { key: `donchian_high_${period}`, label: "High", color: CHART.donchianHigh, style: LineStyle.Dashed },
+      { key: `donchian_low_${period}`, label: "Low", color: CHART.donchianLow, style: LineStyle.Dashed },
+    ].filter((part) => keys.includes(part.key));
+    overlays.push({ key: `donchian:${period}`, label: `Donchian ${period}`, color: CHART.donchianHigh, dashed: true, parts });
+  }
+  return overlays;
+}
+
+function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
+  const keys = Object.keys(data.indicators);
+  const used = ruleColumns(config);
+  const panes: PaneSpec[] = [];
+
+  const rsiKeys = keysWith(keys, "rsi_");
+  if (rsiKeys.length) {
+    panes.push({
+      id: "rsi",
+      kind: "lines",
+      series: rsiKeys.map((key, i) => ({ key, label: seriesLabel(key), color: CHART.rsi[i % CHART.rsi.length] })),
+      levels: rsiLevels(config),
+      range: [0, 100],
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  if (keys.includes("macd") && keys.includes("macd_signal")) {
+    panes.push({
+      id: "macd",
+      kind: "macd",
+      series: [
+        { key: "macd", label: "MACD", color: CHART.macd },
+        { key: "macd_signal", label: "Signal", color: CHART.signal },
+      ],
+      levels: [],
+      precision: 2,
+      format: decimals(2),
+    });
+  }
+
+  // ATR is also computed for the trailing stop, so it only gets a pane when a rule refers to it.
+  const atrKeys = keysWith(keys, "atr_").filter((key) => used.has(key));
+  if (atrKeys.length) {
+    panes.push({
+      id: "atr",
+      kind: "lines",
+      series: atrKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.atr })),
+      levels: [],
+      precision: 2,
+      money: true,
+      format: formatPrice,
+    });
+  }
+
+  if (keys.includes("fear_greed")) {
+    panes.push({
+      id: "fear_greed",
+      kind: "lines",
+      series: [{ key: "fear_greed", label: "Fear & Greed", color: CHART.fearGreed }],
+      levels: [25, 75],
+      range: [0, 100],
+      precision: 0,
+      format: (v) => `${v.toFixed(0)} · ${fearGreedZone(v)}`,
+    });
+  }
+
+  const stochKeys = [...keysWith(keys, "stoch_k_"), ...keysWith(keys, "stoch_d_")];
+  if (stochKeys.length) {
+    panes.push({
+      id: "stoch",
+      kind: "lines",
+      series: stochKeys.map((key) => ({ key, label: seriesLabel(key), color: key.startsWith("stoch_k_") ? CHART.stochK : CHART.stochD })),
+      levels: [20, 80],
+      range: [0, 100],
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  const adxKeys = keysWith(keys, "adx_");
+  if (adxKeys.length) {
+    panes.push({
+      id: "adx",
+      kind: "lines",
+      series: adxKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.adx })),
+      levels: [25],
+      range: [0, 100],
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  const rocKeys = keysWith(keys, "roc_");
+  if (rocKeys.length) {
+    panes.push({
+      id: "roc",
+      kind: "lines",
+      series: rocKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.roc })),
+      levels: [0],
+      precision: 2,
+      format: (v) => formatPct(v),
+    });
+  }
+
+  const volumeRatioKeys = keysWith(keys, "volume_ratio_");
+  if (volumeRatioKeys.length) {
+    panes.push({
+      id: "volume_ratio",
+      kind: "lines",
+      series: volumeRatioKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.volumeRatio })),
+      levels: [1],
+      precision: 2,
+      format: (v) => `${v.toFixed(2)}×`,
+    });
+  }
+
+  const drawdownKeys = keysWith(keys, "drawdown_");
+  if (drawdownKeys.length) {
+    panes.push({
+      id: "drawdown",
+      kind: "lines",
+      series: drawdownKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.drawdown })),
+      levels: [],
+      precision: 1,
+      format: (v) => `${v.toFixed(1)}%`,
+    });
+  }
+
+  return panes;
+}
+
+function buildModel(data: BacktestResponse, config: StrategyConfig): Model {
+  const levels: LevelLine[] = [];
+  if (data.trailing_stop) levels.push({ key: "stop", label: "Trailing stop", color: CHART.stop, values: data.trailing_stop });
+  if (data.stop_loss) levels.push({ key: "stop_loss", label: "Stop loss", color: CHART.stopLoss, values: data.stop_loss });
+  if (data.take_profit) levels.push({ key: "take_profit", label: "Take profit", color: CHART.takeProfit, values: data.take_profit });
+  const panes = subPanes(data, config);
   return {
     intraday: isIntraday(config.timeframe),
-    emaKeys,
-    rsiKeys,
-    atrKeys,
-    hasMacd,
-    hasStop: Boolean(data.trailing_stop),
-    rsiLevels: levels.size ? [...levels].sort((a, b) => a - b) : [30, 70],
+    overlays: priceOverlays(Object.keys(data.indicators)),
+    levels,
+    panes,
     spans: tradeSpans(data.candles.time, data.result.trades),
-    subPanes: (rsiKeys.length ? 1 : 0) + (hasMacd ? 1 : 0) + (atrKeys.length ? 1 : 0),
+    subPanes: Math.min(panes.length, MAX_SIZED_PANES),
   };
 }
 
 interface ChartHandle {
   applyVisibility(hidden: ReadonlySet<string>): void;
   setLogScale(on: boolean): void;
+  setMagnet(on: boolean): void;
+  setPanEnabled(on: boolean): void;
+  setDrawingState(drawings: readonly Drawing[], selectedId: string | null, visible: boolean): void;
+  setDrawingDraft(draft: Drawing | null): void;
+  setDrawingHovered(hoveredId: string | null): void;
+  getPlotBounds(): { width: number; height: number };
+  pixelToAnchor(x: number, y: number, magnet: boolean): AnchorPoint | null;
+  anchorToPixel(anchor: AnchorPoint): ScreenPoint | null;
+  priceToY(price: number): number | null;
+  timeToX(timeSec: number): number | null;
+  stepSeconds(): number;
   focusTrade(index: number): void;
   fit(): void;
   destroy(): void;
@@ -131,6 +379,10 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
   // The default 20%/10% margins waste a lot of height on long histories (and reach below 0).
   candles.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.08 } });
 
+  const step = medianStepSeconds(c.time);
+  const drawingLayer = new DrawingLayer(c, model.intraday, priceFormat.formatter);
+  candles.attachPrimitive(drawingLayer);
+
   // Volume: a band along the bottom of the price pane, on its own hidden scale.
   const volume = chart.addSeries(HistogramSeries, {
     priceScaleId: "volume",
@@ -145,24 +397,36 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
   }
   volume.setData(volumes);
 
-  const emaSeries = new Map<string, ISeriesApi<"Line">>();
-  model.emaKeys.forEach((key, i) => {
-    const series = chart.addSeries(LineSeries, { ...lineBase, color: emaColor(key, i), priceFormat, title: seriesLabel(key) });
-    series.setData(lineData(c.time, indicators[key]));
-    emaSeries.set(key, series);
-  });
+  // Every toggleable price-pane layer, keyed by its chip.
+  const toggleable = new Map<string, ISeriesApi<"Line">[]>();
+  for (const overlay of model.overlays) {
+    const series = overlay.parts.map((part) => {
+      const line = chart.addSeries(LineSeries, {
+        ...lineBase,
+        color: part.color,
+        lineStyle: part.style,
+        priceFormat,
+        title: seriesLabel(part.key),
+        lastValueVisible: overlay.parts.length === 1,
+      });
+      line.setData(lineData(c.time, indicators[part.key]));
+      return line;
+    });
+    toggleable.set(overlay.key, series);
+  }
 
-  let stop: ISeriesApi<"Line"> | null = null;
-  if (data.trailing_stop) {
-    stop = chart.addSeries(LineSeries, {
+  for (const level of model.levels) {
+    const line = chart.addSeries(LineSeries, {
       ...lineBase,
-      color: CHART.stop,
+      color: level.color,
       lineStyle: LineStyle.Dashed,
       lineType: LineType.WithSteps,
       lastValueVisible: false,
       priceFormat,
+      title: level.label,
     });
-    stop.setData(lineData(c.time, data.trailing_stop));
+    line.setData(lineData(c.time, level.values));
+    toggleable.set(level.key, [line]);
   }
 
   // ── Trades: markers outside the candles + vertical lines on every pane ─────
@@ -214,56 +478,47 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
   addTradeLines(0, true);
 
   // ── Oscillator panes ────────────────────────────────────────────────────────
-  let pane = 0;
-  if (model.rsiKeys.length) {
-    pane += 1;
-    model.rsiKeys.forEach((key, i) => {
+  model.panes.forEach((spec, index) => {
+    const pane = index + 1;
+    const format = spec.money ? priceFormat : { type: "price" as const, precision: spec.precision, minMove: 1 / 10 ** spec.precision };
+    const autoscale = spec.range
+      ? () => ({ priceRange: { minValue: spec.range![0], maxValue: spec.range![1] } })
+      : undefined;
+
+    if (spec.kind === "macd") {
+      const hist = chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, priceFormat: format }, pane);
+      const h = indicators.macd_hist ?? [];
+      const histData = new Array<HistogramData<Time> | WhitespaceData<Time>>(n);
+      for (let i = 0; i < n; i++) {
+        const v = h[i];
+        histData[i] = v == null ? { time: time(i) } : { time: time(i), value: v, color: v >= 0 ? CHART.histUp : CHART.histDown };
+      }
+      hist.setData(histData);
+    }
+
+    spec.series.forEach((item, i) => {
       const series = chart.addSeries(
         LineSeries,
-        {
-          ...lineBase,
-          color: CHART.rsi[i % CHART.rsi.length],
-          title: seriesLabel(key),
-          priceFormat: { type: "price", precision: 1, minMove: 0.1 },
-          autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
-        },
+        { ...lineBase, color: item.color, title: item.label, priceFormat: format, autoscaleInfoProvider: autoscale },
         pane,
       );
-      series.setData(lineData(c.time, indicators[key]));
-      if (i === 0) {
-        // 0–100 with just enough room for the line width, instead of the default 20%/10% (→ 0–120).
-        series.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.06 } });
-        for (const level of model.rsiLevels) {
-          series.createPriceLine({ price: level, color: CHART.level, lineWidth: THIN, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: "" });
-        }
+      series.setData(lineData(c.time, indicators[item.key]));
+      if (i > 0) return;
+      // Just enough room for the line width, instead of the default 20%/10% (0–100 -> 0–120).
+      if (spec.range) series.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.06 } });
+      for (const level of spec.levels) {
+        series.createPriceLine({
+          price: level,
+          color: CHART.level,
+          lineWidth: THIN,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: "",
+        });
       }
     });
     addTradeLines(pane, false);
-  }
-
-  if (model.hasMacd) {
-    pane += 1;
-    const macdFormat = { type: "price" as const, precision: 2, minMove: 0.01 };
-    const hist = chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, priceFormat: macdFormat }, pane);
-    const h = indicators.macd_hist ?? [];
-    const histData = new Array<HistogramData<Time> | WhitespaceData<Time>>(n);
-    for (let i = 0; i < n; i++) {
-      const v = h[i];
-      histData[i] = v == null ? { time: time(i) } : { time: time(i), value: v, color: v >= 0 ? CHART.histUp : CHART.histDown };
-    }
-    hist.setData(histData);
-    chart.addSeries(LineSeries, { ...lineBase, color: CHART.macd, title: "MACD", priceFormat: macdFormat }, pane).setData(lineData(c.time, indicators.macd));
-    chart.addSeries(LineSeries, { ...lineBase, color: CHART.signal, title: "Signal", priceFormat: macdFormat }, pane).setData(lineData(c.time, indicators.macd_signal));
-    addTradeLines(pane, false);
-  }
-
-  if (model.atrKeys.length) {
-    pane += 1;
-    for (const key of model.atrKeys) {
-      chart.addSeries(LineSeries, { ...lineBase, color: CHART.atr, title: seriesLabel(key), priceFormat }, pane).setData(lineData(c.time, indicators[key]));
-    }
-    addTradeLines(pane, false);
-  }
+  });
 
   const panes = chart.panes();
   panes[0]?.setStretchFactor(3.3);
@@ -293,14 +548,13 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
       chg.textContent = formatPct(change);
       chg.className = change >= 0 ? "text-up" : "text-down";
     }
-    for (const key of model.emaKeys) set(key, value(indicators[key], i, formatPrice));
-    for (const key of model.rsiKeys) set(key, value(indicators[key], i, (v) => v.toFixed(1)));
-    for (const key of model.atrKeys) set(key, value(indicators[key], i, formatPrice));
-    if (model.hasMacd) {
-      set("macd", value(indicators.macd, i, (v) => v.toFixed(2)));
-      set("macd_signal", value(indicators.macd_signal, i, (v) => v.toFixed(2)));
+    for (const overlay of model.overlays) {
+      for (const part of overlay.parts) set(part.key, value(indicators[part.key], i, formatPrice));
     }
-    if (data.trailing_stop) set("stop", value(data.trailing_stop, i, formatPrice));
+    for (const level of model.levels) set(level.key, value(level.values, i, formatPrice));
+    for (const spec of model.panes) {
+      for (const item of spec.series) set(item.key, value(indicators[item.key], i, spec.format));
+    }
   };
   let painted = -1;
   const onMove = (param: MouseEventParams<Time>) => {
@@ -319,10 +573,51 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
     setLogScale(on) {
       candles.priceScale().applyOptions({ mode: on ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal });
     },
+    setMagnet(on) {
+      chart.applyOptions({ crosshair: { mode: on ? CrosshairMode.MagnetOHLC : CrosshairMode.Normal } });
+    },
+    setPanEnabled(on) {
+      chart.applyOptions({ handleScroll: { pressedMouseMove: on } });
+    },
+    setDrawingState(drawings, selectedId, visible) {
+      drawingLayer.setState(drawings, selectedId, visible);
+    },
+    setDrawingDraft(draft) {
+      drawingLayer.setDraft(draft);
+    },
+    setDrawingHovered(hoveredId) {
+      drawingLayer.setHovered(hoveredId);
+    },
+    getPlotBounds() {
+      const rightW = chart.priceScale("right").width();
+      const pane0 = chart.panes()[0];
+      return {
+        width: Math.max(0, host.clientWidth - rightW),
+        height: pane0 ? pane0.getHeight() : host.clientHeight,
+      };
+    },
+    pixelToAnchor(x, y, magnet) {
+      return pixelToAnchor(x, y, chart, candles, c, step, magnet);
+    },
+    anchorToPixel(anchor) {
+      return anchorToPixel(anchor, chart, candles, c.time, step);
+    },
+    priceToY(price) {
+      const y = candles.priceToCoordinate(price);
+      return y !== null && Number.isFinite(y) ? y : null;
+    },
+    timeToX(timeSec) {
+      return timeToX(timeSec, chart, c.time, step);
+    },
+    stepSeconds() {
+      return step;
+    },
     applyVisibility(hidden) {
-      for (const [key, series] of emaSeries) series.applyOptions({ visible: !hidden.has(key) });
+      for (const [key, series] of toggleable) {
+        const visible = !hidden.has(key);
+        for (const line of series) line.applyOptions({ visible });
+      }
       volume.applyOptions({ visible: !hidden.has("volume") });
-      stop?.applyOptions({ visible: !hidden.has("stop") });
       const show = !hidden.has("trades");
       if (show !== showTrades) {
         showTrades = show;
@@ -348,7 +643,50 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
   };
 }
 
-export default function BacktestChart({ data, config, focus }: Props) {
+/** A line sample in the legend / on a chip: solid or dashed, in the layer's colour. */
+function Swatch({ color, dashed }: { color: string; dashed?: boolean }) {
+  if (dashed) return <span className="w-3 border-t border-dashed" style={{ borderColor: color }} />;
+  return <span className="h-0.5 w-3 rounded-full" style={{ backgroundColor: color }} />;
+}
+
+const HISTORY_LIMIT = 50;
+
+type DragInteraction =
+  | { kind: "two_point"; draft: Drawing; startPx: ScreenPoint; dragged: boolean }
+  | { kind: "position"; draft: PositionDrawing; startPx: ScreenPoint; dragged: boolean }
+  | { kind: "brush"; draft: Extract<Drawing, { type: "brush" }>; lastPx: ScreenPoint }
+  | { kind: "handle"; original: Drawing; handleId: string; current: Drawing }
+  | { kind: "move"; original: Drawing; startAnchor: AnchorPoint; current: Drawing; moved: boolean };
+
+interface TextPromptState {
+  anchor: AnchorPoint;
+  x: number;
+  y: number;
+  value: string;
+  editingId: string | null;
+}
+
+const KEY_TO_TOOL: Record<string, ToolType> = {
+  v: "select",
+  t: "trendline",
+  r: "ray",
+  h: "hline",
+  i: "vline",
+  b: "rect",
+  f: "fib",
+  g: "measure",
+  p: "position",
+  d: "brush",
+  x: "text",
+};
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+export default function BacktestChart({ data, config, focus, storageKey = "default" }: Props) {
   const frameRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const legendRef = useRef<HTMLDivElement>(null);
@@ -360,6 +698,161 @@ export default function BacktestChart({ data, config, focus }: Props) {
   const [fullscreen, setFullscreen] = useState(false);
   const model = useMemo(() => buildModel(data, config), [data, config]);
 
+  // ── Drawing state ───────────────────────────────────────────────────────────
+  const [activeKey, setActiveKey] = useState(storageKey);
+  const [drawings, setDrawings] = useState<Drawing[]>(() => loadDrawings(storageKey));
+  const [past, setPast] = useState<Drawing[][]>([]);
+  const [future, setFuture] = useState<Drawing[][]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tool, setTool] = useState<ToolType>("select");
+  const [style, setStyle] = useState<DrawingStyle>(DEFAULT_DRAWING_STYLE);
+  const [magnet, setMagnet] = useState(false);
+  const [stayInMode, setStayInMode] = useState(false);
+  const [drawingsVisible, setDrawingsVisible] = useState(true);
+  const [textPrompt, setTextPrompt] = useState<TextPromptState | null>(null);
+
+  if (activeKey !== storageKey) {
+    setActiveKey(storageKey);
+    setDrawings(loadDrawings(storageKey));
+    setPast([]);
+    setFuture([]);
+    setSelectedId(null);
+    setTextPrompt(null);
+  }
+
+  const drawingsRef = useRef(drawings);
+  const selectedIdRef = useRef(selectedId);
+  const toolRef = useRef(tool);
+  const styleRef = useRef(style);
+  const magnetRef = useRef(magnet);
+  const stayInModeRef = useRef(stayInMode);
+  const visibleRef = useRef(drawingsVisible);
+  const interactionRef = useRef<DragInteraction | null>(null);
+
+  const commitDrawings = useCallback(
+    (next: Drawing[], nextSelected?: string | null) => {
+      setPast((prev) => [...prev.slice(-(HISTORY_LIMIT - 1)), drawingsRef.current]);
+      setFuture([]);
+      setDrawings(next);
+      saveDrawings(storageKey, next);
+      if (nextSelected !== undefined) setSelectedId(nextSelected);
+    },
+    [storageKey],
+  );
+
+  const cancelInteraction = useCallback(() => {
+    interactionRef.current = null;
+    chartRef.current?.setDrawingDraft(null);
+    chartRef.current?.setPanEnabled(toolRef.current === "select");
+    setTextPrompt(null);
+  }, []);
+
+  const selectTool = useCallback((next: ToolType) => {
+    interactionRef.current = null;
+    chartRef.current?.setDrawingDraft(null);
+    setTextPrompt(null);
+    setTool(next);
+    if (next !== "select") setSelectedId(null);
+  }, []);
+
+  const undo = useCallback(() => {
+    if (!past.length) return;
+    const previous = past[past.length - 1];
+    setPast((p) => p.slice(0, -1));
+    setFuture((f) => [drawingsRef.current, ...f.slice(0, HISTORY_LIMIT - 1)]);
+    setDrawings(previous);
+    saveDrawings(storageKey, previous);
+    setSelectedId((id) => (id && previous.some((d) => d.id === id) ? id : null));
+  }, [past, storageKey]);
+
+  const redo = useCallback(() => {
+    if (!future.length) return;
+    const [next, ...rest] = future;
+    setFuture(rest);
+    setPast((p) => [...p.slice(-(HISTORY_LIMIT - 1)), drawingsRef.current]);
+    setDrawings(next);
+    saveDrawings(storageKey, next);
+    setSelectedId((id) => (id && next.some((d) => d.id === id) ? id : null));
+  }, [future, storageKey]);
+
+  const deleteSelected = useCallback(() => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    commitDrawings(
+      drawingsRef.current.filter((d) => d.id !== id),
+      null,
+    );
+  }, [commitDrawings]);
+
+  const clearAllDrawings = useCallback(() => {
+    if (!drawingsRef.current.length) return;
+    cancelInteraction();
+    commitDrawings([], null);
+  }, [cancelInteraction, commitDrawings]);
+
+  const changeStyle = useCallback(
+    (patch: Partial<DrawingStyle>) => {
+      setStyle((prev) => ({ ...prev, ...patch }));
+      const id = selectedIdRef.current;
+      if (!id) return;
+      const next = drawingsRef.current.map((d) => (d.id === id ? { ...d, style: { ...d.style, ...patch } } : d));
+      commitDrawings(next);
+    },
+    [commitDrawings],
+  );
+
+  const flipSelectedPosition = useCallback(() => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const next = drawingsRef.current.map((d) => {
+      if (d.id !== id || d.type !== "position") return d;
+      const side: "long" | "short" = d.side === "long" ? "short" : "long";
+      return { ...d, side, targetPrice: d.stopPrice, stopPrice: d.targetPrice };
+    });
+    commitDrawings(next);
+  }, [commitDrawings]);
+
+  const openEditSelectedText = useCallback(() => {
+    const id = selectedIdRef.current;
+    if (!id) return;
+    const target = drawingsRef.current.find((d) => d.id === id);
+    if (!target || target.type !== "text") return;
+    const px = chartRef.current?.anchorToPixel(target.point);
+    setTextPrompt({
+      anchor: target.point,
+      x: px?.x ?? 80,
+      y: px?.y ?? 80,
+      value: target.text,
+      editingId: target.id,
+    });
+  }, []);
+
+  const submitTextPrompt = useCallback(() => {
+    if (!textPrompt) return;
+    const trimmed = textPrompt.value.trim();
+    if (!trimmed) {
+      setTextPrompt(null);
+      return;
+    }
+    if (textPrompt.editingId) {
+      const next = drawingsRef.current.map((d) =>
+        d.id === textPrompt.editingId && d.type === "text" ? { ...d, text: trimmed } : d,
+      );
+      commitDrawings(next, textPrompt.editingId);
+    } else {
+      const created: Drawing = {
+        id: newDrawingId(),
+        type: "text",
+        point: textPrompt.anchor,
+        text: trimmed,
+        style: { ...styleRef.current },
+      };
+      commitDrawings([...drawingsRef.current, created], created.id);
+      if (!stayInModeRef.current) setTool("select");
+    }
+    setTextPrompt(null);
+  }, [commitDrawings, textPrompt]);
+
   useEffect(() => {
     const host = hostRef.current;
     const legend = legendRef.current;
@@ -367,8 +860,12 @@ export default function BacktestChart({ data, config, focus }: Props) {
     const handle = mountChart(host, legend, data, model);
     handle.applyVisibility(hiddenRef.current);
     handle.setLogScale(logRef.current);
+    handle.setMagnet(magnetRef.current);
+    handle.setPanEnabled(toolRef.current === "select");
+    handle.setDrawingState(drawingsRef.current, selectedIdRef.current, visibleRef.current);
     chartRef.current = handle;
     return () => {
+      interactionRef.current = null;
       handle.destroy();
       chartRef.current = null;
     };
@@ -385,6 +882,33 @@ export default function BacktestChart({ data, config, focus }: Props) {
   }, [logScale]);
 
   useEffect(() => {
+    drawingsRef.current = drawings;
+    selectedIdRef.current = selectedId;
+    visibleRef.current = drawingsVisible;
+    chartRef.current?.setDrawingState(drawings, selectedId, drawingsVisible);
+  }, [drawings, selectedId, drawingsVisible]);
+
+  useEffect(() => {
+    toolRef.current = tool;
+    chartRef.current?.setPanEnabled(tool === "select");
+    const host = hostRef.current;
+    if (host) host.style.cursor = tool === "select" ? "" : "crosshair";
+  }, [tool]);
+
+  useEffect(() => {
+    styleRef.current = style;
+  }, [style]);
+
+  useEffect(() => {
+    magnetRef.current = magnet;
+    chartRef.current?.setMagnet(magnet);
+  }, [magnet]);
+
+  useEffect(() => {
+    stayInModeRef.current = stayInMode;
+  }, [stayInMode]);
+
+  useEffect(() => {
     if (!focus) return;
     chartRef.current?.focusTrade(focus.trade);
     frameRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -395,6 +919,376 @@ export default function BacktestChart({ data, config, focus }: Props) {
     document.addEventListener("fullscreenchange", onChange);
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
+
+  // ── Keyboard shortcuts ──────────────────────────────────────────────────────
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && key === "y") {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (interactionRef.current || textPrompt) {
+          e.preventDefault();
+          cancelInteraction();
+        } else if (toolRef.current !== "select") {
+          e.preventDefault();
+          selectTool("select");
+        } else if (selectedIdRef.current) {
+          setSelectedId(null);
+        }
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedIdRef.current) {
+        e.preventDefault();
+        deleteSelected();
+        return;
+      }
+      if (key === "m") {
+        setMagnet((v) => !v);
+        return;
+      }
+      if (key === "k") {
+        setStayInMode((v) => !v);
+        return;
+      }
+      const mapped = KEY_TO_TOOL[key];
+      if (mapped) selectTool(mapped);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cancelInteraction, deleteSelected, redo, selectTool, textPrompt, undo]);
+
+  // ── Pointer interaction for drawing, selecting, moving & resizing ───────────
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const coords = (e: PointerEvent | MouseEvent) => {
+      const rect = host.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    };
+
+    const inPlot = (x: number, y: number) => {
+      const bounds = chartRef.current?.getPlotBounds();
+      if (!bounds) return false;
+      return x >= 0 && x <= bounds.width && y >= 0 && y <= bounds.height;
+    };
+
+    const makeTwoPoint = (kind: "trendline" | "ray" | "rect" | "fib" | "measure", p1: AnchorPoint, p2: AnchorPoint): Drawing => ({
+      id: newDrawingId(),
+      type: kind,
+      p1,
+      p2,
+      style: { ...styleRef.current },
+    });
+
+    const finalizeCreation = (created: Drawing) => {
+      interactionRef.current = null;
+      chartRef.current?.setDrawingDraft(null);
+      if (!visibleRef.current) setDrawingsVisible(true);
+      commitDrawings([...drawingsRef.current, created], created.id);
+      if (!stayInModeRef.current) setTool("select");
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      const chart = chartRef.current;
+      if (!chart) return;
+      const { x, y } = coords(e);
+      if (!inPlot(x, y)) return;
+
+      const currentTool = toolRef.current;
+
+      // Second click finishes a click-move-click two-point drawing.
+      const existing = interactionRef.current;
+      if (existing && existing.kind === "two_point") {
+        const anchor = chart.pixelToAnchor(x, y, magnetRef.current);
+        if (!anchor) return;
+        const done = { ...existing.draft, p2: anchor } as Drawing;
+        finalizeCreation(done);
+        e.stopPropagation();
+        return;
+      }
+
+      if (currentTool === "select") {
+        if (!visibleRef.current) return;
+        const bounds = chart.getPlotBounds();
+        const toPx = (a: AnchorPoint) => chart.anchorToPixel(a);
+        const priceToY = (p: number) => chart.priceToY(p);
+        const timeToXFn = (t: number) => chart.timeToX(t);
+
+        const sel = selectedIdRef.current ? drawingsRef.current.find((d) => d.id === selectedIdRef.current) : null;
+        if (sel) {
+          const handle = hitTestHandle(x, y, sel, toPx, priceToY, timeToXFn, bounds.width, bounds.height);
+          if (handle) {
+            if (sel.type === "brush") {
+              const startAnchor = chart.pixelToAnchor(x, y, false);
+              if (startAnchor) {
+                chart.setPanEnabled(false);
+                interactionRef.current = { kind: "move", original: sel, startAnchor, current: sel, moved: false };
+                host.setPointerCapture(e.pointerId);
+              }
+              return;
+            }
+            chart.setPanEnabled(false);
+            interactionRef.current = { kind: "handle", original: sel, handleId: handle.id, current: sel };
+            host.setPointerCapture(e.pointerId);
+            return;
+          }
+        }
+
+        const hit = hitTestDrawing(x, y, drawingsRef.current, toPx, priceToY, timeToXFn, bounds.width, bounds.height);
+        if (hit) {
+          setSelectedId(hit.id);
+          const startAnchor = chart.pixelToAnchor(x, y, false);
+          if (startAnchor) {
+            chart.setPanEnabled(false);
+            interactionRef.current = { kind: "move", original: hit, startAnchor, current: hit, moved: false };
+            host.setPointerCapture(e.pointerId);
+          }
+        } else {
+          setSelectedId(null);
+        }
+        return;
+      }
+
+      // Active drawing tool
+      const anchor = chart.pixelToAnchor(x, y, magnetRef.current);
+      if (!anchor) return;
+
+      if (currentTool === "hline") {
+        finalizeCreation({ id: newDrawingId(), type: "hline", price: anchor.price, style: { ...styleRef.current } });
+        return;
+      }
+      if (currentTool === "vline") {
+        finalizeCreation({ id: newDrawingId(), type: "vline", time: anchor.time, style: { ...styleRef.current } });
+        return;
+      }
+      if (currentTool === "text") {
+        setTextPrompt({ anchor, x, y, value: "", editingId: null });
+        return;
+      }
+      if (currentTool === "position") {
+        const defaultStop = Math.max(0.01, anchor.price * 0.98);
+        const defaultTarget = anchor.price * 1.04;
+        const draft: PositionDrawing = {
+          id: newDrawingId(),
+          type: "position",
+          side: "long",
+          entry: anchor,
+          endTime: anchor.time + chart.stepSeconds() * 18,
+          stopPrice: defaultStop,
+          targetPrice: defaultTarget,
+          style: { ...styleRef.current },
+        };
+        interactionRef.current = { kind: "position", draft, startPx: { x, y }, dragged: false };
+        chart.setDrawingDraft(draft);
+        host.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (currentTool === "brush") {
+        const draft: Extract<Drawing, { type: "brush" }> = {
+          id: newDrawingId(),
+          type: "brush",
+          points: [anchor],
+          style: { ...styleRef.current },
+        };
+        interactionRef.current = { kind: "brush", draft, lastPx: { x, y } };
+        chart.setDrawingDraft(draft);
+        host.setPointerCapture(e.pointerId);
+        return;
+      }
+      // Two-point tools: trendline, ray, rect, fib, measure
+      const draft = makeTwoPoint(currentTool, anchor, anchor);
+      interactionRef.current = { kind: "two_point", draft, startPx: { x, y }, dragged: false };
+      chart.setDrawingDraft(draft);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      const { x, y } = coords(e);
+      const active = interactionRef.current;
+
+      if (!active) {
+        if (toolRef.current !== "select" || !visibleRef.current) return;
+        if (!inPlot(x, y)) {
+          host.style.cursor = "";
+          chart.setDrawingHovered(null);
+          return;
+        }
+        const bounds = chart.getPlotBounds();
+        const toPx = (a: AnchorPoint) => chart.anchorToPixel(a);
+        const priceToY = (p: number) => chart.priceToY(p);
+        const timeToXFn = (t: number) => chart.timeToX(t);
+        const sel = selectedIdRef.current ? drawingsRef.current.find((d) => d.id === selectedIdRef.current) : null;
+        if (sel) {
+          const h = hitTestHandle(x, y, sel, toPx, priceToY, timeToXFn, bounds.width, bounds.height);
+          if (h) {
+            host.style.cursor = h.cursor ?? "move";
+            chart.setDrawingHovered(sel.id);
+            return;
+          }
+        }
+        const hit = hitTestDrawing(x, y, drawingsRef.current, toPx, priceToY, timeToXFn, bounds.width, bounds.height);
+        host.style.cursor = hit ? "grab" : "";
+        chart.setDrawingHovered(hit?.id ?? null);
+        return;
+      }
+
+      if (active.kind === "two_point") {
+        const anchor = chart.pixelToAnchor(x, y, magnetRef.current);
+        if (!anchor) return;
+        if (e.buttons === 1 && Math.hypot(x - active.startPx.x, y - active.startPx.y) > 8) {
+          active.dragged = true;
+        }
+        active.draft = { ...active.draft, p2: anchor } as Drawing;
+        chart.setDrawingDraft(active.draft);
+        return;
+      }
+
+      if (active.kind === "position") {
+        const anchor = chart.pixelToAnchor(x, y, magnetRef.current);
+        if (!anchor) return;
+        if (Math.hypot(x - active.startPx.x, y - active.startPx.y) > 8) {
+          active.dragged = true;
+          const isShort = anchor.price < active.draft.entry.price;
+          const dist = Math.max(Math.abs(anchor.price - active.draft.entry.price), active.draft.entry.price * 0.005);
+          const endTime =
+            Math.abs(anchor.time - active.draft.entry.time) >= chart.stepSeconds() * 3
+              ? anchor.time
+              : active.draft.entry.time + chart.stepSeconds() * 18;
+          active.draft = {
+            ...active.draft,
+            side: isShort ? "short" : "long",
+            endTime,
+            targetPrice: Math.max(0.01, isShort ? active.draft.entry.price - dist : active.draft.entry.price + dist),
+            stopPrice: Math.max(0.01, isShort ? active.draft.entry.price + dist / 2 : active.draft.entry.price - dist / 2),
+          };
+          chart.setDrawingDraft(active.draft);
+        }
+        return;
+      }
+
+      if (active.kind === "brush") {
+        if (Math.hypot(x - active.lastPx.x, y - active.lastPx.y) < 3) return;
+        const anchor = chart.pixelToAnchor(x, y, false);
+        if (!anchor) return;
+        active.lastPx = { x, y };
+        active.draft = { ...active.draft, points: [...active.draft.points, anchor] };
+        chart.setDrawingDraft(active.draft);
+        return;
+      }
+
+      if (active.kind === "handle") {
+        const anchor = chart.pixelToAnchor(x, y, magnetRef.current);
+        if (!anchor) return;
+        active.current = moveDrawingHandle(active.original, active.handleId, anchor);
+        const live = drawingsRef.current.map((d) => (d.id === active.original.id ? active.current : d));
+        chart.setDrawingState(live, active.original.id, visibleRef.current);
+        return;
+      }
+
+      if (active.kind === "move") {
+        const anchor = chart.pixelToAnchor(x, y, false);
+        if (!anchor) return;
+        active.moved = true;
+        active.current = translateDrawing(active.original, active.startAnchor, anchor, logRef.current);
+        const live = drawingsRef.current.map((d) => (d.id === active.original.id ? active.current : d));
+        chart.setDrawingState(live, active.original.id, visibleRef.current);
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      const chart = chartRef.current;
+      const active = interactionRef.current;
+      if (!chart || !active) return;
+
+      if (host.hasPointerCapture(e.pointerId)) host.releasePointerCapture(e.pointerId);
+
+      if (active.kind === "two_point") {
+        if (active.dragged) finalizeCreation(active.draft);
+        return;
+      }
+      if (active.kind === "position") {
+        finalizeCreation(active.draft);
+        return;
+      }
+      if (active.kind === "brush") {
+        if (active.draft.points.length >= 2) finalizeCreation(active.draft);
+        else {
+          interactionRef.current = null;
+          chart.setDrawingDraft(null);
+        }
+        return;
+      }
+      if (active.kind === "handle") {
+        interactionRef.current = null;
+        chart.setPanEnabled(toolRef.current === "select");
+        if (active.current !== active.original) {
+          commitDrawings(
+            drawingsRef.current.map((d) => (d.id === active.original.id ? active.current : d)),
+            active.original.id,
+          );
+        }
+        return;
+      }
+      if (active.kind === "move") {
+        interactionRef.current = null;
+        chart.setPanEnabled(toolRef.current === "select");
+        if (active.moved) {
+          commitDrawings(
+            drawingsRef.current.map((d) => (d.id === active.original.id ? active.current : d)),
+            active.original.id,
+          );
+        }
+      }
+    };
+
+    const onDoubleClick = (e: MouseEvent) => {
+      const chart = chartRef.current;
+      if (!chart || toolRef.current !== "select" || !visibleRef.current) return;
+      const { x, y } = coords(e);
+      if (!inPlot(x, y)) return;
+      const bounds = chart.getPlotBounds();
+      const hit = hitTestDrawing(
+        x,
+        y,
+        drawingsRef.current,
+        (a) => chart.anchorToPixel(a),
+        (p) => chart.priceToY(p),
+        (t) => chart.timeToX(t),
+        bounds.width,
+        bounds.height,
+      );
+      if (hit && hit.type === "text") {
+        setSelectedId(hit.id);
+        setTextPrompt({ anchor: hit.point, x, y, value: hit.text, editingId: hit.id });
+      }
+    };
+
+    host.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    host.addEventListener("dblclick", onDoubleClick);
+    return () => {
+      host.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      host.removeEventListener("dblclick", onDoubleClick);
+    };
+  }, [commitDrawings]);
 
   const toggle = (key: string) =>
     setHidden((prev) => {
@@ -410,19 +1304,19 @@ export default function BacktestChart({ data, config, focus }: Props) {
   };
 
   const hasTrades = data.result.trades.length > 0;
-  const lowerRow = model.rsiKeys.length > 0 || model.hasMacd || model.atrKeys.length > 0;
+  const selectedDrawing = useMemo(() => drawings.find((d) => d.id === selectedId) ?? null, [drawings, selectedId]);
 
   return (
     <div ref={frameRef} className="chart-frame flex flex-col overflow-hidden rounded-xl border border-line bg-panel">
       <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-2">
-        {model.emaKeys.map((key, i) => (
+        {model.overlays.map((overlay) => (
           <ToggleChip
-            key={key}
-            pressed={!hidden.has(key)}
-            onClick={() => toggle(key)}
-            swatch={<span className="h-0.5 w-3.5 rounded-full" style={{ backgroundColor: emaColor(key, i) }} />}
+            key={overlay.key}
+            pressed={!hidden.has(overlay.key)}
+            onClick={() => toggle(overlay.key)}
+            swatch={<Swatch color={overlay.color} dashed={overlay.dashed} />}
           >
-            {seriesLabel(key)}
+            {overlay.label}
           </ToggleChip>
         ))}
         {hasTrades && (
@@ -439,15 +1333,16 @@ export default function BacktestChart({ data, config, focus }: Props) {
             Trades
           </ToggleChip>
         )}
-        {model.hasStop && (
+        {model.levels.map((level) => (
           <ToggleChip
-            pressed={!hidden.has("stop")}
-            onClick={() => toggle("stop")}
-            swatch={<span className="w-3.5 border-t border-dashed border-sell" />}
+            key={level.key}
+            pressed={!hidden.has(level.key)}
+            onClick={() => toggle(level.key)}
+            swatch={<Swatch color={level.color} dashed />}
           >
-            Trailing stop
+            {level.label}
           </ToggleChip>
-        )}
+        ))}
         <ToggleChip
           pressed={!hidden.has("volume")}
           onClick={() => toggle("volume")}
@@ -487,79 +1382,137 @@ export default function BacktestChart({ data, config, focus }: Props) {
         </div>
       </div>
 
-      <div className={cn("relative", fullscreen && "min-h-0 flex-1")}>
-        <div
-          ref={legendRef}
-          className="pointer-events-none absolute left-3 top-2 z-10 flex max-w-[calc(100%-7rem)] flex-col gap-0.5 text-[11px] leading-4 text-muted tabular-nums"
-        >
-          <div className="flex flex-wrap items-center gap-x-2.5">
-            <span className="font-semibold text-fg">BTC/USDT · {timeframeLabel(config.timeframe)}</span>
-            <span data-k="date" className="text-faint" />
-            <span>
-              O <span data-k="o" className="text-fg" />
-            </span>
-            <span>
-              H <span data-k="h" className="text-fg" />
-            </span>
-            <span>
-              L <span data-k="l" className="text-fg" />
-            </span>
-            <span>
-              C <span data-k="c" className="text-fg" />
-            </span>
-            <span data-k="chg" />
-          </div>
-          {(model.emaKeys.length > 0 || model.hasStop) && (
-            <div className="flex flex-wrap items-center gap-x-2.5">
-              {model.emaKeys.map((key, i) => (
-                <span key={key} className={cn("inline-flex items-center gap-1", hidden.has(key) && "opacity-40")}>
-                  <span className="h-0.5 w-2.5 rounded-full" style={{ backgroundColor: emaColor(key, i) }} />
-                  {seriesLabel(key)} <span data-k={key} className="text-fg" />
-                </span>
-              ))}
-              {model.hasStop && (
-                <span className={cn("inline-flex items-center gap-1", hidden.has("stop") && "opacity-40")}>
-                  <span className="w-2.5 border-t border-dashed border-sell" />
-                  Stop <span data-k="stop" className="text-fg" />
-                </span>
-              )}
-            </div>
-          )}
-          {lowerRow && (
-            <div className="flex flex-wrap items-center gap-x-2.5">
-              {model.rsiKeys.map((key, i) => (
-                <span key={key} className="inline-flex items-center gap-1">
-                  <span className="h-0.5 w-2.5 rounded-full" style={{ backgroundColor: CHART.rsi[i % CHART.rsi.length] }} />
-                  {seriesLabel(key)} <span data-k={key} className="text-fg" />
-                </span>
-              ))}
-              {model.hasMacd && (
-                <>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-0.5 w-2.5 rounded-full" style={{ backgroundColor: CHART.macd }} />
-                    MACD <span data-k="macd" className="text-fg" />
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-0.5 w-2.5 rounded-full" style={{ backgroundColor: CHART.signal }} />
-                    Signal <span data-k="macd_signal" className="text-fg" />
-                  </span>
-                </>
-              )}
-              {model.atrKeys.map((key) => (
-                <span key={key} className="inline-flex items-center gap-1">
-                  <span className="h-0.5 w-2.5 rounded-full" style={{ backgroundColor: CHART.atr }} />
-                  {seriesLabel(key)} <span data-k={key} className="text-fg" />
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-        <div
-          ref={hostRef}
-          className={cn(fullscreen ? "absolute inset-0" : "h-[calc(330px+var(--sub)*105px)] sm:h-[calc(450px+var(--sub)*135px)]")}
-          style={{ "--sub": model.subPanes } as CSSProperties}
+      <div className={cn("flex min-w-0", fullscreen && "min-h-0 flex-1")}>
+        <DrawingRail
+          tool={tool}
+          onSelectTool={selectTool}
+          magnet={magnet}
+          onToggleMagnet={() => setMagnet((v) => !v)}
+          stayInMode={stayInMode}
+          onToggleStayInMode={() => setStayInMode((v) => !v)}
+          visible={drawingsVisible}
+          onToggleVisible={() => setDrawingsVisible((v) => !v)}
+          canUndo={past.length > 0}
+          canRedo={future.length > 0}
+          onUndo={undo}
+          onRedo={redo}
+          drawingCount={drawings.length}
+          onClearAll={clearAllDrawings}
         />
+
+        <div className={cn("relative min-w-0 flex-1", fullscreen && "min-h-0")}>
+          <div
+            ref={legendRef}
+            className="pointer-events-none absolute left-3 top-2 z-10 flex max-w-[calc(100%-7rem)] flex-col gap-0.5 text-[11px] leading-4 text-muted tabular-nums"
+          >
+            <div className="flex flex-wrap items-center gap-x-2.5">
+              <span className="font-semibold text-fg">BTC/USDT · {timeframeLabel(config.timeframe)}</span>
+              <span data-k="date" className="text-faint" />
+              <span>
+                O <span data-k="o" className="text-fg" />
+              </span>
+              <span>
+                H <span data-k="h" className="text-fg" />
+              </span>
+              <span>
+                L <span data-k="l" className="text-fg" />
+              </span>
+              <span>
+                C <span data-k="c" className="text-fg" />
+              </span>
+              <span data-k="chg" />
+            </div>
+            {(model.overlays.length > 0 || model.levels.length > 0) && (
+              <div className="flex flex-wrap items-center gap-x-2.5">
+                {model.overlays.map((overlay) => (
+                  <span key={overlay.key} className={cn("inline-flex items-center gap-1", hidden.has(overlay.key) && "opacity-40")}>
+                    <Swatch color={overlay.color} dashed={overlay.dashed} />
+                    {overlay.label}
+                    {overlay.parts.map((part, i) => (
+                      <span key={part.key}>
+                        {i > 0 && <span className="text-faint">· </span>}
+                        <span data-k={part.key} className="text-fg" />
+                      </span>
+                    ))}
+                  </span>
+                ))}
+                {model.levels.map((level) => (
+                  <span key={level.key} className={cn("inline-flex items-center gap-1", hidden.has(level.key) && "opacity-40")}>
+                    <Swatch color={level.color} dashed />
+                    {level.label} <span data-k={level.key} className="text-fg" />
+                  </span>
+                ))}
+              </div>
+            )}
+            {model.panes.length > 0 && (
+              <div className="flex flex-wrap items-center gap-x-2.5">
+                {model.panes.flatMap((spec) =>
+                  spec.series.map((item) => (
+                    <span key={item.key} className="inline-flex items-center gap-1">
+                      <Swatch color={item.color} />
+                      {item.label} <span data-k={item.key} className="text-fg" />
+                    </span>
+                  )),
+                )}
+              </div>
+            )}
+          </div>
+
+          {textPrompt && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitTextPrompt();
+              }}
+              style={{
+                left: `clamp(8px, ${Math.round(textPrompt.x)}px, calc(100% - 236px))`,
+                top: `clamp(8px, ${Math.round(textPrompt.y - 18)}px, calc(100% - 48px))`,
+              }}
+              className="absolute z-20 flex items-center gap-1.5 rounded-lg border border-brand/60 bg-panel/95 p-1.5 shadow-lg shadow-black/60 backdrop-blur"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={textPrompt.value}
+                maxLength={80}
+                placeholder="Type note…"
+                onChange={(e) => setTextPrompt((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setTextPrompt(null);
+                  }
+                }}
+                className="h-7 w-40 rounded border border-line bg-canvas px-2 text-xs text-fg placeholder:text-faint focus:border-brand focus:outline-none"
+              />
+              <Button size="xs" variant="primary" type="submit">
+                Save
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setTextPrompt(null)}>
+                Cancel
+              </Button>
+            </form>
+          )}
+
+          <div
+            ref={hostRef}
+            className={cn(fullscreen ? "absolute inset-0" : "h-[calc(330px+var(--sub)*105px)] sm:h-[calc(450px+var(--sub)*135px)]")}
+            style={{ "--sub": model.subPanes } as CSSProperties}
+          />
+        </div>
       </div>
+
+      <DrawingStatusBar
+        tool={tool}
+        selected={selectedDrawing}
+        activeStyle={style}
+        drawingCount={drawings.length}
+        visible={drawingsVisible}
+        onChangeStyle={changeStyle}
+        onFlipPosition={flipSelectedPosition}
+        onEditText={openEditSelectedText}
+        onDeleteSelected={deleteSelected}
+      />
     </div>
   );
 }

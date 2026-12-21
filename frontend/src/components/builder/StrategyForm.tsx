@@ -11,11 +11,27 @@ import type { FormErrors } from "@/lib/validate";
 import { RuleEditor } from "./RuleEditor";
 
 type RuleList = "buy_rules" | "sell_rules" | "filters";
+type LogicKey = "buy_logic" | "sell_logic";
 
-const SECTIONS: { key: RuleList; title: string; hint: string; dot: string; first: string }[] = [
-  { key: "buy_rules", title: "Entry conditions", hint: "Buy when all of these are true", dot: "bg-buy", first: "rsi" },
-  { key: "sell_rules", title: "Exit conditions", hint: "Sell when all of these are true", dot: "bg-sell", first: "rsi" },
-  { key: "filters", title: "Filters", hint: "Only enter while all of these are true", dot: "bg-faint", first: "price" },
+interface RuleSection {
+  key: RuleList;
+  title: string;
+  /** `all`/`any` is filled in from the section's logic mode. */
+  hint: (quantifier: string) => string;
+  dot: string;
+  first: string;
+  logic?: LogicKey;
+}
+
+const SECTIONS: RuleSection[] = [
+  { key: "buy_rules", title: "Entry conditions", hint: (q) => `Buy when ${q} of these are true`, dot: "bg-buy", first: "rsi", logic: "buy_logic" },
+  { key: "sell_rules", title: "Exit conditions", hint: (q) => `Sell when ${q} of these are true`, dot: "bg-sell", first: "rsi", logic: "sell_logic" },
+  { key: "filters", title: "Filters", hint: () => "Only enter while all of these are true", dot: "bg-faint", first: "price" },
+];
+
+const LOGIC_OPTIONS = [
+  { value: "and" as const, label: "All (AND)" },
+  { value: "or" as const, label: "Any (OR)" },
 ];
 
 function Section({ title, hint, action, children }: { title: ReactNode; hint?: string; action?: ReactNode; children?: ReactNode }) {
@@ -30,6 +46,37 @@ function Section({ title, hint, action, children }: { title: ReactNode; hint?: s
       </div>
       {children}
     </section>
+  );
+}
+
+/** One risk control: a label, an on/off switch and the inputs it reveals. */
+function RiskRow({
+  label,
+  hint,
+  checked,
+  onToggle,
+  error,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  onToggle: (on: boolean) => void;
+  error?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-fg">{label}</p>
+          {hint && <p className="mt-0.5 text-[11px] leading-4 text-faint">{hint}</p>}
+        </div>
+        <Switch label={label} checked={checked} onChange={onToggle} />
+      </div>
+      {checked && children && <div className="mt-2">{children}</div>}
+      {checked && error && <p className="mt-1.5 text-xs text-down">{error}</p>}
+    </div>
   );
 }
 
@@ -181,6 +228,7 @@ export function StrategyForm({
 
       {SECTIONS.map((section) => {
         const rules = c[section.key];
+        const mode = section.logic ? c[section.logic] : "and";
         return (
           <Section
             key={section.key}
@@ -191,13 +239,23 @@ export function StrategyForm({
                 {rules.length > 0 && <span className="font-normal text-faint">{rules.length}</span>}
               </>
             }
-            hint={section.hint}
+            hint={section.hint(mode === "or" ? "any" : "all")}
             action={
-              rules.length > 0 && (
-                <Button size="xs" variant="ghost" icon="plus" onClick={() => addRule(section.key, section.first)}>
-                  Add
-                </Button>
-              )
+              <div className="flex items-center gap-1.5">
+                {section.logic && rules.length >= 2 && (
+                  <Segmented
+                    label={`${section.title}: match all or any`}
+                    value={mode}
+                    onChange={(value) => setConfig({ [section.logic as LogicKey]: value })}
+                    options={LOGIC_OPTIONS}
+                  />
+                )}
+                {rules.length > 0 && (
+                  <Button size="xs" variant="ghost" icon="plus" onClick={() => addRule(section.key, section.first)}>
+                    Add
+                  </Button>
+                )}
+              </div>
             }
           >
             <div className="space-y-2">
@@ -225,42 +283,145 @@ export function StrategyForm({
         );
       })}
 
-      <Section
-        title="Trailing stop"
-        hint="Exit when price falls a multiple of ATR below its highest point since entry"
-        action={
-          <Switch
-            label="Trailing stop"
-            checked={c.trailing_stop_atr !== null}
-            onChange={(on) => setConfig({ trailing_stop_atr: on ? 3 : null })}
-          />
-        }
-      >
-        {c.trailing_stop_atr !== null && (
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Distance">
+      <Section title="Risk management" hint="Protective exits, applied on top of your exit conditions">
+        <div className="space-y-2">
+          <RiskRow
+            label="Stop loss (%)"
+            hint="Exit when price falls this far below the entry price"
+            checked={c.stop_loss_pct !== null}
+            onToggle={(on) => setConfig({ stop_loss_pct: on ? 5 : null })}
+            error={errors.stop_loss_pct}
+          >
+            {c.stop_loss_pct !== null && (
               <NumberInput
-                aria-label="Trailing stop distance in ATRs"
-                suffix="× ATR"
+                aria-label="Stop loss in percent below the entry price"
+                prefix="−"
+                suffix="%"
                 min={0.1}
-                max={50}
+                max={99}
                 step={0.5}
-                value={c.trailing_stop_atr}
-                onChange={(trailing_stop_atr) => setConfig({ trailing_stop_atr })}
+                value={c.stop_loss_pct}
+                onChange={(stop_loss_pct) => setConfig({ stop_loss_pct })}
               />
-            </Field>
-            <Field label="ATR period">
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Take profit (%)"
+            hint="Exit when price rises this far above the entry price"
+            checked={c.take_profit_pct !== null}
+            onToggle={(on) => setConfig({ take_profit_pct: on ? 15 : null })}
+            error={errors.take_profit_pct}
+          >
+            {c.take_profit_pct !== null && (
               <NumberInput
-                aria-label="ATR period"
-                integer
-                min={1}
-                max={1000}
-                value={c.trailing_stop_atr_period}
-                onChange={(trailing_stop_atr_period) => setConfig({ trailing_stop_atr_period })}
+                aria-label="Take profit in percent above the entry price"
+                prefix="+"
+                suffix="%"
+                min={0.1}
+                max={10000}
+                step={1}
+                value={c.take_profit_pct}
+                onChange={(take_profit_pct) => setConfig({ take_profit_pct })}
               />
-            </Field>
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Trailing stop (ATR)"
+            hint="Exit when price falls a multiple of ATR below its highest point since entry"
+            checked={c.trailing_stop_atr !== null}
+            onToggle={(on) => setConfig({ trailing_stop_atr: on ? 3 : null })}
+          >
+            {c.trailing_stop_atr !== null && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Distance">
+                  <NumberInput
+                    aria-label="Trailing stop distance in ATRs"
+                    suffix="× ATR"
+                    min={0.1}
+                    max={50}
+                    step={0.5}
+                    value={c.trailing_stop_atr}
+                    onChange={(trailing_stop_atr) => setConfig({ trailing_stop_atr })}
+                  />
+                </Field>
+                <Field label="ATR period">
+                  <NumberInput
+                    aria-label="ATR period"
+                    integer
+                    min={1}
+                    max={1000}
+                    value={c.trailing_stop_atr_period}
+                    onChange={(trailing_stop_atr_period) => setConfig({ trailing_stop_atr_period })}
+                  />
+                </Field>
+              </div>
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Trailing stop (%)"
+            hint="Exit when price falls this far below its highest point since entry"
+            checked={c.trailing_stop_pct !== null}
+            onToggle={(on) => setConfig({ trailing_stop_pct: on ? 8 : null })}
+            error={errors.trailing_stop_pct}
+          >
+            {c.trailing_stop_pct !== null && (
+              <NumberInput
+                aria-label="Trailing stop in percent below the high since entry"
+                prefix="−"
+                suffix="%"
+                min={0.1}
+                max={99}
+                step={0.5}
+                value={c.trailing_stop_pct}
+                onChange={(trailing_stop_pct) => setConfig({ trailing_stop_pct })}
+              />
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Max drawdown limit (%)"
+            hint="Liquidate at candle close and pause all further trades if equity drops this far from peak"
+            checked={c.max_drawdown_pct !== null}
+            onToggle={(on) => setConfig({ max_drawdown_pct: on ? 20 : null })}
+            error={errors.max_drawdown_pct}
+          >
+            {c.max_drawdown_pct !== null && (
+              <NumberInput
+                aria-label="Maximum drawdown in percent from peak equity"
+                prefix="−"
+                suffix="%"
+                min={0.1}
+                max={99}
+                step={1}
+                value={c.max_drawdown_pct}
+                onChange={(max_drawdown_pct) => setConfig({ max_drawdown_pct })}
+              />
+            )}
+          </RiskRow>
+
+          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">Re-entry cooldown</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-faint">Candles to wait after closing a trade before re-entering</p>
+              </div>
+              <NumberInput
+                size="sm"
+                aria-label="Re-entry cooldown in candles"
+                integer
+                min={0}
+                max={500}
+                value={c.cooldown_candles}
+                onChange={(cooldown_candles) => setConfig({ cooldown_candles })}
+                className="w-20 shrink-0"
+              />
+            </div>
+            {errors.cooldown_candles && <p className="mt-1.5 text-xs text-down">{errors.cooldown_candles}</p>}
           </div>
-        )}
+        </div>
       </Section>
     </div>
   );

@@ -1,5 +1,7 @@
 import uuid
 
+import numpy as np
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -153,6 +155,121 @@ def test_saved_backtest_is_recorded(api, fake_db, monkeypatch):
 
     latest = api.get(f"/backtest/{sid}").json()
     assert latest["id"] == body["result"]["id"]
+
+
+def test_new_indicator_series_reach_the_chart(api):
+    config = {
+        **RSI_CONFIG,
+        "buy_rules": [
+            {"indicator": "stoch_k", "params": {"period": 14}, "comparator": "<", "value": 20},
+            {"indicator": "price", "params": {}, "comparator": "crosses_above", "value": "donchian_high_20"},
+        ],
+        "sell_rules": [{"indicator": "adx", "params": {"period": 14}, "comparator": "<", "value": 20}],
+        "filters": [
+            {"indicator": "volume_ratio", "params": {"period": 20}, "comparator": ">", "value": 1},
+            {"indicator": "drawdown", "params": {"period": 90}, "comparator": "<", "value": 30},
+            {"indicator": "bb_lower", "params": {"period": 20}, "comparator": "<", "value": "price"},
+            {"indicator": "sma", "params": {"period": 50}, "comparator": "<", "value": "price"},
+            {"indicator": "roc", "params": {"period": 14}, "comparator": ">", "value": -50},
+        ],
+    }
+    body = api.post("/backtest/", json={"config": config}).json()
+    n = len(body["candles"]["time"])
+    expected = {"stoch_k_14", "stoch_d_14", "donchian_high_20", "donchian_low_20", "adx_14",
+                "volume_ratio_20", "drawdown_90", "bb_lower_20", "bb_middle_20", "bb_upper_20",
+                "sma_50", "roc_14"}
+    assert set(body["indicators"]) == expected
+    assert all(len(v) == n for v in body["indicators"].values())
+    # ROC is undefined over its first candles; the payload carries that through as null.
+    assert body["indicators"]["roc_14"][:14] == [None] * 14
+
+
+def test_fear_greed_series_reaches_the_chart(api, monkeypatch):
+    import app.services.indicators as indicators
+
+    monkeypatch.setattr(indicators, "get_fear_greed_series",
+                        lambda ts: np.linspace(10.0, 90.0, len(ts)))
+    config = {**RSI_CONFIG,
+              "filters": [{"indicator": "fear_greed", "params": {}, "comparator": "<", "value": 80}]}
+    body = api.post("/backtest/", json={"config": config}).json()
+    assert set(body["indicators"]) == {"rsi_14", "fear_greed"}
+    assert body["indicators"]["fear_greed"][0] == 10.0
+    assert body["indicators"]["fear_greed"][-1] == 90.0
+
+
+def test_sentiment_errors_are_mapped(api, monkeypatch):
+    import app.services.indicators as indicators
+    from app.services.data_fetcher import MarketDataError
+
+    def boom(_timestamps):
+        raise MarketDataError("Alternative.me is down")
+
+    monkeypatch.setattr(indicators, "get_fear_greed_series", boom)
+    config = {**RSI_CONFIG,
+              "filters": [{"indicator": "fear_greed", "params": {}, "comparator": "<", "value": 80}]}
+    resp = api.post("/backtest/", json={"config": config})
+    assert resp.status_code == 502 and "Alternative.me is down" in resp.json()["detail"]
+
+
+def test_stop_loss_and_take_profit_series(api):
+    config = {**RSI_CONFIG, "stop_loss_pct": 3, "take_profit_pct": 5}
+    body = api.post("/backtest/", json={"config": config}).json()
+    n = len(body["candles"]["time"])
+    for key in ("stop_loss", "take_profit"):
+        assert len(body[key]) == n
+        assert any(v is None for v in body[key]) and any(isinstance(v, float) for v in body[key])
+    assert "trailing_stop" not in body  # no trailing stop was configured
+    assert {t["exit_reason"] for t in body["result"]["trades"]} <= {
+        "stop_loss", "take_profit", "sell_rule", "end_of_data"}
+
+
+def test_max_drawdown_halt_is_reported(api):
+    body = api.post("/backtest/", json={"config": {**RSI_CONFIG, "max_drawdown_pct": 1}}).json()
+    result = body["result"]
+    assert result["halted_by_drawdown"] is True
+    assert result["drawdown_halt_date"].endswith("Z")
+    # Nothing trades after the breaker fires, so equity is flat from there on.
+    halt = body["candles"]["time"].index(
+        int(pd.Timestamp(result["drawdown_halt_date"]).timestamp()))
+    assert len(set(body["equity"][halt:])) == 1
+
+
+def test_no_halt_is_reported_by_default(api):
+    result = api.post("/backtest/", json={"config": RSI_CONFIG}).json()["result"]
+    assert result["halted_by_drawdown"] is False
+    assert result["drawdown_halt_date"] is None
+    assert "stop_loss" not in result and "take_profit" not in result
+
+
+def test_risk_and_logic_settings_round_trip(api):
+    config = {
+        **RSI_CONFIG,
+        "buy_logic": "OR", "sell_logic": "or",
+        "stop_loss_pct": 4.5, "take_profit_pct": 12, "trailing_stop_pct": 8,
+        "max_drawdown_pct": 25, "cooldown_candles": 6,
+    }
+    saved = create(api, config=config)["config"]
+    assert saved["buy_logic"] == "or" and saved["sell_logic"] == "or"
+    assert saved["stop_loss_pct"] == 4.5 and saved["take_profit_pct"] == 12
+    assert saved["trailing_stop_pct"] == 8 and saved["max_drawdown_pct"] == 25
+    assert saved["cooldown_candles"] == 6
+    assert api.post("/backtest/", json={"config": config}).status_code == 200
+
+
+@pytest.mark.parametrize("patch, fragment", [
+    ({"buy_logic": "xor"}, "buy_logic"),
+    ({"sell_logic": "nand"}, "sell_logic"),
+    ({"stop_loss_pct": 100}, "stop_loss_pct"),
+    ({"trailing_stop_pct": 120}, "trailing_stop_pct"),
+    ({"take_profit_pct": 20000}, "take_profit_pct"),
+    ({"max_drawdown_pct": 100}, "max_drawdown_pct"),
+    ({"cooldown_candles": -1}, "cooldown_candles"),
+    ({"cooldown_candles": 1000}, "cooldown_candles"),
+])
+def test_invalid_risk_settings_are_422(api, patch, fragment):
+    resp = api.post("/strategies/", json={"name": "bad", "config": {**RSI_CONFIG, **patch}})
+    assert resp.status_code == 422 and fragment in resp.text
+    assert api.post("/backtest/", json={"config": {**RSI_CONFIG, **patch}}).status_code == 422
 
 
 def test_trailing_stop_series(api):

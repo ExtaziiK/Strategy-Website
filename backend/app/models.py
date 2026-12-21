@@ -15,21 +15,47 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-INDICATORS = ("price", "ema", "rsi", "atr", "macd", "macd_signal", "macd_hist")
 COMPARATORS = (">", "<", "crosses_above", "crosses_below")
 EXCHANGES = ("binance", "kraken", "hyperliquid")
-PERIOD_INDICATORS = {"ema": 20, "rsi": 14, "atr": 14}  # indicator -> default period
+LOGIC_MODES = ("and", "or")
 MAX_PERIOD = 1000
 MAX_RULES = 20
 
-_REF_RE = re.compile(r"^(?:price|macd|macd_signal|macd_hist|(ema|rsi|atr)_(\d+))$")
+# indicator -> default period. Must stay in sync with indicators.DEFAULT_PERIODS.
+PERIOD_INDICATORS = {
+    "ema": 20,
+    "sma": 50,
+    "rsi": 14,
+    "atr": 14,
+    "bb_upper": 20,
+    "bb_middle": 20,
+    "bb_lower": 20,
+    "donchian_high": 20,
+    "donchian_low": 20,
+    "stoch_k": 14,
+    "stoch_d": 14,
+    "adx": 14,
+    "roc": 14,
+    "volume_ratio": 20,
+    "drawdown": 90,
+}
+# Indicators that are a single series, with no period to choose.
+PLAIN_INDICATORS = ("price", "macd", "macd_signal", "macd_hist", "fear_greed")
+INDICATORS = PLAIN_INDICATORS + tuple(PERIOD_INDICATORS)
+
+_REF_HELP = ("price, macd, macd_signal, macd_hist, fear_greed, or <indicator>_<period> "
+             "(" + ", ".join(PERIOD_INDICATORS) + ")")
+_REF_RE = re.compile(
+    r"^(?:" + "|".join(PLAIN_INDICATORS)
+    + r"|(" + "|".join(sorted(PERIOD_INDICATORS, key=lambda k: (-len(k), k))) + r")_(\d+))$"
+)
 _TIMEFRAME_RE = re.compile(r"^(\d+)([hdw])$")
 
 
 # ── Stored shape (lenient) ────────────────────────────────────────────────────
 
 class StrategyRule(BaseModel):
-    indicator: str          # "price", "ema", "rsi", "atr", "macd", "macd_signal", "macd_hist"
+    indicator: str          # anything in INDICATORS, e.g. "price", "rsi", "adx", "fear_greed"
     params: dict = {}       # e.g. {"period": 14}
     comparator: str         # ">", "<", "crosses_above", "crosses_below"
     value: float | str      # numeric threshold or another indicator like "ema_200"
@@ -49,6 +75,13 @@ class StrategyConfig(BaseModel):
     end_date: Optional[str] = None              # custom end date, ISO, inclusive (defaults to now)
     trailing_stop_atr: Optional[float] = None   # ATR multiplier for the trailing stop (e.g. 2.0)
     trailing_stop_atr_period: int = 14
+    buy_logic: str = "and"                      # "and" = every buy rule, "or" = any buy rule
+    sell_logic: str = "and"                     # "and" = every sell rule, "or" = any sell rule
+    stop_loss_pct: Optional[float] = None        # % below the entry price (e.g. 5.0 = -5%)
+    take_profit_pct: Optional[float] = None      # % above the entry price (e.g. 10.0 = +10%)
+    trailing_stop_pct: Optional[float] = None    # % below the high watermark since entry
+    max_drawdown_pct: Optional[float] = None     # portfolio circuit breaker: stop trading below it
+    cooldown_candles: int = 0                    # candles to wait after an exit before re-entering
 
 
 # ── Validated input (strict) ─────────────────────────────────────────────────
@@ -65,7 +98,15 @@ def _parse_date(value: str) -> datetime:
 
 
 class RuleInput(StrategyRule):
-    indicator: Literal["price", "ema", "rsi", "atr", "macd", "macd_signal", "macd_hist"]
+    # Kept in sync with INDICATORS by test_models.test_indicator_literal_matches_indicators.
+    indicator: Literal[
+        "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+        "ema", "sma", "rsi", "atr",
+        "bb_upper", "bb_middle", "bb_lower",
+        "donchian_high", "donchian_low",
+        "stoch_k", "stoch_d",
+        "adx", "roc", "volume_ratio", "drawdown",
+    ]
     comparator: Literal[">", "<", "crosses_above", "crosses_below"]
     delta_pct: float = Field(0.0, ge=0, le=100)
 
@@ -76,7 +117,7 @@ class RuleInput(StrategyRule):
 
     @model_validator(mode="after")
     def _normalize(self) -> "RuleInput":
-        # Period: only meaningful for EMA / RSI / ATR; always an integer in range.
+        # Period: only meaningful for the indicators that take one; always an integer in range.
         if self.indicator in PERIOD_INDICATORS:
             raw = self.params.get("period", PERIOD_INDICATORS[self.indicator])
             try:
@@ -101,8 +142,7 @@ class RuleInput(StrategyRule):
                 match = _REF_RE.match(text)
                 if not match:
                     raise ValueError(
-                        f"Invalid comparison value '{self.value}'. Use a number or one of: "
-                        "price, ema_N, rsi_N, atr_N, macd, macd_signal, macd_hist"
+                        f"Invalid comparison value '{self.value}'. Use a number or one of: {_REF_HELP}"
                     ) from None
                 if match.group(2) is not None and not 1 <= int(match.group(2)) <= MAX_PERIOD:
                     raise ValueError(f"Period in '{self.value}' must be between 1 and {MAX_PERIOD}")
@@ -123,10 +163,17 @@ class StrategyConfigInput(StrategyConfig):
     lookback_days: int = Field(365, ge=1, le=3650)
     trailing_stop_atr: Optional[float] = Field(None, le=50)
     trailing_stop_atr_period: int = Field(14, ge=1, le=MAX_PERIOD)
+    buy_logic: Literal["and", "or"] = "and"
+    sell_logic: Literal["and", "or"] = "and"
+    stop_loss_pct: Optional[float] = Field(None, le=99)
+    take_profit_pct: Optional[float] = Field(None, le=10000)
+    trailing_stop_pct: Optional[float] = Field(None, le=99)
+    max_drawdown_pct: Optional[float] = Field(None, le=99)
+    cooldown_candles: int = Field(0, ge=0, le=500)
 
-    @field_validator("exchange", mode="before")
+    @field_validator("exchange", "buy_logic", "sell_logic", mode="before")
     @classmethod
-    def _normalize_exchange(cls, v):
+    def _normalize_choice(cls, v):
         return v.strip().lower() if isinstance(v, str) else v
 
     @field_validator("timeframe")
@@ -137,10 +184,11 @@ class StrategyConfigInput(StrategyConfig):
             raise ValueError("timeframe must be a number from 1 to 1000 followed by h, d or w (e.g. 4h, 1d, 2w)")
         return f"{int(match.group(1))}{match.group(2)}"
 
-    @field_validator("trailing_stop_atr")
+    @field_validator("trailing_stop_atr", "stop_loss_pct", "take_profit_pct",
+                     "trailing_stop_pct", "max_drawdown_pct")
     @classmethod
-    def _validate_trailing_stop(cls, v: Optional[float]) -> Optional[float]:
-        # 0 / negative used to mean "off" in older saved configs.
+    def _off_when_not_positive(cls, v: Optional[float]) -> Optional[float]:
+        # 0 / negative used to mean "off" in older saved configs (and in the editor's empty state).
         return v if v is not None and v > 0 else None
 
     @field_validator("start_date", "end_date")
@@ -196,7 +244,8 @@ class TradeRecord(BaseModel):
     exit_price: float
     pnl: float
     pnl_pct: float
-    exit_reason: Optional[str] = None  # "sell_rule", "trailing_stop", "end_of_data"
+    # "sell_rule", "trailing_stop", "stop_loss", "take_profit", "max_drawdown", "end_of_data"
+    exit_reason: Optional[str] = None
 
 
 class EquityPoint(BaseModel):
@@ -225,5 +274,7 @@ class BacktestResultResponse(BaseModel):
     sharpe_ratio: Optional[float] = None    # annualised, from per-candle equity returns
     winning_trades: int = 0
     losing_trades: int = 0
+    halted_by_drawdown: bool = False        # the max-drawdown circuit breaker stopped the run
+    drawdown_halt_date: Optional[str] = None
     trades: list[TradeRecord]
     equity_curve: list[EquityPoint] = []    # only populated in stored results
