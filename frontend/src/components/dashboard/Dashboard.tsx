@@ -4,10 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Skeleton } from "@/components/ui/misc";
+import { Alert, Badge, Skeleton } from "@/components/ui/misc";
 import { api } from "@/lib/api";
-import { errorMessage, timeframeLabel } from "@/lib/format";
-import { describeRules } from "@/lib/rules";
+import { cn, errorMessage, timeframeLabel } from "@/lib/format";
+import { describeRules, directionBadge, directionOf } from "@/lib/rules";
 import { cachedStrategies, forgetStrategy, rememberStrategies } from "@/lib/store";
 import { TEMPLATES } from "@/lib/templates";
 import type { Strategy } from "@/lib/types";
@@ -25,25 +25,41 @@ function sortStrategies(items: Strategy[], sort: Sort): Strategy[] {
 function Templates() {
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-      {TEMPLATES.map((t) => (
-        <Link
-          key={t.key}
-          href={`/strategy/new?template=${t.key}`}
-          className="group rounded-xl border border-line bg-panel p-4 transition-colors hover:border-brand/50 hover:bg-raised/40 focus-visible:outline-2 focus-visible:outline-brand"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">{t.name}</h3>
-            <span className="text-[11px] text-faint">{timeframeLabel(t.config.timeframe)}</span>
-          </div>
-          <p className="mt-1 text-xs text-muted">{t.description}</p>
-          <p className="mt-3 truncate text-[11px] text-faint" title={describeRules(t.config.buy_rules)}>
-            <span className="text-buy">Buy</span> {describeRules(t.config.buy_rules)}
-          </p>
-          <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-brand-soft">
-            Use template <Icon name="arrowRight" size={12} className="transition-transform group-hover:translate-x-0.5" />
-          </span>
-        </Link>
-      ))}
+      {TEMPLATES.map((t) => {
+        const dir = directionOf(t.config);
+        const side = directionBadge(t.config);
+        const buy = describeRules(t.config.buy_rules);
+        const short = describeRules(t.config.short_rules ?? [], t.config.short_logic);
+        return (
+          <Link
+            key={t.key}
+            href={`/strategy/new?template=${t.key}`}
+            className="group rounded-xl border border-line bg-panel p-4 transition-colors hover:border-brand/50 hover:bg-raised/40 focus-visible:outline-2 focus-visible:outline-brand"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">{t.name}</h3>
+              <span className="flex shrink-0 items-center gap-1.5">
+                {side && <Badge tone="short">{side}</Badge>}
+                <span className="text-[11px] text-faint">{timeframeLabel(t.config.timeframe)}</span>
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-muted">{t.description}</p>
+            {dir !== "short" && (
+              <p className="mt-3 truncate text-[11px] text-faint" title={buy}>
+                <span className="text-buy">Buy</span> {buy}
+              </p>
+            )}
+            {dir !== "long" && (
+              <p className={cn("truncate text-[11px] text-faint", dir === "short" ? "mt-3" : "mt-1")} title={short}>
+                <span className="text-short">Short</span> {short}
+              </p>
+            )}
+            <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-brand-soft">
+              Use template <Icon name="arrowRight" size={12} className="transition-transform group-hover:translate-x-0.5" />
+            </span>
+          </Link>
+        );
+      })}
     </div>
   );
 }

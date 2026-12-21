@@ -1,5 +1,5 @@
 import { formatNumber, splitTimeframe } from "./format";
-import { FIRST_CANDLE_DATE, type StrategyConfig, type StrategyRule } from "./types";
+import { DIRECTIONS, FIRST_CANDLE_DATE, type Direction, type StrategyConfig, type StrategyRule } from "./types";
 
 export interface IndicatorOption {
   value: string;
@@ -388,22 +388,46 @@ export function describeRules(rules: StrategyRule[], logic: "and" | "or" = "and"
   return rules.map(describeRule).join(logic === "or" ? " or " : " and ");
 }
 
-/** Everything that can close a position, as one readable line. */
-export function describeExits(config: StrategyConfig): string {
+/** The protective exits shared by both sides, as readable fragments. */
+function protectiveExits(config: StrategyConfig): string[] {
   return [
-    config.sell_rules.length ? describeRules(config.sell_rules, config.sell_logic ?? "and") : "",
     config.trailing_stop_atr ? `trailing stop ${formatNumber(config.trailing_stop_atr)}× ATR(${config.trailing_stop_atr_period})` : "",
     config.trailing_stop_pct ? `trailing stop ${formatNumber(config.trailing_stop_pct)}%` : "",
     config.stop_loss_pct ? `stop loss ${formatNumber(config.stop_loss_pct)}%` : "",
     config.take_profit_pct ? `take profit ${formatNumber(config.take_profit_pct)}%` : "",
-  ]
-    .filter(Boolean)
-    .join(" or ");
+  ].filter(Boolean);
+}
+
+/** Everything that can close a long position, as one readable line. */
+export function describeExits(config: StrategyConfig): string {
+  const rules = config.sell_rules.length ? describeRules(config.sell_rules, config.sell_logic ?? "and") : "";
+  return [rules, ...protectiveExits(config)].filter(Boolean).join(" or ");
+}
+
+/** Everything that can close a short position, as one readable line. */
+export function describeCovers(config: StrategyConfig): string {
+  const cover = config.cover_rules ?? [];
+  const rules = cover.length ? describeRules(cover, config.cover_logic ?? "and") : "";
+  return [rules, ...protectiveExits(config)].filter(Boolean).join(" or ");
+}
+
+export const directionOf = (config: StrategyConfig): Direction => config.direction ?? "long";
+
+export const leverageOf = (config: StrategyConfig): number =>
+  typeof config.leverage === "number" && Number.isFinite(config.leverage) && config.leverage > 1 ? config.leverage : 1;
+
+/** "Short only" / "Long & Short"; `null` for a plain long-only strategy. */
+export function directionBadge(config: StrategyConfig): string | null {
+  const dir = directionOf(config);
+  if (dir === "long") return null;
+  return DIRECTIONS.find((d) => d.value === dir)?.label ?? dir;
 }
 
 /** Short risk-management labels for the badge rows on cards and results. */
 export function riskBadges(config: StrategyConfig): string[] {
   const badges: string[] = [];
+  const leverage = leverageOf(config);
+  if (leverage > 1) badges.push(`${formatNumber(leverage)}× leverage`);
   if (config.stop_loss_pct) badges.push(`SL ${formatNumber(config.stop_loss_pct)}%`);
   if (config.take_profit_pct) badges.push(`TP ${formatNumber(config.take_profit_pct)}%`);
   if (config.trailing_stop_atr) badges.push(`Trail ${formatNumber(config.trailing_stop_atr)}× ATR`);
@@ -417,15 +441,39 @@ export function riskBadges(config: StrategyConfig): string[] {
 
 export type DraftRule = StrategyRule & { id: string };
 
-type DraftOnly = "buy_rules" | "sell_rules" | "filters" | "buy_logic" | "sell_logic" | "stop_loss_pct" | "take_profit_pct" | "trailing_stop_pct" | "max_drawdown_pct" | "cooldown_candles";
+type DraftOnly =
+  | "buy_rules"
+  | "sell_rules"
+  | "filters"
+  | "short_rules"
+  | "cover_rules"
+  | "short_filters"
+  | "direction"
+  | "buy_logic"
+  | "sell_logic"
+  | "short_logic"
+  | "cover_logic"
+  | "leverage"
+  | "stop_loss_pct"
+  | "take_profit_pct"
+  | "trailing_stop_pct"
+  | "max_drawdown_pct"
+  | "cooldown_candles";
 
 /** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
 export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   buy_rules: DraftRule[];
   sell_rules: DraftRule[];
   filters: DraftRule[];
+  short_rules: DraftRule[];
+  cover_rules: DraftRule[];
+  short_filters: DraftRule[];
+  direction: Direction;
   buy_logic: "and" | "or";
   sell_logic: "and" | "or";
+  short_logic: "and" | "or";
+  cover_logic: "and" | "or";
+  leverage: number;
   stop_loss_pct: number | null;
   take_profit_pct: number | null;
   trailing_stop_pct: number | null;
@@ -502,6 +550,9 @@ const logic = (value: string | null | undefined): "and" | "or" => (value === "or
 const count = (value: number | null | undefined): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
 
+const asDirection = (value: string | null | undefined): Direction =>
+  value === "short" || value === "both" ? value : "long";
+
 export function toDraft(name: string, config: StrategyConfig): Draft {
   const periodMode: Draft["periodMode"] = parseYearWindow(config.start_date, config.end_date)
     ? "years"
@@ -516,8 +567,16 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
       buy_rules: config.buy_rules.map(withId),
       sell_rules: config.sell_rules.map(withId),
       filters: (config.filters ?? []).map(withId),
+      short_rules: (config.short_rules ?? []).map(withId),
+      cover_rules: (config.cover_rules ?? []).map(withId),
+      short_filters: (config.short_filters ?? []).map(withId),
+      direction: asDirection(config.direction),
       buy_logic: logic(config.buy_logic),
       sell_logic: logic(config.sell_logic),
+      short_logic: logic(config.short_logic),
+      cover_logic: logic(config.cover_logic),
+      // Kept as saved (even if out of range) so validation can point at it instead of hiding it.
+      leverage: typeof config.leverage === "number" && Number.isFinite(config.leverage) ? config.leverage : 1,
       stop_loss_pct: positive(config.stop_loss_pct),
       take_profit_pct: positive(config.take_profit_pct),
       trailing_stop_pct: positive(config.trailing_stop_pct),
@@ -548,6 +607,13 @@ export function fromDraft(draft: Draft): StrategyConfig {
     buy_rules: c.buy_rules.map(stripRule),
     sell_rules: c.sell_rules.map(stripRule),
     filters: c.filters.map(stripRule),
+    direction: c.direction,
+    short_rules: c.short_rules.map(stripRule),
+    cover_rules: c.cover_rules.map(stripRule),
+    short_filters: c.short_filters.map(stripRule),
+    short_logic: c.short_logic,
+    cover_logic: c.cover_logic,
+    leverage: c.leverage,
     timeframe: `${amount}${unit}`,
     initial_balance: c.initial_balance,
     exchange: c.exchange,
@@ -567,9 +633,20 @@ export function fromDraft(draft: Draft): StrategyConfig {
   };
 }
 
+/** Every rule the engine actually evaluates for a config's direction. */
+export function activeRules(config: StrategyConfig): StrategyRule[] {
+  const dir = directionOf(config);
+  const rules: StrategyRule[] = [];
+  if (dir !== "short") rules.push(...config.buy_rules, ...config.sell_rules, ...(config.filters ?? []));
+  if (dir !== "long") {
+    rules.push(...(config.short_rules ?? []), ...(config.cover_rules ?? []), ...(config.short_filters ?? []));
+  }
+  return rules;
+}
+
 /** Rules that reference ATR (so the chart shows an ATR pane). */
 export function usesSeries(config: StrategyConfig, prefix: string): boolean {
-  return [...config.buy_rules, ...config.sell_rules, ...config.filters].some(
+  return activeRules(config).some(
     (r) => r.indicator === prefix || (typeof r.value === "string" && r.value.startsWith(`${prefix}_`)),
   );
 }

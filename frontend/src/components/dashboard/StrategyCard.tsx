@@ -5,7 +5,7 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { Badge } from "@/components/ui/misc";
 import { cn, errorMessage, formatPct, formatUsd, periodLabel, timeAgo, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
-import { describeExits, describeRules, riskBadges } from "@/lib/rules";
+import { describeCovers, describeExits, describeRules, directionBadge, directionOf, riskBadges } from "@/lib/rules";
 import { EXCHANGES, type Strategy } from "@/lib/types";
 
 function RuleLine({ label, dot, text }: { label: string; dot: string; text: string }) {
@@ -30,7 +30,11 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
   const [error, setError] = useState<string | null>(null);
   const exchange = EXCHANGES.find((e) => e.value === config.exchange)?.label ?? config.exchange;
   const exits = describeExits(config);
+  const covers = describeCovers(config);
   const risks = riskBadges(config);
+  const dir = directionOf(config);
+  const side = directionBadge(config);
+  const shortFilters = config.short_filters ?? [];
 
   const remove = async () => {
     setDeleting(true);
@@ -68,6 +72,7 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
             <Badge>{timeframeLabel(config.timeframe)}</Badge>
             <Badge>{periodLabel(config)}</Badge>
             <Badge>{exchange}</Badge>
+            {side && <Badge tone="short">{side}</Badge>}
             {config.position_size_pct < 100 && <Badge>{config.position_size_pct}% size</Badge>}
             {risks.map((label) => (
               <Badge key={label} tone="brand">
@@ -87,9 +92,24 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
       </header>
 
       <dl className="mt-4 space-y-1 text-xs">
-        <RuleLine label="Buy" dot="bg-buy" text={describeRules(config.buy_rules, config.buy_logic) || "—"} />
-        <RuleLine label="Sell" dot="bg-sell" text={exits || "End of period"} />
-        {config.filters.length > 0 && <RuleLine label="Only if" dot="bg-faint" text={describeRules(config.filters)} />}
+        {dir !== "short" && (
+          <>
+            <RuleLine label="Buy" dot="bg-buy" text={describeRules(config.buy_rules, config.buy_logic) || "—"} />
+            <RuleLine label="Sell" dot="bg-sell" text={exits || "End of period"} />
+            {config.filters.length > 0 && <RuleLine label="Only if" dot="bg-faint" text={describeRules(config.filters)} />}
+          </>
+        )}
+        {dir !== "long" && (
+          <>
+            <RuleLine
+              label="Short"
+              dot="bg-short"
+              text={describeRules(config.short_rules ?? [], config.short_logic) || "—"}
+            />
+            <RuleLine label="Cover" dot="bg-short-exit" text={covers || "End of period"} />
+            {shortFilters.length > 0 && <RuleLine label="Only if" dot="bg-faint" text={describeRules(shortFilters)} />}
+          </>
+        )}
       </dl>
 
       {r ? (
@@ -123,6 +143,9 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
             </ButtonLink>
             <ButtonLink href={routes.edit(id)} size="sm" variant="secondary" icon="edit">
               Edit
+            </ButtonLink>
+            <ButtonLink href={routes.bots(id)} size="sm" variant="secondary" icon="bolt" title="Launch a Hyperliquid trading bot from this strategy">
+              Deploy Bot
             </ButtonLink>
             <div className="ml-auto flex items-center gap-0.5">
               <ButtonLink href={routes.duplicate(id)} size="sm" variant="ghost" icon="copy" aria-label={`Duplicate ${name}`} title="Duplicate" />

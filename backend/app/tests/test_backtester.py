@@ -5,7 +5,7 @@ import pytest
 from app.models import StrategyConfig, StrategyRule
 from app.services import backtester
 from app.services.backtester import run_backtest
-from app.services.indicators import add_ema, add_macd, add_rsi
+from app.services.indicators import add_bollinger_bands, add_ema, add_macd, add_rsi
 
 
 def make_test_df():
@@ -161,16 +161,20 @@ def test_buy_and_hold_and_trade_stats(no_fees):
 # ── Fill prices ──────────────────────────────────────────────────────────────
 
 def test_price_cross_fills_at_threshold_or_gap_open(no_fees):
+    # Candle 0 is a warm-up: "price crosses <series>" reads the *previous* candle's series value
+    # (zero lookahead), so the threshold is undefined on the first candle and the crossing state
+    # only initialises on candle 1.
     df = frame(
         [
-            (95, 96, 94, 95),        # 0: below the level, initialises state
-            (96, 103, 95, 99),       # 1: high pierces 100 -> buy at the level
-            (104, 106, 103, 105),    # 2: stays above
-            (97, 98, 96, 97),        # 3: gaps below 100 -> sell at the open
-            (97, 98, 96, 97),        # 4: below
-            (101, 102, 100.5, 101.5),  # 5: gaps above -> buy at the open
+            (95, 96, 94, 95),        # 0: warm-up, the shifted threshold is still undefined
+            (95, 96, 94, 95),        # 1: below the level, initialises state
+            (96, 103, 95, 99),       # 2: high pierces 100 -> buy at the level
+            (104, 106, 103, 105),    # 3: stays above
+            (97, 98, 96, 97),        # 4: gaps below 100 -> sell at the open
+            (97, 98, 96, 97),        # 5: below
+            (101, 102, 100.5, 101.5),  # 6: gaps above -> buy at the open
         ],
-        ema_3=[100] * 6,
+        ema_3=[100] * 7,
     )
     config = StrategyConfig(
         buy_rules=[rule("price", "crosses_above", "ema_3")],
@@ -383,7 +387,9 @@ def test_intrabar_stop_beats_close_only_sell_rule(no_fees):
 
 
 def test_intrabar_price_cross_sell_above_stop_wins(no_fees):
-    df = frame([(100, 100, 100, 100), (100, 100, 90, 92)], rsi_14=[20, 50], ema_3=[97, 97])
+    # Candle 0 warms up the shifted series threshold; the trade is opened on candle 1.
+    df = frame([(100, 100, 100, 100), (100, 100, 100, 100), (100, 100, 90, 92)],
+               rsi_14=[50, 20, 50], ema_3=[97, 97, 97])
     config = StrategyConfig(
         buy_rules=[rule("rsi", "<", 30, period=14)],
         sell_rules=[rule("price", "crosses_below", "ema_3")],
@@ -640,8 +646,8 @@ def test_close_entry_ignores_prior_wick_on_entry_candle(no_fees):
 def test_intrabar_entry_activates_trailing_stop_on_same_candle(no_fees):
     """Entering intrabar via price cross immediately protects with stops on the same candle."""
     df = frame(
-        [(95, 96, 94, 95), (98, 105, 90, 92)],
-        ema_3=[100, 100],
+        [(95, 96, 94, 95), (95, 96, 94, 95), (98, 105, 90, 92)],  # candle 0 warms up the threshold
+        ema_3=[100, 100, 100],
     )
     config = StrategyConfig(
         buy_rules=[rule("price", "crosses_above", "ema_3")],
@@ -688,20 +694,21 @@ def test_intrabar_sub_candles_trigger_trailing_stop_mid_day(no_fees):
 
 def test_intrabar_sub_candles_catch_same_day_entry_and_stop(no_fees):
     """An intrabar breakout followed by a mid-day stop-out records both exact sub-bar timestamps."""
+    # Day 0 warms up the shifted ema_3 threshold; the breakout happens on day 2.
     daily = pd.DataFrame({
-        "timestamp": pd.date_range("2024-01-01", periods=2, freq="1d", tz="UTC"),
-        "open": [95.0, 98.0],
-        "high": [96.0, 108.0],
-        "low": [94.0, 96.0],
-        "close": [95.0, 102.0],
-        "volume": [1.0, 1.0],
-        "ema_3": [100.0, 100.0],
+        "timestamp": pd.date_range("2024-01-01", periods=3, freq="1d", tz="UTC"),
+        "open": [95.0, 95.0, 98.0],
+        "high": [96.0, 96.0, 108.0],
+        "low": [94.0, 94.0, 96.0],
+        "close": [95.0, 95.0, 102.0],
+        "volume": [1.0, 1.0, 1.0],
+        "ema_3": [100.0, 100.0, 100.0],
     })
     hourly = pd.DataFrame({
         "timestamp": pd.to_datetime([
-            "2024-01-02T03:00:00Z",
-            "2024-01-02T09:00:00Z",
-            "2024-01-02T15:00:00Z",
+            "2024-01-03T03:00:00Z",
+            "2024-01-03T09:00:00Z",
+            "2024-01-03T15:00:00Z",
         ]),
         "open": [98.0, 101.0, 107.0],
         "high": [101.0, 108.0, 107.0],
@@ -715,8 +722,8 @@ def test_intrabar_sub_candles_catch_same_day_entry_and_stop(no_fees):
         exchange=no_fees,
     )
     (trade,) = run_backtest(daily, config, intrabar=hourly).result.trades
-    assert trade.entry_date == "2024-01-02T03:00:00Z" and trade.entry_price == 100.0
-    assert trade.exit_date == "2024-01-02T15:00:00Z" and trade.exit_price == pytest.approx(103.68)
+    assert trade.entry_date == "2024-01-03T03:00:00Z" and trade.entry_price == 100.0
+    assert trade.exit_date == "2024-01-03T15:00:00Z" and trade.exit_price == pytest.approx(103.68)
     assert trade.exit_reason == "trailing_stop"
 
 
@@ -724,15 +731,16 @@ def test_trailing_stop_exit_does_not_phantom_reenter_above_threshold(no_fees):
     """After a trailing stop exits while price is still above EMA, crosses_above must wait for a real re-cross."""
     df = frame(
         [
-            (95, 96, 94, 95),        # 0: below 100
-            (98, 102, 98, 101),      # 1: crosses above 100 -> buy at 100
-            (101, 120, 101, 119),    # 2: rallies to 120 (5% trail = 114)
-            (119, 119, 113, 115),    # 3: hits trailing stop at 114; still well above 100!
-            (115, 118, 114, 117),    # 4: stays above 100 -> MUST NOT buy
-            (117, 117, 95, 96),      # 5: drops below 100 -> resets state to False
-            (96, 103, 96, 102),      # 6: genuinely crosses above 100 again -> buy at 100
+            (95, 96, 94, 95),        # 0: warm-up for the shifted (previous-candle) threshold
+            (95, 96, 94, 95),        # 1: below 100
+            (98, 102, 98, 101),      # 2: crosses above 100 -> buy at 100
+            (101, 120, 101, 119),    # 3: rallies to 120 (5% trail = 114)
+            (119, 119, 113, 115),    # 4: hits trailing stop at 114; still well above 100!
+            (115, 118, 114, 117),    # 5: stays above 100 -> MUST NOT buy
+            (117, 117, 95, 96),      # 6: drops below 100 -> resets state to False
+            (96, 103, 96, 102),      # 7: genuinely crosses above 100 again -> buy at 100
         ],
-        ema_3=[100] * 7,
+        ema_3=[100] * 8,
     )
     config = StrategyConfig(
         buy_rules=[rule("price", "crosses_above", "ema_3")],
@@ -742,8 +750,8 @@ def test_trailing_stop_exit_does_not_phantom_reenter_above_threshold(no_fees):
     )
     trades = run_backtest(df, config).result.trades
     assert [(t.entry_date, t.entry_price, t.exit_date, t.exit_price, t.exit_reason) for t in trades] == [
-        (iso(df, 1), 100.0, iso(df, 3), 114.0, "trailing_stop"),
-        (iso(df, 6), 100.0, iso(df, 6), 102.0, "end_of_data"),
+        (iso(df, 2), 100.0, iso(df, 4), 114.0, "trailing_stop"),
+        (iso(df, 7), 100.0, iso(df, 7), 102.0, "end_of_data"),
     ]
 
 
@@ -834,3 +842,967 @@ def test_exact_multi_trade_math_with_fees():
     assert r.roi_pct == 7.57
     assert r.profit_factor == 1.62
     assert r.max_drawdown == 10.18
+
+
+# ── Zero lookahead / zero time travel ────────────────────────────────────────
+
+def bollinger_reversion(no_fees):
+    """Buy the lower band intrabar, sell when price reaches the middle band."""
+    return StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", "bb_lower_20")],
+        sell_rules=[rule("price", "crosses_above", "bb_middle_20")],
+        exchange=no_fees,
+    )
+
+
+def test_bearish_entry_candle_does_not_exit_at_its_earlier_high(no_fees):
+    """The high of a bearish entry candle printed *before* a crosses_below fill at its low.
+
+    Buying the lower band on the way down must never be closed at the middle band on that same
+    candle: on a bearish candle (open -> high -> low -> close) only ``low -> close`` is left once
+    the entry filled, so the sell level can only be reached if the candle *closes* above it.
+    """
+    df = frame(
+        [
+            (100, 101, 99, 100),   # 0: warm-up for the previous-candle thresholds
+            (100, 101, 99, 100),   # 1: initialises both crossing states
+            (100, 110, 88, 89),    # 2: spikes to 110 (above the 105 middle band) and *then*
+                                   #    crashes through the 90 lower band -> buy at 90
+            (89, 95, 88, 94),      # 3: recovers, but not to the middle band
+            (94, 106, 94, 106),    # 4: finally reaches 105 -> sell
+        ],
+        bb_lower_20=[90] * 5,
+        bb_middle_20=[105] * 5,
+    )
+    (trade,) = run_backtest(df, bollinger_reversion(no_fees)).result.trades
+    # Used to exit at 105 on candle 2 itself, at a high that happened before the entry.
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 2), 90.0)
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 4), 105.0, "sell_rule")
+    assert trade.exit_date > trade.entry_date
+
+
+def test_bearish_entry_sub_bars_do_not_exit_at_a_pre_entry_high(no_fees):
+    """Same guarantee with the bar magnifier: the pre-entry sub-bar high is off limits."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=4, freq="1d", tz="UTC"),
+        "open": [100.0, 100.0, 100.0, 89.0],
+        "high": [101.0, 101.0, 110.0, 106.0],
+        "low": [99.0, 99.0, 88.0, 89.0],
+        "close": [100.0, 100.0, 89.0, 106.0],
+        "volume": [1.0] * 4,
+        "bb_lower_20": [90.0] * 4,
+        "bb_middle_20": [105.0] * 4,
+    })
+    hourly = pd.DataFrame({  # the 110 high prints hours before the crash to the lower band
+        "timestamp": pd.to_datetime(["2024-01-03T00:00:00Z", "2024-01-03T12:00:00Z"]),
+        "open": [100.0, 108.0],
+        "high": [110.0, 108.0],
+        "low": [100.0, 88.0],
+        "close": [108.0, 89.0],
+    })
+    (trade,) = run_backtest(daily, bollinger_reversion(no_fees), intrabar=hourly).result.trades
+    assert (trade.entry_date, trade.entry_price) == ("2024-01-03T12:00:00Z", 90.0)
+    assert (trade.exit_date, trade.exit_price) == ("2024-01-04T00:00:00Z", 105.0)
+    assert trade.exit_date > trade.entry_date
+
+
+def test_close_filled_entry_cannot_sell_on_its_own_candle(no_fees):
+    """A buy at the close has no candle left to sell in — not even on a bearish candle."""
+    df = frame(
+        [
+            (100, 101, 99, 100),   # 0: warm-up / initialises the sell crossing state
+            (105, 106, 90, 100),   # 1: bearish; the 90 low pierced the 95 sell level *before*
+                                   #    RSI bought at this candle's close
+            (100, 101, 96, 100),   # 2: never revisits 95
+        ],
+        rsi_14=[50, 20, 50],
+        ema_3=[95] * 3,
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("price", "crosses_below", "ema_3")],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Used to "sell" at 95 on candle 1, i.e. before the 100 entry it was paired with.
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 1), 100.0)
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 100.0, "end_of_data")
+
+
+def test_intrabar_entry_keeps_a_filter_that_this_candle_later_broke(no_fees):
+    """A limit buy that filled while price was above the EMA stays filled if the candle crashes.
+
+    The filter state the resting order could see is candle 0's; candle 1's close does not exist
+    yet when the 95 level is touched, so it cannot retroactively cancel the entry.
+    """
+    df = frame(
+        [
+            (101, 102, 100.5, 101),  # 0: closes above the EMA -> the filter the order can see
+            (101, 101, 90, 91),      # 1: dips to 95 (fill) and only *then* breaks the EMA
+            (91, 92, 90, 91),        # 2: still below the EMA
+        ],
+        ema_200=[100] * 3,
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", 95)],
+        sell_rules=[],
+        filters=[rule("price", ">", "ema_200")],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 1), 95.0)
+    assert (trade.exit_date, trade.exit_reason) == (iso(df, 2), "end_of_data")
+
+
+def test_intrabar_entry_is_not_granted_by_a_filter_that_only_passes_at_the_close(no_fees):
+    """The mirror image: a candle that was below the EMA when the level was touched never fills."""
+    df = frame(
+        [
+            (99, 99.5, 98, 99),      # 0: closes below the EMA -> the order is not allowed to rest
+            (98, 105, 90, 104),      # 1: dips to 95, then rebounds above the EMA by the close
+            (104, 105, 103, 104),    # 2: above the EMA, but no new crossing of 95
+        ],
+        ema_200=[100] * 3,
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", 95)],
+        sell_rules=[],
+        filters=[rule("price", ">", "ema_200")],
+        exchange=no_fees,
+    )
+    assert run_backtest(df, config).result.total_trades == 0
+
+
+def test_filter_rejected_intrabar_cross_is_spent_not_armed(no_fees):
+    """A crossing rejected by the filter is spent at the candle close, not left armed.
+
+    Otherwise candle 2 — which never crosses 95, it is simply already below it — would fill a
+    phantom buy at 95, above its own high.
+    """
+    df = frame(
+        [
+            (99, 99.5, 98, 99),   # 0: below the EMA -> blocks the intrabar fill on candle 1
+            (99, 100, 90, 91),    # 1: crosses below 95 but may not fill; closes below 95
+            (91, 92, 90, 91),     # 2: still below 95 -> no new crossing
+            (91, 92, 90, 91),     # 3: unchanged
+        ],
+        rsi_14=[50, 20, 20, 20],
+        ema_200=[100, 80, 80, 80],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", 95), rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        filters=[rule("price", ">", "ema_200")],
+        exchange=no_fees,
+    )
+    assert run_backtest(df, config).result.total_trades == 0
+
+
+def test_series_crossing_threshold_uses_the_previous_candles_value(no_fees):
+    """``Price crosses_below ema_20`` fills at candle ``i - 1``'s EMA, never at candle ``i``'s."""
+    df = frame(
+        [
+            (100, 101, 99, 100),   # 0: warm-up, the shifted threshold is undefined
+            (100, 101, 99, 100),   # 1: above the (80) threshold -> initialises the state
+            (100, 100, 90, 91),    # 2: dips; only candle 1's EMA of 95 was knowable here
+        ],
+        ema_20=[80, 95, 92],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", "ema_20")],
+        sell_rules=[],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # 92 is candle 2's own EMA: it already contains the 91 close that is still in the future
+    # while the order rests at the threshold.
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 2), 95.0)
+
+
+def test_numeric_crossing_threshold_is_not_shifted(no_fees):
+    """A constant level does not depend on any close, so it needs no one-candle warm-up."""
+    df = frame([(105, 106, 104, 105), (105, 105, 95, 96)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", 100)],
+        sell_rules=[],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 1), 100.0)
+
+
+def test_close_filled_entry_uses_this_candles_filter(no_fees):
+    """Close fills see candle ``i``'s own filters: both its close and its indicators are known."""
+    df = frame(
+        [(100, 100, 100, 100)] * 4,
+        rsi_14=[50, 20, 80, 20],
+        ema_200=[110, 90, 90, 110],  # filter false, true, true, false
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        filters=[rule("price", ">", "ema_200")],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    # Candle 1 buys although candle 0's filter was false; candle 3 is blocked although candle 2's was true.
+    assert [(t.entry_date, t.exit_date) for t in trades] == [(iso(df, 1), iso(df, 2))]
+
+
+def band_fuzz_frames():
+    """A random 4H series with its hourly sub-bars, plus Bollinger bands and the 200 EMA."""
+    rng = np.random.default_rng(11)
+    m = 2400
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.004, m)))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    hourly = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=m, freq="1h", tz="UTC"),
+        "open": open_,
+        "high": np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.003, m))),
+        "low": np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.003, m))),
+        "close": close,
+    })
+    df = hourly.set_index("timestamp").resample("4h").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}).reset_index()
+    return add_ema(add_bollinger_bands(df, 20), 200), hourly
+
+
+def test_no_trade_ever_exits_before_it_entered(no_fees):
+    """Fuzz the reported 4H band-reversion strategy, with and without the hourly bar magnifier.
+
+    This is the shape that produced backward-in-time trades: an intrabar fill at the lower band
+    on a bearish candle, paired with an upside sell level the same candle had already visited.
+    """
+    df, hourly = band_fuzz_frames()
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_below", "bb_lower_20")],
+        sell_rules=[rule("price", "crosses_above", "bb_middle_20")],
+        filters=[rule("price", ">", "ema_200")],
+        stop_loss_pct=8.0,  # wide enough to leave the sell rule room to act
+        exchange=no_fees,
+    )
+    for intra in (None, hourly):
+        result = run_backtest(df, config, intrabar=intra).result
+        assert result.total_trades > 0
+        for t in result.trades:
+            assert t.exit_date >= t.entry_date
+        for earlier, later in zip(result.trades, result.trades[1:]):
+            assert later.entry_date >= earlier.exit_date
+
+
+# ── Short selling ────────────────────────────────────────────────────────────
+
+def short_then_hold(rows, **columns):
+    """Candles whose first one triggers ``rsi > 70``; nothing covers afterwards."""
+    return frame(rows, rsi_14=[80] + [50] * (len(rows) - 1), **columns)
+
+
+def short_risk_config(no_fees, **kwargs):
+    return StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[],
+        exchange=no_fees,
+        **kwargs,
+    )
+
+
+def short_round_trip(exchange, closes):
+    """Short at the first candle's close (RSI > 70), cover at the second's (RSI < 30)."""
+    df = frame([(c, c, c, c) for c in closes], rsi_14=[80, 20])
+    return StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 30, period=14)],
+        exchange=exchange,
+    ), df
+
+
+def test_short_profits_when_price_falls():
+    config, df = short_round_trip("binance", [100, 90])
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # 10,000 margin, 0.1% fee each way: qty = 9,990 / 100 = 99.9 units sold at 100, bought at 90.
+    #   entry fee 10, exit fee 99.9 * 90 * 0.001 = 8.991
+    #   proceeds = 9,990 + 99.9 * 10 - 8.991 = 10,980.009
+    assert (trade.side, trade.exit_reason) == ("short", "cover_rule")
+    assert (trade.entry_price, trade.exit_price) == (100.0, 90.0)
+    assert trade.pnl == 980.01 and trade.pnl_pct == 9.8
+    assert out.result.total_fees == 18.99
+    assert out.result.final_balance == 10980.01
+    assert (out.result.long_trades, out.result.short_trades) == (0, 1)
+    assert out.result.liquidations == 0
+
+
+def test_short_loses_when_price_rises():
+    config, df = short_round_trip("binance", [100, 110])
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # exit fee 99.9 * 110 * 0.001 = 10.989 -> proceeds = 9,990 - 999 - 10.989 = 8,980.011
+    assert trade.pnl == -1019.99 and trade.pnl_pct == -10.2
+    assert out.result.total_fees == 20.99
+    assert out.result.final_balance == 8980.01
+    assert out.result.losing_trades == 1
+
+
+def test_short_equity_is_marked_to_market_while_open(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 100, 100, 100), (80, 80, 80, 80)])
+    out = run_backtest(df, short_risk_config(no_fees))
+    # A short gains exactly what the same long would have lost.
+    assert list(out.equity) == [10000.0, 10000.0, 12000.0]
+    assert out.result.trades[0].pnl == 2000.0
+
+
+# ── Short protective exits (mirror images of the long ones) ──────────────────
+
+def test_short_stop_loss_sits_above_the_entry(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 102, 99, 101), (101, 106, 101, 104)])
+    out = run_backtest(df, short_risk_config(no_fees, stop_loss_pct=5.0))
+    (trade,) = out.result.trades
+    # Entry 100 -> stop at 105; candle 1 holds below it, candle 2 trades through it.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 105.0, "stop_loss")
+    assert np.isnan(out.stop_loss_level[0])
+    assert out.stop_loss_level[1] == 105.0 and out.stop_loss_level[2] == 105.0
+    assert not np.isfinite(out.take_profit_level).any()
+
+
+def test_short_take_profit_sits_below_the_entry(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 100, 96, 97), (97, 97, 88, 89)])
+    out = run_backtest(df, short_risk_config(no_fees, take_profit_pct=10.0))
+    (trade,) = out.result.trades
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 90.0, "take_profit")
+    assert out.take_profit_level[1] == pytest.approx(90.0)
+    assert not np.isfinite(out.stop_loss_level).any()
+
+
+@pytest.mark.parametrize("candle, price, reason", [
+    ((110, 111, 85, 95), 110.0, "stop_loss"),     # gapped above the stop: the open decides
+    ((85, 106, 84, 90), 85.0, "take_profit"),     # gapped below the target
+    ((95, 106, 84, 100), 90.0, "take_profit"),    # bullish: the low printed first
+    ((95, 106, 84, 90), 105.0, "stop_loss"),      # bearish: the high printed first
+])
+def test_short_stop_and_target_in_the_same_candle(no_fees, candle, price, reason):
+    df = short_then_hold([(100, 100, 100, 100), candle])
+    config = short_risk_config(no_fees, stop_loss_pct=5.0, take_profit_pct=10.0)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (price, reason)
+
+
+def test_short_percentage_trailing_stop_follows_the_low(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 100, 90, 92), (92, 101, 91, 100)])
+    out = run_backtest(df, short_risk_config(no_fees, trailing_stop_pct=10.0))
+    (trade,) = out.result.trades
+    # Low watermark 90 -> stop at 99; candle 2 trades up through it.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 99.0, "trailing_stop")
+    assert out.stop_level[1] == pytest.approx(99.0)
+
+
+def test_short_atr_trailing_stop_follows_the_low(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 100, 95, 96), (96, 98, 96, 97.5)],
+                         atr_14=[1, 1, 1])
+    config = short_risk_config(no_fees, trailing_stop_atr=2.0, trailing_stop_atr_period=14)
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # Low watermark 95, stop at 95 + 2 x 1 = 97; candle 2 trades up through it.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 2), 97.0, "trailing_stop")
+    assert out.stop_level[1] == pytest.approx(97.0)
+
+
+def test_short_tie_between_stop_loss_and_trailing_stop_reports_the_stop_loss(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 106, 100, 104)])
+    config = short_risk_config(no_fees, stop_loss_pct=5.0, trailing_stop_pct=5.0)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (105.0, "stop_loss")
+
+
+def test_short_max_drawdown_halts_on_rising_prices(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 120, 100, 120), (120, 120, 120, 120)],
+               rsi_14=[80, 50, 80])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[],
+        max_drawdown_pct=15.0,
+        exchange=no_fees,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # Equity crosses -15% intrabar at price 115, long before the 120 close.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 1), 115.0, "max_drawdown")
+    assert out.result.halted_by_drawdown is True
+    assert out.result.drawdown_halt_date == iso(df, 1)
+    assert out.result.total_trades == 1  # candle 2 would have shorted again
+    assert out.result.final_balance == 8500.0
+
+
+def test_short_max_drawdown_fills_at_gapped_open(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (125, 126, 124, 125)])
+    out = run_backtest(df, short_risk_config(no_fees, max_drawdown_pct=15.0))
+    (trade,) = out.result.trades
+    assert (trade.exit_price, trade.exit_reason) == (125.0, "max_drawdown")
+    assert out.result.halted_by_drawdown is True
+    assert out.result.final_balance == 7500.0
+
+
+def test_short_cover_rule_loses_to_an_earlier_intrabar_stop(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 110, 100, 108)], rsi_14=[80, 20])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 30, period=14)],
+        stop_loss_pct=5.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # The 105 stop was hit intrabar long before the close triggered RSI < 30 at 108.
+    assert (trade.exit_price, trade.exit_reason) == (105.0, "stop_loss")
+
+
+def test_intrabar_price_cross_cover_above_stop_wins(no_fees):
+    # Candle 0 warms up the shifted series threshold; the short is opened on candle 1.
+    df = frame([(100, 100, 100, 100), (100, 100, 100, 100), (100, 110, 100, 108)],
+               rsi_14=[50, 80, 50], ema_3=[103, 103, 103])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("price", "crosses_above", "ema_3")],
+        stop_loss_pct=5.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Rising from 100 -> 110 reaches the intrabar cover at 103 before the 105 stop.
+    assert (trade.exit_price, trade.exit_reason) == (103.0, "cover_rule")
+
+
+# ── Short intrabar chronology ────────────────────────────────────────────────
+
+def test_short_sub_candles_catch_same_day_entry_and_stop(no_fees):
+    """An intrabar breakdown followed by a mid-day stop-out records both sub-bar timestamps."""
+    # Day 0 warms up the shifted ema_3 threshold; the breakdown happens on day 2.
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=3, freq="1d", tz="UTC"),
+        "open": [105.0, 105.0, 102.0],
+        "high": [106.0, 106.0, 104.0],
+        "low": [104.0, 104.0, 95.0],
+        "close": [105.0, 105.0, 96.0],
+        "volume": [1.0, 1.0, 1.0],
+        "ema_3": [100.0, 100.0, 100.0],
+    })
+    hourly = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2024-01-03T03:00:00Z",
+            "2024-01-03T09:00:00Z",
+            "2024-01-03T15:00:00Z",
+        ]),
+        "open": [102.0, 101.0, 99.5],
+        "high": [103.0, 101.0, 104.0],
+        "low": [101.0, 99.0, 99.0],
+        "close": [101.0, 99.5, 104.0],
+    })
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", "crosses_below", "ema_3")],
+        cover_rules=[],
+        trailing_stop_pct=4.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(daily, config, intrabar=hourly).result.trades
+    # Filled at the 100 threshold in the 09:00 sub-bar, whose 99 low pulls the stop to 102.96.
+    assert trade.entry_date == "2024-01-03T09:00:00Z" and trade.entry_price == 100.0
+    assert trade.exit_date == "2024-01-03T15:00:00Z"
+    assert trade.exit_price == pytest.approx(102.96)
+    assert trade.exit_reason == "trailing_stop" and trade.side == "short"
+    assert trade.exit_date > trade.entry_date
+
+
+def test_no_backward_timestamps_after_a_short_sub_candle_stop(no_fees):
+    """A sub-candle stop on a falling day must never re-short at 00:00 of that same day."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=3, freq="1d", tz="UTC"),
+        "open": [100.0, 100.0, 95.0],
+        "high": [100.0, 105.0, 96.0],
+        "low": [100.0, 90.0, 94.0],
+        "close": [100.0, 92.0, 95.0],
+        "volume": [1.0, 1.0, 1.0],
+    })
+    hourly = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2024-01-02T00:00:00Z",
+            "2024-01-02T05:00:00Z",
+            "2024-01-02T12:00:00Z",
+        ]),
+        "open": [100.0, 100.0, 104.0],
+        "high": [101.0, 100.0, 104.0],
+        "low": [100.0, 100.0, 90.0],
+        "close": [100.0, 100.0, 92.0],
+    })
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", ">", 0)],
+        cover_rules=[],
+        trailing_stop_pct=4.0,
+        exchange=no_fees,
+    )
+    trades = run_backtest(daily, config, intrabar=hourly).result.trades
+    assert len(trades) == 2
+    assert trades[0].exit_date == "2024-01-02T12:00:00Z" and trades[0].exit_price == 104.0
+    assert trades[1].entry_date == "2024-01-03T00:00:00Z"
+    for k in range(1, len(trades)):
+        assert trades[k].entry_date >= trades[k - 1].exit_date
+
+
+def test_intrabar_short_keeps_a_short_filter_that_this_candle_later_broke(no_fees):
+    """A resting short order that filled while price was below the EMA stays filled."""
+    df = frame(
+        [
+            (99, 99.5, 98, 99),    # 0: closes below the EMA -> the filter the order can see
+            (99, 110, 99, 109),    # 1: touches 105 (fill) and only *then* breaks above the EMA
+            (109, 110, 108, 109),  # 2: still above the EMA
+        ],
+        ema_200=[100] * 3,
+    )
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", "crosses_above", 105)],
+        cover_rules=[],
+        short_filters=[rule("price", "<", "ema_200")],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.entry_date, trade.entry_price) == (iso(df, 1), 105.0)
+    assert (trade.exit_date, trade.exit_reason) == (iso(df, 2), "end_of_data")
+
+
+def test_intrabar_short_is_not_granted_by_a_filter_that_only_passes_at_the_close(no_fees):
+    """The mirror image: a candle that was above the EMA when 105 printed never fills."""
+    df = frame(
+        [
+            (101, 102, 100.5, 101),  # 0: closes above the EMA -> the order may not rest
+            (102, 110, 95, 96),      # 1: touches 105, then falls below the EMA by the close
+            (96, 97, 95, 96),        # 2: below the EMA, but no new crossing of 105
+        ],
+        ema_200=[100] * 3,
+    )
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", "crosses_above", 105)],
+        cover_rules=[],
+        short_filters=[rule("price", "<", "ema_200")],
+        exchange=no_fees,
+    )
+    assert run_backtest(df, config).result.total_trades == 0
+
+
+def test_short_filters_gate_entries_only(no_fees):
+    df = frame([(100, 100, 100, 100)] * 5, rsi_14=[50, 80, 50, 80, 50], ema_10=[0, 0, 0, 200, 200])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 60, period=14)],
+        short_filters=[rule("price", "<", "ema_10")],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    # Candle 1 is blocked by the short filter; candle 3 passes.
+    assert [t.entry_date for t in trades] == [iso(df, 3)]
+
+
+# ── Direction gating ─────────────────────────────────────────────────────────
+
+def both_sided_config(no_fees, direction, **kwargs):
+    return StrategyConfig(
+        direction=direction,
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 30, period=14)],
+        exchange=no_fees,
+        **kwargs,
+    )
+
+
+def test_direction_long_ignores_the_short_rules(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 80, 50])
+    result = run_backtest(df, both_sided_config(no_fees, "long")).result
+    # The short rule fires on candle 1, but a long-only run must stay flat afterwards.
+    assert (result.long_trades, result.short_trades) == (1, 0)
+    assert [t.exit_reason for t in result.trades] == ["sell_rule"]
+
+
+def test_direction_short_ignores_the_buy_rules(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 80, 50])
+    result = run_backtest(df, both_sided_config(no_fees, "short")).result
+    # The buy rule fires on candle 0; only the short entry on candle 1 may act.
+    assert (result.long_trades, result.short_trades) == (0, 1)
+    assert [(t.entry_date, t.exit_reason) for t in result.trades] == [(iso(df, 1), "end_of_data")]
+
+
+def test_direction_defaults_to_long_for_older_configs(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 80, 50])
+    config = StrategyConfig.model_validate({
+        "buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 30}],
+        "sell_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 70}],
+        "exchange": no_fees,
+    })
+    assert config.direction == "long" and config.leverage == 1.0
+    result = run_backtest(df, config).result
+    assert (result.long_trades, result.short_trades, result.liquidations) == (1, 0, 0)
+
+
+# ── Long & Short reversals ───────────────────────────────────────────────────
+
+def test_both_flips_straight_from_long_into_short_and_back(no_fees):
+    df = frame([(100, 100, 100, 100)] * 4, rsi_14=[20, 80, 80, 20])
+    result = run_backtest(df, both_sided_config(no_fees, "both")).result
+    # Candle 1 sells the long and reverses into a short; candle 3 covers and reverses back.
+    assert [(t.side, t.entry_date, t.exit_date, t.exit_reason) for t in result.trades] == [
+        ("long", iso(df, 0), iso(df, 1), "sell_rule"),
+        ("short", iso(df, 1), iso(df, 3), "cover_rule"),
+        ("long", iso(df, 3), iso(df, 3), "end_of_data"),
+    ]
+    assert (result.long_trades, result.short_trades) == (2, 1)
+
+
+def test_both_lets_the_opposite_entry_close_a_position_without_exit_rules(no_fees):
+    df = frame([(100, 100, 100, 100)] * 3, rsi_14=[20, 80, 80])
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [(t.side, t.exit_date, t.exit_reason) for t in trades] == [
+        ("long", iso(df, 1), "sell_rule"),
+        ("short", iso(df, 2), "end_of_data"),
+    ]
+
+
+def test_both_respects_the_cooldown_before_reversing(no_fees):
+    df = frame([(100, 100, 100, 100)] * 4, rsi_14=[20, 80, 80, 80])
+    config = both_sided_config(no_fees, "both", cooldown_candles=1)
+    trades = run_backtest(df, config).result.trades
+    # The long still exits on candle 1, but the reversal has to wait out the cooldown.
+    assert [(t.side, t.entry_date, t.exit_date) for t in trades] == [
+        ("long", iso(df, 0), iso(df, 1)),
+        ("short", iso(df, 3), iso(df, 3)),
+    ]
+
+
+def test_ema_regime_trend_cycles_long_cash_short_cash(no_fees):
+    """EMA 50/200 regime trend: long above the band, short below it, cash in between."""
+    closes = [100, 100, 105, 110, 110, 105, 100, 100]
+    df = frame([(c, c, c, c) for c in closes],
+               ema_50=[100, 102, 102, 99.5, 98, 98, 100.5, 102],
+               ema_200=[100] * 8)
+    config = StrategyConfig(
+        direction="both",
+        # +1% above the slow EMA opens a long, back below it closes one.
+        buy_rules=[rule("ema", ">", "ema_200", period=50, delta=1.0)],
+        sell_rules=[rule("ema", "<", "ema_200", period=50)],
+        # -1% below the slow EMA opens a short, back above it covers.
+        short_rules=[rule("ema", "<", "ema_200", period=50, delta=1.0)],
+        cover_rules=[rule("ema", ">", "ema_200", period=50)],
+        exchange=no_fees,
+    )
+    out = run_backtest(df, config)
+    assert [(t.side, t.entry_date, t.exit_date, t.exit_reason) for t in out.result.trades] == [
+        ("long", iso(df, 1), iso(df, 3), "sell_rule"),     # regime turns neutral -> cash
+        ("short", iso(df, 4), iso(df, 6), "cover_rule"),   # regime turns neutral -> cash
+        ("long", iso(df, 7), iso(df, 7), "end_of_data"),
+    ]
+    # Long 100 -> 110 (+10%), then short 110 -> 100 on the bigger balance (+9.09%).
+    assert [t.pnl for t in out.result.trades] == [1000.0, 1000.0, 0.0]
+    assert out.result.final_balance == 12000.0
+    assert out.result.exposure_pct == 62.5  # candles 0, 3 and 6 end in cash
+
+
+def test_both_fuzz_keeps_trades_chronological_and_capped(no_fees):
+    """Fuzz a leveraged long & short band strategy: no time travel, no loss beyond the margin."""
+    df, hourly = band_fuzz_frames()
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("price", "crosses_above", "bb_middle_20")],
+        sell_rules=[rule("price", "crosses_below", "bb_middle_20")],
+        short_rules=[rule("price", "crosses_below", "bb_middle_20")],
+        cover_rules=[rule("price", "crosses_above", "bb_middle_20")],
+        stop_loss_pct=8.0,
+        leverage=3.0,
+        exchange=no_fees,
+    )
+    for intra in (None, hourly):
+        result = run_backtest(df, config, intrabar=intra).result
+        assert result.long_trades > 0 and result.short_trades > 0
+        assert result.long_trades + result.short_trades == result.total_trades
+        for t in result.trades:
+            assert t.exit_date >= t.entry_date
+            assert t.pnl_pct >= -100.0  # isolated margin can never lose more than it allocated
+        for earlier, later in zip(result.trades, result.trades[1:]):
+            assert later.entry_date >= earlier.exit_date
+
+
+def test_a_close_filled_exit_cannot_reverse_into_an_earlier_intrabar_wick(no_fees):
+    """The long sold at the close, so the 95 short level the candle visited first is off limits."""
+    df = frame(
+        [
+            (100, 101, 99, 100),  # 0: buys on RSI, initialises the crossing state above 95
+            (100, 101, 90, 92),   # 1: dips to 90 (through 95) and only *then* closes at 92
+            (92, 93, 91, 92),     # 2: already below 95, so there is no new crossing
+        ],
+        rsi_14=[20, 80, 50],
+    )
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        short_rules=[rule("price", "crosses_below", 95)],
+        cover_rules=[],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    # Reversing at 95 would have sold before the 92 close that triggered the exit.
+    assert [(t.side, t.exit_price, t.exit_reason) for t in trades] == [
+        ("long", 92.0, "sell_rule"),
+    ]
+
+
+def test_an_intrabar_exit_reverses_into_a_level_below_it(no_fees):
+    """A long stopped out of its 98 sell level may reverse short at the 95 level beneath it."""
+    df = frame(
+        [
+            (100, 101, 99, 100),     # 0: warm-up above both levels
+            (100, 101, 99.5, 100),   # 1: buys on RSI, still above both levels
+            (100, 100, 90, 92),      # 2: pierces 98 (sell), then 95 (short entry)
+        ],
+        rsi_14=[50, 20, 50],
+    )
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("price", "crosses_below", 98)],
+        short_rules=[rule("price", "crosses_below", 95)],
+        cover_rules=[],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [(t.side, t.entry_date, t.entry_price, t.exit_price, t.exit_reason) for t in trades] == [
+        ("long", iso(df, 1), 100.0, 98.0, "sell_rule"),
+        ("short", iso(df, 2), 95.0, 92.0, "end_of_data"),
+    ]
+    assert trades[1].entry_date >= trades[0].exit_date
+
+
+def test_a_close_filled_reversal_ignores_the_candle_colour(no_fees):
+    """Both fills are the same close, so the direction the candle travelled cannot block them.
+
+    A regime flip prints at ``C[i]`` on both legs: the exit and the reversal are one price and
+    one instant, with no distance left between them for the candle to have to cover.
+    """
+    df = frame(
+        [
+            (100, 101, 99, 100),     # 0: price above the EMA -> long at the close
+            (98, 100, 97, 99),       # 1: *green* candle, yet it closes below the EMA -> short
+            (102, 104, 100, 101),    # 2: *red* candle, yet it closes above the EMA -> long
+            (101, 102, 100, 101),    # 3: still above the EMA, so the long rides to the end
+        ],
+        ema_50=[95, 105, 95, 95],
+    )
+    assert df["close"][1] > df["open"][1] and df["close"][2] < df["open"][2]
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("price", ">", "ema_50")],
+        sell_rules=[rule("price", "<", "ema_50")],
+        short_rules=[rule("price", "<", "ema_50")],
+        cover_rules=[rule("price", ">", "ema_50")],
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [(t.side, t.entry_date, t.entry_price, t.exit_date, t.exit_price, t.exit_reason)
+            for t in trades] == [
+        ("long", iso(df, 0), 100.0, iso(df, 1), 99.0, "sell_rule"),
+        ("short", iso(df, 1), 99.0, iso(df, 2), 101.0, "cover_rule"),
+        ("long", iso(df, 2), 101.0, iso(df, 3), 101.0, "end_of_data"),
+    ]
+    # Each reversal entered at the very price and instant the previous trade exited at.
+    for earlier, later in zip(trades, trades[1:]):
+        assert (later.entry_date, later.entry_price) == (earlier.exit_date, earlier.exit_price)
+
+
+def race_config(no_fees, buy_rule, short_rule):
+    """Long & short entries that can both fire on the same candle, with no exit rules at all."""
+    return StrategyConfig(
+        direction="both",
+        buy_rules=[buy_rule],
+        sell_rules=[],
+        short_rules=[short_rule],
+        cover_rules=[],
+        exchange=no_fees,
+    )
+
+
+def test_an_intrabar_long_beats_a_close_filled_short(no_fees):
+    df = frame([(100, 101, 99, 100), (100, 110, 99, 101)], rsi_14=[50, 80])
+    config = race_config(no_fees, rule("price", "crosses_above", 105),
+                         rule("rsi", ">", 70, period=14))
+    (trade,) = run_backtest(df, config).result.trades
+    # The 105 level printed inside candle 1; the short could only have filled at its close.
+    assert (trade.side, trade.entry_price, trade.exit_reason) == ("long", 105.0, "end_of_data")
+
+
+def test_an_intrabar_short_beats_a_close_filled_long(no_fees):
+    df = frame([(100, 101, 99, 100), (100, 101, 90, 96)], rsi_14=[50, 20])
+    config = race_config(no_fees, rule("rsi", "<", 30, period=14),
+                         rule("price", "crosses_below", 95))
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.side, trade.entry_price, trade.exit_reason) == ("short", 95.0, "end_of_data")
+
+
+def test_two_close_filled_entries_tie_break_to_long(no_fees):
+    df = frame([(100, 100, 100, 100)], rsi_14=[20])
+    config = race_config(no_fees, rule("rsi", "<", 30, period=14),
+                         rule("rsi", "<", 30, period=14))
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.side, trade.entry_date) == ("long", iso(df, 0))
+
+
+def test_sub_bars_decide_which_side_of_a_race_filled_first(no_fees):
+    """Both levels print inside one candle; only the sub-bars know the 105 came first."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=2, freq="1d", tz="UTC"),
+        "open": [100.0, 100.0],
+        "high": [101.0, 106.0],
+        "low": [99.0, 94.0],
+        "close": [100.0, 101.0],
+        "volume": [1.0, 1.0],
+    })
+    hourly = pd.DataFrame({  # the 106 high prints hours before the drop to 94
+        "timestamp": pd.to_datetime([
+            "2024-01-02T00:00:00Z",
+            "2024-01-02T06:00:00Z",
+            "2024-01-02T12:00:00Z",
+        ]),
+        "open": [100.0, 106.0, 95.0],
+        "high": [106.0, 106.0, 101.0],
+        "low": [100.0, 94.0, 94.0],
+        "close": [106.0, 95.0, 101.0],
+    })
+    config = race_config(no_fees, rule("price", "crosses_above", 105),
+                         rule("price", "crosses_below", 95))
+    (trade,) = run_backtest(daily, config, intrabar=hourly).result.trades
+    assert (trade.side, trade.entry_price) == ("long", 105.0)
+    assert trade.entry_date == "2024-01-02T00:00:00Z"
+    # Without the magnifier the bullish daily path visits its low first, so the short wins instead.
+    (fallback,) = run_backtest(daily, config).result.trades
+    assert (fallback.side, fallback.entry_price) == ("short", 95.0)
+
+# ── Isolated leverage ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("leverage, pnl_pct", [(1.0, 5.0), (2.0, 10.0), (5.0, 25.0), (10.0, 50.0)])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_leverage_scales_pnl_on_both_sides(no_fees, side, leverage, pnl_pct):
+    closes = (100.0, 105.0) if side == "long" else (100.0, 95.0)
+    df = frame([(c, c, c, c) for c in closes],
+               rsi_14=[20, 80] if side == "long" else [80, 20])
+    config = StrategyConfig(
+        direction=side,
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 30, period=14)],
+        leverage=leverage,
+        exchange=no_fees,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # A 5% move on 10,000 of margin: the notional (and so the P&L) scales exactly with leverage.
+    assert trade.side == side
+    assert trade.pnl == pytest.approx(500.0 * leverage)
+    assert trade.pnl_pct == pytest.approx(pnl_pct)
+    assert out.result.final_balance == pytest.approx(10000.0 + 500.0 * leverage)
+    assert out.result.liquidations == 0
+
+
+def test_leveraged_fees_are_charged_on_the_full_notional():
+    df = frame([(100, 100, 100, 100), (100, 100, 100, 100)], rsi_14=[20, 80])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        leverage=5.0,
+        exchange="binance",
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # 10,000 margin at 5x = 50,000 notional: 0.1% each way is 5x the unleveraged round trip.
+    assert out.result.total_fees == 99.95
+    assert trade.pnl == -99.95 and trade.pnl_pct == -1.0
+
+
+# ── Liquidation ──────────────────────────────────────────────────────────────
+
+def leveraged_config(no_fees, side, leverage, **kwargs):
+    rules = {"short_rules": [rule("rsi", ">", 70, period=14)], "cover_rules": []} \
+        if side == "short" else {"buy_rules": [rule("rsi", "<", 30, period=14)], "sell_rules": []}
+    return StrategyConfig(direction=side, leverage=leverage, exchange=no_fees, **rules, **kwargs)
+
+
+def test_long_liquidation_loses_exactly_the_allocated_margin(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 100, 70, 75)])
+    config = leveraged_config(no_fees, "long", 5.0, position_size_pct=50.0)
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # 5x long from 100 is liquidated at 100 * (1 - 0.995 / 5) = 80.10.
+    assert (trade.exit_price, trade.exit_reason) == (80.1, "liquidation")
+    assert trade.pnl == -5000.0 and trade.pnl_pct == -100.0
+    # Only the allocated half was at risk; the rest of the balance is untouched.
+    assert out.result.final_balance == 5000.0
+    assert out.result.liquidations == 1 and out.equity[1] == 5000.0
+
+
+def test_short_liquidation_loses_exactly_the_allocated_margin(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 130, 100, 125)])
+    config = leveraged_config(no_fees, "short", 5.0, position_size_pct=50.0)
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    # 5x short from 100 is liquidated at 100 * (1 + 0.995 / 5) = 119.90.
+    assert (trade.exit_price, trade.exit_reason) == (119.9, "liquidation")
+    assert trade.pnl == -5000.0 and trade.pnl_pct == -100.0
+    assert out.result.final_balance == 5000.0
+    assert out.result.liquidations == 1
+
+
+@pytest.mark.parametrize("stop_loss_pct, price, reason", [
+    (20.0, 90.05, "liquidation"),  # the stop sits at 80, past the liquidation level
+    (5.0, 95.0, "stop_loss"),      # the stop sits at 95, tighter than the liquidation level
+])
+def test_liquidation_only_loses_to_a_tighter_stop(no_fees, stop_loss_pct, price, reason):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 100, 70, 75)])
+    config = leveraged_config(no_fees, "long", 10.0, stop_loss_pct=stop_loss_pct)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(price), reason)
+
+
+def test_a_gap_through_the_liquidation_level_beats_a_tighter_stop(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (85, 86, 84, 85)])
+    config = leveraged_config(no_fees, "long", 10.0, stop_loss_pct=5.0)
+    (trade,) = run_backtest(df, config).result.trades
+    # The candle opened below the 90.05 liquidation level, so the 95 stop never got to fill.
+    assert (trade.exit_price, trade.exit_reason) == (85.0, "liquidation")
+    assert trade.pnl_pct == -100.0
+
+
+def test_nothing_can_be_opened_after_a_full_liquidation(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 70, 75), (75, 80, 75, 80)], rsi_14=[20, 20, 20])
+    out = run_backtest(df, leveraged_config(no_fees, "long", 5.0))
+    # The whole balance was allocated, so the liquidation leaves nothing to trade with.
+    assert out.result.total_trades == 1 and out.result.liquidations == 1
+    assert out.result.final_balance == 0.0
+    assert list(out.equity[1:]) == [0.0, 0.0]
+
+
+def test_unleveraged_positions_are_never_liquidated(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 100, 1, 2)])
+    out = run_backtest(df, leveraged_config(no_fees, "long", 1.0))
+    (trade,) = out.result.trades
+    assert trade.exit_reason == "end_of_data" and out.result.liquidations == 0

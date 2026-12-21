@@ -4,6 +4,19 @@
 #
 # Settings live in deploy/vps/api.env (not in git): SUPABASE_URL, SUPABASE_KEY, SUPABASE_SCHEMA, ALLOWED_ORIGINS.
 # The API listens on 127.0.0.1:8010 only; Tailscale Funnel publishes it over HTTPS.
+#
+# TRADING BOT (real money) — also set in api.env, see .env.example for the full documentation:
+#   BOT_API_SECRET          required; without it every /bots/* control answers 503 and nothing trades.
+#   BOT_ENCRYPTION_KEY      optional; defaults to a key derived from BOT_API_SECRET.
+#   BOT_POLL_INTERVAL_SEC   optional, default 15.
+#   BOT_RUNNER_ENABLED      optional, default true.
+#   HYPERLIQUID_[TESTNET_]ACCOUNT_ADDRESS / _API_PRIVATE_KEY
+#                           optional API agent wallets; keys supplied this way never enter the DB.
+#   Never set BOT_ALLOW_LOCAL_INSECURE here — it is a local-development flag for paper bots only.
+#
+# Bot state lives in Supabase once deploy/supabase/002_trading_bots.sql has been applied. Until
+# then the API falls back to SQLite at /app/data/bots.db, which the bot-data volume below keeps
+# across container restarts and rebuilds. GET /bots/status reports which backend is live.
 name: backtester
 
 services:
@@ -16,6 +29,9 @@ services:
     ports:
       - "127.0.0.1:8010:8000"
     networks: [supabase]
+    volumes:
+      # Persists the SQLite fallback store (bots, orders, events, encrypted wallet blobs).
+      - bot-data:/app/data
     mem_limit: 1g
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
@@ -23,9 +39,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+    # SIGTERM reaches uvicorn directly; the lifespan handler cancels and awaits the bot runner, so
+    # a redeploy never interrupts an order mid-flight. Give it room to finish.
+    stop_grace_period: 30s
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  bot-data:
 
 networks:
   # Supabase's network, so the API reaches its gateway at http://kong:8000 without leaving the host.

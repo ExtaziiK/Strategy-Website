@@ -1,0 +1,423 @@
+"""Live signal evaluation, sharing the backtester's rule engine candle for candle.
+
+A live bot must agree with the backtest that convinced its owner to run it, so nothing here
+re-implements the strategy logic: the indicator columns come from :mod:`app.services.indicators`
+and the rule compilation, crossing state machine and protective-stop levels come straight from
+:mod:`app.services.backtester` (``_Columns``, ``_compile``, ``_Signals``, ``_logic``,
+``_trailing_level``, ``_liquidation_price``).
+
+Three rules keep live trading honest:
+
+1. **Only closed candles signal.** The candle currently forming is stripped before anything is
+   computed. Given ``tf_ms = timeframe_ms(config.timeframe)``, a candle opening at ``ts_ms`` is
+   closed iff ``ts_ms + tf_ms <= now_ms``. Indicators are then computed over the closed candles
+   only, so an EMA 200 / RSI / Donchian value is exactly the one a backtest ending at that candle
+   would have produced.
+2. **One candle fires at most one signal.** ``last_candle_ms`` records the last closed candle whose
+   entry/exit rules were evaluated. A tick that sees the same candle again (a restart, a manual
+   ``/tick``, a 15 s poll inside a 1 h candle) does not re-judge the rules, so a candle can never
+   double-fire an order.
+3. **Protective stops never sleep.** Stop loss, take profit, both trailing stops, the
+   isolated-margin liquidation and the drawdown cap are checked against the *live* price on every
+   tick, including an idempotent one.
+
+Granularity: stops are evaluated at the poll interval (15 s by default), not tick by tick, and the
+watermark only ever advances with a price this process actually observed — never with a historical
+candle wick, which would fabricate a trailing-stop trigger the bot could not have acted on.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Literal
+
+import numpy as np
+import pandas as pd
+
+from app.models import StrategyConfig
+from app.services.backtester import (
+    _Columns,
+    _compile,
+    _direction,
+    _epoch_ms,
+    _leverage,
+    _liquidation_price,
+    _logic,
+    _Signals,
+    _trailing_level,
+)
+from app.services.data_fetcher import timeframe_ms
+from app.services.indicators import compute_indicators
+
+LiveAction = Literal[
+    "hold",
+    "open_long", "open_short",
+    "close_long", "close_short",
+    "flip_long_to_short", "flip_short_to_long",
+]
+
+# Warm-up: enough closed candles for the slowest indicator plus a buffer, so a live EMA 200 or
+# Donchian channel equals the backtested one instead of still converging.
+WARMUP_BUFFER = 50
+MIN_WARMUP_CANDLES = 300
+
+# Raw OHLCV columns, excluded from the indicator snapshot sent to the UI.
+_OHLCV = ("timestamp", "open", "high", "low", "close", "volume")
+
+# Same tie-break as the backtester's ``_adverse_stop``.
+_ADVERSE_PRIORITY = ("liquidation", "stop_loss", "trailing_stop", "max_drawdown")
+
+
+@dataclass
+class LiveSignalDecision:
+    """What the bot should do right now, and why."""
+
+    action: LiveAction
+    reason: str
+    closed_candle_ms: int
+    reference_price: float
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
+    updated_watermark: float | None = None
+    indicators_snapshot: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def opens_position(self) -> bool:
+        return self.action in ("open_long", "open_short", "flip_long_to_short", "flip_short_to_long")
+
+    @property
+    def closes_position(self) -> bool:
+        return self.action in ("close_long", "close_short",
+                               "flip_long_to_short", "flip_short_to_long")
+
+
+# ── Candle windowing ─────────────────────────────────────────────────────────
+
+def max_indicator_period(config: StrategyConfig) -> int:
+    """Longest indicator period any of the config's rules needs."""
+    periods = [int(config.trailing_stop_atr_period or 14)]
+    rule_sets = (
+        config.buy_rules, config.sell_rules, config.filters,
+        config.short_rules, config.cover_rules, config.short_filters,
+    )
+    for rules in rule_sets:
+        for rule in rules:
+            period = (rule.params or {}).get("period")
+            if period is not None:
+                try:
+                    periods.append(int(period))
+                except (TypeError, ValueError):
+                    pass
+            # "price crosses above ema_200" carries its period on the value side.
+            if isinstance(rule.value, str) and "_" in rule.value:
+                tail = rule.value.rsplit("_", 1)[-1]
+                if tail.isdigit():
+                    periods.append(int(tail))
+    return max(periods)
+
+
+def required_warmup_candles(config: StrategyConfig) -> int:
+    """Closed candles to fetch before a live evaluation matches the backtester."""
+    return max(MIN_WARMUP_CANDLES, max_indicator_period(config) + WARMUP_BUFFER)
+
+
+def closed_candles(df: pd.DataFrame, timeframe: str, now_ms: int) -> tuple[pd.DataFrame, np.ndarray]:
+    """Drop the candle that is still forming. Returns ``(closed_df, open_times_ms)``.
+
+    A candle opening at ``ts_ms`` is closed iff ``ts_ms + tf_ms <= now_ms``, i.e.
+    ``ts_ms <= now_ms - tf_ms``; candles arrive sorted, so that is a single binary search.
+    """
+    times_ms = _epoch_ms(df["timestamp"])
+    kept = int(np.searchsorted(times_ms, now_ms - timeframe_ms(timeframe), side="right"))
+    if kept >= len(df):
+        return df.reset_index(drop=True), times_ms
+    return df.iloc[:kept].reset_index(drop=True), times_ms[:kept]
+
+
+# ── Protective exits ─────────────────────────────────────────────────────────
+
+def stop_loss_price(config: StrategyConfig, side: str, entry_price: float) -> float | None:
+    """Native-SL level for ``side``, or None when the strategy has no stop loss."""
+    pct = config.stop_loss_pct or 0.0
+    if not pct or not entry_price > 0:
+        return None
+    sign = 1.0 if side == "long" else -1.0
+    return entry_price * (1.0 - sign * pct / 100.0)
+
+
+def take_profit_price(config: StrategyConfig, side: str, entry_price: float) -> float | None:
+    """Native-TP level for ``side``, or None when the strategy has no take profit."""
+    pct = config.take_profit_pct or 0.0
+    if not pct or not entry_price > 0:
+        return None
+    sign = 1.0 if side == "long" else -1.0
+    return entry_price * (1.0 + sign * pct / 100.0)
+
+
+def _adverse_level(
+    config: StrategyConfig,
+    side: str,
+    entry_price: float,
+    watermark: float,
+    atr_now: float | None,
+    leverage: float,
+) -> tuple[float | None, str]:
+    """Nearest adverse exit level and its reason.
+
+    Mirrors the backtester's ``_adverse_stop``: price reaches the nearest level first, so the
+    highest wins for a long and the lowest for a short, with ties resolved
+    ``liquidation`` > ``stop_loss`` > ``trailing_stop`` > ``max_drawdown``.
+
+    The drawdown cap has no equity curve to watch live, so it is expressed as the price at which
+    the open position's unrealised loss reaches ``max_drawdown_pct`` of its own isolated margin —
+    the live analogue of the backtester's portfolio circuit breaker.
+    """
+    long_side = side == "long"
+    sign = 1.0 if long_side else -1.0
+    levels: dict[str, float | None] = {
+        "liquidation": _liquidation_price(side, entry_price, leverage),
+        "stop_loss": stop_loss_price(config, side, entry_price),
+        "trailing_stop": _trailing_level(
+            watermark, atr_now, config.trailing_stop_atr or 0.0,
+            config.trailing_stop_pct or 0.0, side,
+        ),
+        "max_drawdown": (
+            entry_price * (1.0 - sign * (config.max_drawdown_pct or 0.0) / (100.0 * leverage))
+            if config.max_drawdown_pct else None
+        ),
+    }
+    best_price: float | None = None
+    best_reason = ""
+    for reason in _ADVERSE_PRIORITY:
+        level = levels[reason]
+        if level is None or not math.isfinite(level):
+            continue
+        if best_price is None or ((level > best_price) if long_side else (level < best_price)):
+            best_price, best_reason = level, reason
+    return best_price, best_reason
+
+
+def protective_exit_reason(
+    config: StrategyConfig,
+    side: str,
+    entry_price: float,
+    watermark: float,
+    price: float,
+    atr_now: float | None = None,
+) -> str | None:
+    """Protective exit triggered by ``price``, or None.
+
+    Only one price is known per tick (there is no sub-candle path to walk live), so when both a
+    take profit and an adverse stop would be reached the adverse one wins: closing a losing
+    position can never be the more damaging mistake.
+    """
+    if not (entry_price > 0 and price > 0):
+        return None
+    long_side = side == "long"
+    leverage = _leverage(config.leverage)
+    level, reason = _adverse_level(config, side, entry_price, watermark, atr_now, leverage)
+    if level is not None and ((price <= level) if long_side else (price >= level)):
+        return reason
+    tp_level = take_profit_price(config, side, entry_price)
+    if tp_level is not None and ((price >= tp_level) if long_side else (price <= tp_level)):
+        return "take_profit"
+    return None
+
+
+# ── Rule evaluation ──────────────────────────────────────────────────────────
+
+@dataclass(slots=True)
+class _CandleVerdict:
+    """Which rule sets fired on the latest closed candle."""
+
+    entry: dict[str, bool]
+    exit: dict[str, bool]
+    gate: dict[str, bool]
+    has_exit_rules: dict[str, bool]
+
+
+def _run_state_machine(
+    df: pd.DataFrame, config: StrategyConfig, current_side: str | None,
+) -> _CandleVerdict:
+    """Replay the compiled rule sets over the whole warm-up window.
+
+    Crossing state is carried candle by candle exactly as ``run_backtest`` does, so the verdict on
+    the final candle sees the same armed/spent crossings a backtest would have at that point.
+    Every rule set is advanced on every candle; the live position is supplied by the caller rather
+    than simulated, which is the one place this cannot mirror a historical run.
+    """
+    direction = _direction(config.direction)
+    long_on = direction in ("long", "both")
+    short_on = direction in ("short", "both")
+    cols = _Columns(df)
+
+    def signals(rules, enabled: bool, logic=None) -> _Signals:
+        return _Signals([_compile(r, cols) for r in rules] if enabled else [], _logic(logic))
+
+    entries = {
+        "long": signals(config.buy_rules, long_on, config.buy_logic),
+        "short": signals(config.short_rules, short_on, config.short_logic),
+    }
+    # A position is always closeable: the exit rules of the side actually held are compiled even
+    # when the strategy's direction no longer enables that side.
+    exits = {
+        "long": signals(config.sell_rules, long_on or current_side == "long", config.sell_logic),
+        "short": signals(config.cover_rules, short_on or current_side == "short", config.cover_logic),
+    }
+    gates = {
+        "long": signals(config.filters, long_on),
+        "short": signals(config.short_filters, short_on),
+    }
+
+    entry_fired = {"long": False, "short": False}
+    exit_fired = {"long": False, "short": False}
+    gate_ok = {"long": True, "short": True}
+    for i in range(len(df)):
+        for side in ("long", "short"):
+            gate_ok[side] = gates[side].evaluate(i)[0] if gates[side].rules else True
+            entry_fired[side] = entries[side].evaluate(i)[0]
+            exit_fired[side] = exits[side].evaluate(i)[0]
+    return _CandleVerdict(
+        entry=entry_fired,
+        exit=exit_fired,
+        gate=gate_ok,
+        has_exit_rules={side: bool(exits[side].rules) for side in ("long", "short")},
+    )
+
+
+def _snapshot(df: pd.DataFrame, i: int) -> dict[str, float]:
+    """Latest value of every computed indicator column, for UI transparency."""
+    snapshot: dict[str, float] = {"price": round(float(df["close"].iloc[i]), 2)}
+    for col in df.columns:
+        if col in _OHLCV:
+            continue
+        value = df[col].iloc[i]
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            snapshot[col] = round(value, 4)
+    return snapshot
+
+
+# ── Public API ───────────────────────────────────────────────────────────────
+
+def evaluate_live_signal(
+    df: pd.DataFrame,
+    config: StrategyConfig,
+    current_side: Literal["long", "short"] | None,
+    current_entry_price: float | None,
+    current_watermark: float | None,
+    last_candle_ms: int | None,
+    live_price: float | None = None,
+    now_ms: int | None = None,
+) -> LiveSignalDecision:
+    """Decide what an open bot should do, from raw OHLCV candles.
+
+    ``df`` is raw market data (``timestamp``/OHLCV); the indicator columns the rules need are
+    computed here, over the closed candles only. ``now_ms`` exists for deterministic tests and
+    defaults to the wall clock.
+    """
+    if len(df) == 0:
+        raise ValueError("No candles to evaluate")
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+
+    closed_df, _ = closed_candles(df, config.timeframe, now_ms)
+    if len(closed_df) == 0:
+        raise ValueError("No closed candles yet for this timeframe")
+
+    rules = list(config.buy_rules) + list(config.sell_rules) + list(config.filters) \
+        + list(config.short_rules) + list(config.cover_rules) + list(config.short_filters)
+    extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    closed_df = compute_indicators(closed_df.copy(), rules, extra)
+
+    last = len(closed_df) - 1
+    last_closed_ms = int(_epoch_ms(closed_df["timestamp"])[last])
+    close_price = float(closed_df["close"].iloc[last])
+    reference_price = (
+        float(live_price) if live_price is not None and math.isfinite(live_price) and live_price > 0
+        else close_price
+    )
+    atr_now = None
+    if config.trailing_stop_atr:
+        atr_col = f"atr_{config.trailing_stop_atr_period}"
+        if atr_col in closed_df.columns:
+            value = float(closed_df[atr_col].iloc[last])
+            atr_now = value if math.isfinite(value) else None
+
+    entry_price = float(current_entry_price) if current_entry_price else None
+    watermark = float(current_watermark) if current_watermark else entry_price
+    if current_side is not None and watermark is not None:
+        # The watermark only tracks prices this process has seen.
+        watermark = max(watermark, reference_price) if current_side == "long" \
+            else min(watermark, reference_price)
+
+    def decide(action: LiveAction, reason: str) -> LiveSignalDecision:
+        side = current_side
+        if action in ("open_long", "flip_short_to_long"):
+            side = "long"
+        elif action in ("open_short", "flip_long_to_short"):
+            side = "short"
+        # An entry prices its native SL/TP off the price it is about to fill at; a position
+        # already open keeps the levels anchored to its real entry.
+        anchor = reference_price if action in (
+            "open_long", "open_short", "flip_long_to_short", "flip_short_to_long",
+        ) else entry_price
+        return LiveSignalDecision(
+            action=action,
+            reason=reason,
+            closed_candle_ms=last_closed_ms,
+            reference_price=round(reference_price, 2),
+            stop_loss_price=stop_loss_price(config, side, anchor) if side and anchor else None,
+            take_profit_price=take_profit_price(config, side, anchor) if side and anchor else None,
+            updated_watermark=watermark,
+            indicators_snapshot=_snapshot(closed_df, last),
+        )
+
+    # Protective exits run on every tick, idempotent or not.
+    protective = None
+    if current_side is not None and entry_price:
+        protective = protective_exit_reason(
+            config, current_side, entry_price, watermark or entry_price, reference_price, atr_now,
+        )
+
+    already_evaluated = last_candle_ms is not None and last_closed_ms <= int(last_candle_ms)
+    if already_evaluated:
+        if protective:
+            return decide("close_long" if current_side == "long" else "close_short", protective)
+        return decide("hold", "already_evaluated")
+
+    verdict = _run_state_machine(closed_df, config, current_side)
+    direction = _direction(config.direction)
+
+    if current_side is None:
+        long_fired = verdict.entry["long"] and verdict.gate["long"]
+        short_fired = verdict.entry["short"] and verdict.gate["short"]
+        if long_fired:
+            # Both sides on one candle resolves to long, deterministically, as in the backtester.
+            return decide("open_long", "buy_rule")
+        if short_fired:
+            return decide("open_short", "short_rule")
+        return decide("hold", "no_signal")
+
+    if protective:
+        return decide("close_long" if current_side == "long" else "close_short", protective)
+
+    opposite = "short" if current_side == "long" else "long"
+    exit_reason = "sell_rule" if current_side == "long" else "cover_rule"
+    entry_reason = "short_rule" if opposite == "short" else "buy_rule"
+    flip_action: LiveAction = "flip_long_to_short" if current_side == "long" else "flip_short_to_long"
+    close_action: LiveAction = "close_long" if current_side == "long" else "close_short"
+
+    # Reversals need both sides live at once, exactly like ``direction == "both"`` in a backtest.
+    flip_fired = (
+        direction == "both" and verdict.entry[opposite] and verdict.gate[opposite]
+    )
+    if verdict.exit[current_side]:
+        return decide(flip_action if flip_fired else close_action, exit_reason)
+    if flip_fired and not verdict.has_exit_rules[current_side]:
+        # With no exit rules of its own, the opposite entry signal *is* this side's exit.
+        return decide(flip_action, entry_reason)
+    return decide("hold", "no_signal")

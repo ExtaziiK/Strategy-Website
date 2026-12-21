@@ -15,6 +15,15 @@ RSI_CONFIG = {
     "timeframe": "1h",
 }
 
+SHORT_RULES = [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 60}]
+COVER_RULES = [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 40}]
+SHORT_CONFIG = {
+    "direction": "short",
+    "short_rules": SHORT_RULES,
+    "cover_rules": COVER_RULES,
+    "timeframe": "1h",
+}
+
 
 @pytest.fixture
 def client():
@@ -328,6 +337,79 @@ def test_cors_preflight_for_vercel_previews(client):
     assert resp.status_code == 200
     assert resp.headers["access-control-allow-origin"] == "https://strategy-website-git-feature-x.vercel.app"
     assert resp.headers["access-control-max-age"] == "86400"
+
+
+# ── Short selling & leverage ─────────────────────────────────────────────────
+
+def test_short_only_strategy_round_trips_without_buy_rules(api):
+    saved = create(api, name="Short RSI", config=SHORT_CONFIG)["config"]
+    assert saved["direction"] == "short" and saved["buy_rules"] == []
+    assert saved["short_rules"][0]["value"] == 60.0 and saved["cover_rules"][0]["value"] == 40.0
+    assert saved["short_logic"] == "and" and saved["cover_logic"] == "and"
+    assert saved["leverage"] == 1.0
+
+
+def test_short_backtest_reports_engine_v3_and_short_trades(api):
+    body = api.post("/backtest/", json={"config": SHORT_CONFIG}).json()
+    assert body["engine_version"] == 3
+    result = body["result"]
+    assert result["total_trades"] > 0
+    assert (result["long_trades"], result["short_trades"]) == (0, result["total_trades"])
+    assert result["liquidations"] == 0
+    assert {t["side"] for t in result["trades"]} == {"short"}
+    assert {t["exit_reason"] for t in result["trades"]} <= {"cover_rule", "end_of_data"}
+    # Only the active direction's rules reach the chart.
+    assert set(body["indicators"]) == {"rsi_14"}
+
+
+def test_long_and_short_backtest_reports_both_sides(api):
+    config = {**RSI_CONFIG, "direction": "both",
+              "short_rules": SHORT_RULES, "cover_rules": COVER_RULES}
+    result = api.post("/backtest/", json={"config": config}).json()["result"]
+    assert result["long_trades"] > 0 and result["short_trades"] > 0
+    assert result["long_trades"] + result["short_trades"] == result["total_trades"]
+    assert {t["side"] for t in result["trades"]} == {"long", "short"}
+    assert {t["exit_reason"] for t in result["trades"]} <= {
+        "sell_rule", "cover_rule", "end_of_data"}
+
+
+def test_direction_long_does_not_render_the_short_sides_indicators(api):
+    config = {**RSI_CONFIG, "direction": "long", "short_filters": [
+        {"indicator": "sma", "params": {"period": 50}, "comparator": ">", "value": "price"}]}
+    body = api.post("/backtest/", json={"config": config}).json()
+    assert set(body["indicators"]) == {"rsi_14"}  # sma_50 belongs to the inactive short side
+
+
+def test_leveraged_backtest_reports_liquidations(api):
+    config = {**RSI_CONFIG, "leverage": 20, "position_size_pct": 25}
+    saved = create(api, name="Leveraged", config=config)["config"]
+    assert saved["leverage"] == 20.0
+    result = api.post("/backtest/", json={"config": config}).json()["result"]
+    assert result["liquidations"] > 0
+    assert {t["exit_reason"] for t in result["trades"]} >= {"liquidation"}
+    # Isolated margin: every liquidation loses its allocation and nothing more.
+    assert all(t["pnl_pct"] >= -100.0 for t in result["trades"])
+    assert result["final_balance"] > 0  # the unallocated 75% is never at risk
+
+
+@pytest.mark.parametrize("patch, fragment", [
+    ({"direction": "sideways"}, "direction"),
+    ({"short_logic": "nand"}, "short_logic"),
+    ({"cover_logic": "xor"}, "cover_logic"),
+    ({"leverage": 0.5}, "leverage"),
+    ({"leverage": 25}, "leverage"),
+])
+def test_invalid_direction_and_leverage_are_422(api, patch, fragment):
+    resp = api.post("/strategies/", json={"name": "bad", "config": {**RSI_CONFIG, **patch}})
+    assert resp.status_code == 422 and fragment in resp.text
+    assert api.post("/backtest/", json={"config": {**RSI_CONFIG, **patch}}).status_code == 422
+
+
+def test_direction_and_logic_modes_are_normalised(api):
+    config = {**SHORT_CONFIG, "direction": "  BOTH  ", "short_logic": "OR", "cover_logic": " Or "}
+    saved = create(api, name="Normalised", config=config)["config"]
+    assert saved["direction"] == "both"
+    assert saved["short_logic"] == "or" and saved["cover_logic"] == "or"
 
 
 def test_intrabar_fetch_failure_falls_back_gracefully(api, monkeypatch):

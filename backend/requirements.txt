@@ -7,3 +7,7 @@ pydantic-settings==2.7.1
 python-dotenv==1.0.1
 httpx==0.28.1
 orjson==3.13.0
+# Trading bot: Hyperliquid execution + the encrypted credential vault.
+hyperliquid-python-sdk==0.24.1
+eth-account==0.13.7
+cryptography==51.0.1

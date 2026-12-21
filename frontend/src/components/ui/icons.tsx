@@ -25,6 +25,12 @@ const PATHS = {
   sparkle: "M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z",
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2",
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8v.01",
+  bot: "M12 3v3M7 9h10a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3zM9.5 14h.01M14.5 14h.01M9.5 17.5h5",
+  bolt: "M13 2L4 14h7l-1 8 10-12h-7l0-8z",
+  shield: "M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z",
+  stop: "M6 6h12v12H6z",
+  lock: "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5z",
+  power: "M12 3v9M7.2 6.8a7 7 0 1 0 9.6 0",
 } as const;
 
 export type IconName = keyof typeof PATHS;

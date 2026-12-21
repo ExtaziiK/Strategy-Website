@@ -16,17 +16,19 @@ interface Row extends TradeRecord {
 
 const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" | "up" | "down" }> = {
   sell_rule: { label: "Exit rule", tone: "neutral" },
+  cover_rule: { label: "Cover rule", tone: "neutral" },
   trailing_stop: { label: "Trailing stop", tone: "sell" },
   stop_loss: { label: "Stop loss", tone: "down" },
   take_profit: { label: "Take profit", tone: "up" },
   max_drawdown: { label: "Max drawdown", tone: "warn" },
+  liquidation: { label: "Liquidation", tone: "down" },
   end_of_data: { label: "End of data", tone: "warn" },
 };
 
 export function downloadTradesCsv(trades: TradeRecord[], filename: string): void {
-  const header = ["trade", "entry_time_utc", "exit_time_utc", "entry_price", "exit_price", "pnl_usd", "pnl_pct", "exit_reason"];
+  const header = ["trade", "side", "entry_time_utc", "exit_time_utc", "entry_price", "exit_price", "pnl_usd", "pnl_pct", "exit_reason"];
   const lines = trades.map((t, i) =>
-    [i + 1, t.entry_date, t.exit_date, t.entry_price, t.exit_price, t.pnl, t.pnl_pct, t.exit_reason ?? ""].join(","),
+    [i + 1, t.side ?? "long", t.entry_date, t.exit_date, t.entry_price, t.exit_price, t.pnl, t.pnl_pct, t.exit_reason ?? ""].join(","),
   );
   const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -60,6 +62,8 @@ export function TradeTable({
     () => trades.map((t, index) => ({ ...t, index, duration: Date.parse(t.exit_date) - Date.parse(t.entry_date) })),
     [trades],
   );
+  // Long-only runs keep the original columns; the Side column only appears once shorts exist.
+  const showSide = useMemo(() => trades.some((t) => t.side === "short"), [trades]);
   // Show HH:MM even on daily/weekly charts when intrabar stops executed mid-candle.
   const showTime = useMemo(
     () => intraday || trades.some((t) => !t.entry_date.endsWith("T00:00:00Z") || !t.exit_date.endsWith("T00:00:00Z")),
@@ -109,10 +113,11 @@ export function TradeTable({
   return (
     <div>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[860px] text-[13px] tabular-nums">
+        <table className={cn("w-full text-[13px] tabular-nums", showSide ? "min-w-[940px]" : "min-w-[860px]")}>
           <thead className="border-y border-line bg-canvas/40 text-xs text-muted">
             <tr>
               {header("index", "#", "left")}
+              {showSide && <th scope="col" className="px-3 py-2 text-left font-medium">Side</th>}
               <th scope="col" className="px-3 py-2 text-left font-medium">Entry (UTC)</th>
               <th scope="col" className="px-3 py-2 text-left font-medium">Exit (UTC)</th>
               {header("duration", "Held")}
@@ -154,6 +159,11 @@ export function TradeTable({
                       {t.index === worst && <Badge tone="down">Worst</Badge>}
                     </span>
                   </td>
+                  {showSide && (
+                    <td className="px-3 py-2">
+                      {t.side === "short" ? <Badge tone="short">Short</Badge> : <Badge tone="buy">Long</Badge>}
+                    </td>
+                  )}
                   <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.entry_date, showTime)}</td>
                   <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.exit_date, showTime)}</td>
                   <td className="px-3 py-2 text-right text-muted">{formatDuration(t.duration)}</td>

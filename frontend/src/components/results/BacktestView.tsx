@@ -32,18 +32,26 @@ function usesV2Settings(config: StrategyConfig): boolean {
   );
 }
 
+function usesV3Settings(config: StrategyConfig): boolean {
+  return Boolean((config.direction && config.direction !== "long") || (config.leverage ?? 1) > 1);
+}
+
 export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
-  const staleBackend = usesV2Settings(config) && (data.engine_version ?? 1) < 2;
+  const engine = data.engine_version ?? 1;
+  const staleV3 = usesV3Settings(config) && engine < 3;
+  const staleBackend = staleV3 || (usesV2Settings(config) && engine < 2);
 
   return (
     <div className="space-y-4">
       {staleBackend && (
         <Alert tone="error" title="Backend API is running an older version">
-          This backtest ignored the newer risk/logic settings (Stop Loss, Take Profit, Trailing Stop %, Max Drawdown, Cooldown, or OR logic) because the API server hasn&apos;t been updated yet. Pull and rebuild the backend on your VPS to enable them.
+          {staleV3
+            ? "This backtest ignored your Long/Short direction and Leverage settings because the API server hasn't been updated yet — it ran as an unleveraged long-only strategy. Pull and rebuild the backend on your VPS to enable them."
+            : "This backtest ignored the newer risk/logic settings (Stop Loss, Take Profit, Trailing Stop %, Max Drawdown, Cooldown, or OR logic) because the API server hasn't been updated yet. Pull and rebuild the backend on your VPS to enable them."}
         </Alert>
       )}
       {showMetrics && <MetricsPanel result={data.result} initialBalance={config.initial_balance} />}

@@ -11,22 +11,28 @@ import { CHART, lowerBound } from "./theme";
 
 type Target = Parameters<IPrimitivePaneRenderer["draw"]>[0];
 
-/** Trades as candle indices (sorted, non-overlapping), plus whether each one made money. */
+/**
+ * Trades as candle indices (sorted, non-overlapping), plus whether each one made money and
+ * whether it was a short.
+ */
 export interface TradeSpans {
   entry: Int32Array;
   exit: Int32Array;
   win: Uint8Array;
+  short: Uint8Array;
 }
 
 interface Placed {
   x1: number | null;
   x2: number | null;
   win: boolean;
+  short: boolean;
 }
 
 /**
- * Pane primitive drawing a vertical line at every entry (cyan) and exit (orange), optionally
- * shading the holding period. Drawn behind the series; only trades in view are laid out.
+ * Pane primitive drawing a vertical line at every entry (cyan long / fuchsia short) and exit
+ * (orange sell / teal cover), optionally shading the holding period. Drawn behind the series;
+ * only trades in view are laid out.
  */
 export class TradeLines implements IPanePrimitive<Time> {
   private chart: IChartApiBase<Time> | null = null;
@@ -73,13 +79,14 @@ export class TradeLines implements IPanePrimitive<Time> {
     const timeScale = chart.timeScale();
     const range = timeScale.getVisibleLogicalRange();
     if (!range) return;
-    const { entry, exit, win } = this.spans;
+    const { entry, exit, win, short } = this.spans;
     const last = Math.ceil(range.to) + 1;
     for (let i = lowerBound(exit, Math.floor(range.from) - 1); i < entry.length && entry[i] <= last; i++) {
       this.placed.push({
         x1: timeScale.logicalToCoordinate(entry[i] as Logical),
         x2: timeScale.logicalToCoordinate(exit[i] as Logical),
         win: win[i] === 1,
+        short: short[i] === 1,
       });
     }
   }
@@ -100,10 +107,19 @@ export class TradeLines implements IPanePrimitive<Time> {
           ctx.fillRect(left, 0, span, height);
         }
       }
-      ctx.fillStyle = CHART.buyLine;
-      for (const t of placed) if (t.x1 !== null) ctx.fillRect(Math.round(t.x1 * ratio) - half, 0, width, height);
-      ctx.fillStyle = CHART.sellLine;
-      for (const t of placed) if (t.x2 !== null) ctx.fillRect(Math.round(t.x2 * ratio) - half, 0, width, height);
+      // One pass per colour: four fillStyle changes instead of one per trade.
+      const stripe = (color: string, short: boolean, atExit: boolean) => {
+        ctx.fillStyle = color;
+        for (const t of placed) {
+          if (t.short !== short) continue;
+          const x = atExit ? t.x2 : t.x1;
+          if (x !== null) ctx.fillRect(Math.round(x * ratio) - half, 0, width, height);
+        }
+      };
+      stripe(CHART.buyLine, false, false);
+      stripe(CHART.sellLine, false, true);
+      stripe(CHART.shortLine, true, false);
+      stripe(CHART.coverLine, true, true);
     });
   }
 }

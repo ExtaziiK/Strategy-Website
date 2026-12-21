@@ -23,7 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { ToggleChip } from "@/components/ui/segmented";
 import { cn, formatDateUTC, formatPct, formatPrice, formatUsd, isIntraday, timeframeLabel } from "@/lib/format";
-import { DEFAULT_PERIODS, fearGreedZone, parseValue, seriesLabel } from "@/lib/rules";
+import { DEFAULT_PERIODS, activeRules, fearGreedZone, parseValue, seriesLabel } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { lineData, tradeSpans } from "./data";
 import { DrawingRail, DrawingStatusBar } from "./drawings/DrawingToolbar";
@@ -124,6 +124,8 @@ interface Model {
   panes: PaneSpec[];
   spans: TradeSpans;
   subPanes: number;
+  /** At least one short trade: the chart switches to the Long/Short legend. */
+  hasShorts: boolean;
 }
 
 /** "bb_upper_20" -> 20 (the period is always the last segment). */
@@ -140,9 +142,10 @@ function periodsOf(keys: string[], prefixes: string[]): number[] {
 
 const decimals = (precision: number) => (value: number) => value.toFixed(precision);
 
+/** Indicator columns referenced by the rules the engine evaluates (both sides when shorting). */
 function ruleColumns(config: StrategyConfig): Set<string> {
   const cols = new Set<string>();
-  for (const rule of [...config.buy_rules, ...config.sell_rules, ...config.filters]) {
+  for (const rule of activeRules(config)) {
     if (rule.indicator in DEFAULT_PERIODS) cols.add(`${rule.indicator}_${rule.params.period ?? DEFAULT_PERIODS[rule.indicator]}`);
     if (typeof rule.value === "string") cols.add(rule.value.toLowerCase());
   }
@@ -152,7 +155,7 @@ function ruleColumns(config: StrategyConfig): Set<string> {
 /** RSI thresholds the strategy actually uses, so the reference lines match the rules. */
 function rsiLevels(config: StrategyConfig): number[] {
   const levels = new Set<number>();
-  for (const rule of [...config.buy_rules, ...config.sell_rules, ...config.filters]) {
+  for (const rule of activeRules(config)) {
     const value = parseValue(rule.value);
     if (rule.indicator === "rsi" && value.kind === "number") levels.add(value.number);
   }
@@ -324,6 +327,7 @@ function buildModel(data: BacktestResponse, config: StrategyConfig): Model {
     panes,
     spans: tradeSpans(data.candles.time, data.result.trades),
     subPanes: Math.min(panes.length, MAX_SIZED_PANES),
+    hasShorts: data.result.trades.some((t) => t.side === "short"),
   };
 }
 
@@ -435,21 +439,24 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
   let showTrades = true;
   const labelLimit = () => Math.min(LABEL_LIMIT, Math.floor(host.clientWidth / 64));
   let labelled = trades.length <= labelLimit();
+  // A short opens by selling (above the bar, fuchsia) and closes by buying it back (below the
+  // bar, teal) — the mirror image of a long, so the two sides never read the same.
   const buildMarkers = (): SeriesMarker<Time>[] => {
     const out: SeriesMarker<Time>[] = [];
     for (let i = 0; i < trades.length; i++) {
+      const short = trades[i].side === "short";
       out.push({
         time: time(entry[i]),
-        position: "belowBar",
+        position: short ? "aboveBar" : "belowBar",
         shape: "circle",
-        color: CHART.buy,
+        color: short ? CHART.short : CHART.buy,
         text: labelled ? formatUsd(trades[i].entry_price, 0) : undefined,
       });
       out.push({
         time: time(exit[i]),
-        position: "aboveBar",
+        position: short ? "belowBar" : "aboveBar",
         shape: "circle",
-        color: CHART.sell,
+        color: short ? CHART.cover : CHART.sell,
         text: labelled ? formatUsd(trades[i].exit_price, 0) : undefined,
       });
     }
@@ -1326,6 +1333,7 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
             swatch={
               <span className="flex gap-0.5">
                 <span className="h-2 w-2 rounded-full bg-buy" />
+                {model.hasShorts && <span className="h-2 w-2 rounded-full bg-short" />}
                 <span className="h-2 w-2 rounded-full bg-sell" />
               </span>
             }
@@ -1363,10 +1371,19 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
           {hasTrades && (
             <span className="mr-2 hidden items-center gap-3 text-[11px] text-faint lg:flex">
               <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-buy" /> Buy
+                <span className="h-2 w-2 rounded-full bg-buy" /> {model.hasShorts ? "Long" : "Buy"}
               </span>
+              {model.hasShorts && (
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-short" /> Short
+                </span>
+              )}
               <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-sell" /> Sell
+                <span className="flex gap-0.5">
+                  <span className="h-2 w-2 rounded-full bg-sell" />
+                  {model.hasShorts && <span className="h-2 w-2 rounded-full bg-short-exit" />}
+                </span>
+                {model.hasShorts ? "Exit" : "Sell"}
               </span>
             </span>
           )}

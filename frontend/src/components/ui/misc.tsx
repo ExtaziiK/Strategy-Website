@@ -22,7 +22,7 @@ export function Skeleton({ className }: { className?: string }) {
   return <div className={cn("animate-pulse rounded-md bg-raised", className)} />;
 }
 
-type Tone = "neutral" | "brand" | "up" | "down" | "warn" | "buy" | "sell";
+type Tone = "neutral" | "brand" | "up" | "down" | "warn" | "buy" | "sell" | "short";
 
 const BADGE_TONES: Record<Tone, string> = {
   neutral: "border-line bg-raised text-muted",
@@ -32,6 +32,7 @@ const BADGE_TONES: Record<Tone, string> = {
   warn: "border-warn/30 bg-warn/10 text-warn",
   buy: "border-buy/30 bg-buy/10 text-buy",
   sell: "border-sell/30 bg-sell/10 text-sell",
+  short: "border-short/30 bg-short/10 text-short",
 };
 
 export function Badge({ tone = "neutral", children, className, title }: { tone?: Tone; children: ReactNode; className?: string; title?: string }) {

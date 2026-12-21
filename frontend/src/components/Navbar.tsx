@@ -9,6 +9,7 @@ export default function Navbar() {
   const links = [
     { href: "/", label: "Strategies", active: pathname === "/" || /^\/strategy\/[^/]+\/(results|edit)/.test(pathname) },
     { href: "/strategy/new", label: "New strategy", active: pathname.startsWith("/strategy/new"), icon: "plus" as const },
+    { href: "/bots", label: "Bots", active: pathname.startsWith("/bots"), icon: "bot" as const },
   ];
 
   return (

@@ -9,7 +9,7 @@ import { Alert, Badge, Spinner } from "@/components/ui/misc";
 import { ApiError, api } from "@/lib/api";
 import { cn, errorMessage, exchangeLabel, periodLabel, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
-import { describeExits, describeRules, riskBadges } from "@/lib/rules";
+import { describeCovers, describeExits, describeRules, directionBadge, directionOf, riskBadges } from "@/lib/rules";
 import { cachedStrategy, rememberResult, rememberStrategy } from "@/lib/store";
 import type { BacktestResponse, Strategy } from "@/lib/types";
 import { BacktestView } from "./BacktestView";
@@ -23,7 +23,11 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
   if (!strategy) return <PageHeaderSkeleton />;
   const { config } = strategy;
   const exits = describeExits(config);
+  const covers = describeCovers(config);
   const risks = riskBadges(config);
+  const dir = directionOf(config);
+  const side = directionBadge(config);
+  const shortFilters = config.short_filters ?? [];
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
       <div className="min-w-0 flex-1">
@@ -36,6 +40,7 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
           <Badge>{periodLabel(config)}</Badge>
           <Badge>{exchangeLabel(config.exchange)}</Badge>
           <Badge>${config.initial_balance.toLocaleString("en-US")} start</Badge>
+          {side && <Badge tone="short">{side}</Badge>}
           {config.position_size_pct < 100 && <Badge>{config.position_size_pct}% position size</Badge>}
           {risks.map((label) => (
             <Badge key={label} tone="brand">
@@ -44,19 +49,41 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
           ))}
         </div>
         <dl className="mt-3 grid max-w-4xl gap-1 text-xs">
-          <div className="flex gap-2">
-            <dt className="w-14 shrink-0 text-faint">Buy</dt>
-            <dd className="text-muted">{describeRules(config.buy_rules, config.buy_logic)}</dd>
-          </div>
-          <div className="flex gap-2">
-            <dt className="w-14 shrink-0 text-faint">Sell</dt>
-            <dd className="text-muted">{exits || "At the end of the period"}</dd>
-          </div>
-          {config.filters.length > 0 && (
-            <div className="flex gap-2">
-              <dt className="w-14 shrink-0 text-faint">Only if</dt>
-              <dd className="text-muted">{describeRules(config.filters)}</dd>
-            </div>
+          {dir !== "short" && (
+            <>
+              <div className="flex gap-2">
+                <dt className="w-14 shrink-0 text-faint">Buy</dt>
+                <dd className="text-muted">{describeRules(config.buy_rules, config.buy_logic)}</dd>
+              </div>
+              <div className="flex gap-2">
+                <dt className="w-14 shrink-0 text-faint">Sell</dt>
+                <dd className="text-muted">{exits || "At the end of the period"}</dd>
+              </div>
+              {config.filters.length > 0 && (
+                <div className="flex gap-2">
+                  <dt className="w-14 shrink-0 text-faint">Only if</dt>
+                  <dd className="text-muted">{describeRules(config.filters)}</dd>
+                </div>
+              )}
+            </>
+          )}
+          {dir !== "long" && (
+            <>
+              <div className="flex gap-2">
+                <dt className="w-14 shrink-0 text-faint">Short</dt>
+                <dd className="text-muted">{describeRules(config.short_rules ?? [], config.short_logic)}</dd>
+              </div>
+              <div className="flex gap-2">
+                <dt className="w-14 shrink-0 text-faint">Cover</dt>
+                <dd className="text-muted">{covers || "At the end of the period"}</dd>
+              </div>
+              {shortFilters.length > 0 && (
+                <div className="flex gap-2">
+                  <dt className="w-14 shrink-0 text-faint">Only if</dt>
+                  <dd className="text-muted">{describeRules(shortFilters)}</dd>
+                </div>
+              )}
+            </>
           )}
         </dl>
       </div>
@@ -66,6 +93,9 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
         </Button>
         <ButtonLink href={routes.duplicate(id)} size="sm" variant="secondary" icon="copy">
           Duplicate
+        </ButtonLink>
+        <ButtonLink href={routes.bots(id)} size="sm" variant="secondary" icon="bolt">
+          Deploy Bot
         </ButtonLink>
         <ButtonLink href={routes.edit(id)} size="sm" variant="primary" icon="edit">
           Edit strategy

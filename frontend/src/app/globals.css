@@ -23,6 +23,9 @@
   --color-warn: #f2a93b;
   --color-buy: #06b6d4;
   --color-sell: #f97316;
+  /* Short side: deliberately far from the buy/sell pair and from the red candles. */
+  --color-short: #e879f9;
+  --color-short-exit: #2dd4bf;
   --color-series-a: #338ced;
   --color-series-b: #e76624;
 }

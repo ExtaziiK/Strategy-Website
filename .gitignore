@@ -54,3 +54,7 @@ desktop.ini
 
 # VPS deployment secrets
 deploy/vps/api.env
+
+# Local trading bot state (SQLite fallback; holds encrypted wallet credentials)
+backend/data/
+*.db

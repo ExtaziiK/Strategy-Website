@@ -97,17 +97,19 @@ class FakeSupabase:
 def _patch_db(monkeypatch, factory):
     import app.database as database
     import app.routers.backtest as backtest_router
+    import app.routers.bots as bots_router
     import app.routers.strategies as strategies_router
 
-    for module in (database, backtest_router, strategies_router):
+    for module in (database, backtest_router, bots_router, strategies_router):
         monkeypatch.setattr(module, "get_supabase", factory)
 
 
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch):
-    """Tests never reach the real Supabase project, Binance or Alternative.me."""
+def _isolated(monkeypatch, tmp_path):
+    """Tests never reach the real Supabase project, Binance, Alternative.me or Hyperliquid."""
+    from app.config import settings
     from app.database import DatabaseNotConfigured
-    from app.services import data_fetcher, sentiment_fetcher
+    from app.services import bot_runner, bot_store, data_fetcher, hyperliquid_client, sentiment_fetcher
 
     def no_db():
         raise DatabaseNotConfigured("Database is not configured (tests)")
@@ -118,11 +120,30 @@ def _isolated(monkeypatch):
     _patch_db(monkeypatch, no_db)
     monkeypatch.setattr(data_fetcher, "_http", no_network)
     monkeypatch.setattr(sentiment_fetcher, "_http", no_network)
+    monkeypatch.setattr(hyperliquid_client, "_http", no_network)
+
+    # Trading bots: fail-closed by default, no background runner, and a throwaway SQLite store.
+    # ``bot_store`` keeps its own ``get_supabase`` reference, so pinning it to ``no_db`` here makes
+    # the fallback deterministic even for tests that install a fake Supabase elsewhere.
+    monkeypatch.setattr(bot_store, "get_supabase", no_db)
+    monkeypatch.setattr(settings, "bot_runner_enabled", False)
+    monkeypatch.setattr(settings, "bot_api_secret", "")
+    monkeypatch.setattr(settings, "bot_encryption_key", "")
+    monkeypatch.setattr(settings, "bot_allow_local_insecure", False)
+    monkeypatch.setattr(settings, "bot_db_path", str(tmp_path / "bots.db"))
+    for field in ("hyperliquid_account_address", "hyperliquid_api_private_key",
+                  "hyperliquid_testnet_account_address", "hyperliquid_testnet_api_private_key"):
+        monkeypatch.setattr(settings, field, "")
+    bot_store.reset_store()
+    bot_runner.reset_runner()
+
     data_fetcher.clear_cache()
     sentiment_fetcher.clear_cache()
     yield
     data_fetcher.clear_cache()
     sentiment_fetcher.clear_cache()
+    bot_store.reset_store()
+    bot_runner.reset_runner()
 
 
 @pytest.fixture

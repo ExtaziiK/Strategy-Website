@@ -1,5 +1,5 @@
 import { MAX_PERIOD, PERIOD_INDICATORS, parseValue, type Draft, type DraftRule } from "./rules";
-import { FIRST_CANDLE_DATE } from "./types";
+import { FIRST_CANDLE_DATE, MAX_LEVERAGE } from "./types";
 
 export type FormErrors = Partial<Record<string, string>>;
 
@@ -31,13 +31,32 @@ function rangeError(value: number | null, max: number, unit = "%"): string | nul
 export function validateDraft(draft: Draft): FormErrors {
   const errors: FormErrors = {};
   const c = draft.config;
-  if (c.buy_rules.length === 0) errors.buy_rules = "Add at least one entry condition.";
-  if (c.sell_rules.length === 0 && !c.trailing_stop_atr && !c.trailing_stop_pct && !c.stop_loss_pct && !c.take_profit_pct) {
-    errors.sell_rules = "Add an exit condition or enable a stop loss, take profit, or trailing stop.";
+  const dir = c.direction ?? "long";
+  const hasProt = Boolean(c.trailing_stop_atr || c.trailing_stop_pct || c.stop_loss_pct || c.take_profit_pct);
+  const rules: DraftRule[] = [];
+
+  if (dir === "long" || dir === "both") {
+    if (c.buy_rules.length === 0) errors.buy_rules = "Add at least one entry condition.";
+    // In "both" mode an empty exit list is fine: a short entry reverses the position.
+    if (dir === "long" && c.sell_rules.length === 0 && !hasProt) {
+      errors.sell_rules = "Add an exit condition or enable a stop loss, take profit, or trailing stop.";
+    }
   }
-  for (const rule of [...c.buy_rules, ...c.sell_rules, ...c.filters]) {
+  if (dir === "short" || dir === "both") {
+    if (c.short_rules.length === 0) errors.short_rules = "Add at least one short entry condition.";
+    if (dir === "short" && c.cover_rules.length === 0 && !hasProt) {
+      errors.cover_rules = "Add a cover condition or enable a stop loss, take profit, or trailing stop.";
+    }
+  }
+  if (dir !== "short") rules.push(...c.buy_rules, ...c.sell_rules, ...c.filters);
+  if (dir !== "long") rules.push(...c.short_rules, ...c.cover_rules, ...c.short_filters);
+  for (const rule of rules) {
     const message = ruleError(rule);
     if (message) errors[`rule:${rule.id}`] = message;
+  }
+
+  if (!(Number.isFinite(c.leverage) && c.leverage >= 1 && c.leverage <= MAX_LEVERAGE)) {
+    errors.leverage = `Leverage must be between 1× and ${MAX_LEVERAGE}×.`;
   }
 
   const bounds: [keyof typeof c, number][] = [

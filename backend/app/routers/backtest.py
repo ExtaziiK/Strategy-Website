@@ -92,7 +92,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
         if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS
     }
     payload = {
-        "engine_version": 2,
+        "engine_version": 3,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
             "time": times_ms // 1000,
@@ -136,18 +136,30 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    # Only the active direction's rules: switching "both" back to "long" should not keep
+    # rendering the short side's indicators on the chart.
+    rules = []
+    if config.direction in ("long", "both"):
+        rules += config.buy_rules + config.sell_rules + config.filters
+    if config.direction in ("short", "both"):
+        rules += config.short_rules + config.cover_rules + config.short_filters
     try:
         # Sentiment indicators are fetched on demand, so this can fail on the network too.
-        df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters, extra)
+        df = compute_indicators(df, rules, extra)
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
+    # Sub-candles are needed wherever execution happens inside a candle: protective exits, the
+    # isolated-margin liquidation, and price-crossing rules that fill at a level rather than a close.
     needs_intrabar = bool(
         config.stop_loss_pct
         or config.take_profit_pct
         or config.trailing_stop_pct
         or config.trailing_stop_atr
         or config.max_drawdown_pct
+        or config.leverage > 1.0
+        or any(r.indicator == "price" and r.comparator in ("crosses_above", "crosses_below")
+               for r in rules)
     )
     intrabar = None
     if needs_intrabar and len(times_ms) > 0:

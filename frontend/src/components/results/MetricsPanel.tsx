@@ -1,4 +1,4 @@
-import { Alert } from "@/components/ui/misc";
+import { Alert, Badge } from "@/components/ui/misc";
 import { cn, formatDateUTC, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import type { BacktestResult } from "@/lib/types";
 
@@ -9,6 +9,10 @@ interface Tile {
   sub?: string;
   subTone?: "up" | "down";
   title?: string;
+  /** Extra line under `sub`, only used by runs that traded both sides. */
+  extra?: string;
+  /** Warning pill beside `extra` (liquidated positions). */
+  pill?: string;
 }
 
 export function profitFactorText(result: Pick<BacktestResult, "profit_factor" | "winning_trades" | "losing_trades">): string {
@@ -16,9 +20,18 @@ export function profitFactorText(result: Pick<BacktestResult, "profit_factor" | 
   return result.winning_trades > 0 && result.losing_trades === 0 ? "∞" : "—";
 }
 
+/** "27 long · 11 short" once a run actually traded the short side. */
+function sideSplit(result: BacktestResult): string | null {
+  const shorts = result.short_trades ?? 0;
+  if (shorts <= 0) return null;
+  return `${result.long_trades ?? Math.max(0, result.total_trades - shorts)} long · ${shorts} short`;
+}
+
 export function MetricsPanel({ result, initialBalance }: { result: BacktestResult; initialBalance: number }) {
   const profit = result.final_balance - initialBalance;
   const edge = result.roi_pct - result.buy_hold_roi_pct;
+  const split = sideSplit(result);
+  const liquidations = result.liquidations ?? 0;
   const tiles: Tile[] = [
     {
       label: "Net profit",
@@ -49,6 +62,8 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
       label: "Trades",
       value: String(result.total_trades),
       sub: result.total_trades ? `Avg ${formatPct(result.avg_trade_pct)} per trade` : "No trades triggered",
+      extra: split ?? undefined,
+      pill: liquidations > 0 ? `${liquidations} liquidated` : undefined,
     },
   ];
   const stats = [
@@ -80,6 +95,12 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
                 )}
               >
                 {tile.sub}
+              </dd>
+            )}
+            {(tile.extra || tile.pill) && (
+              <dd className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-faint">
+                {tile.extra}
+                {tile.pill && <Badge tone="warn">{tile.pill}</Badge>}
               </dd>
             )}
           </div>

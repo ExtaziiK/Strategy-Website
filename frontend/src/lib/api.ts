@@ -1,3 +1,15 @@
+import type {
+  AccountSnapshot,
+  BotCreatePayload,
+  BotEvent,
+  BotOrder,
+  BotRecord,
+  BotStatusProbe,
+  BotTickResponse,
+  HyperliquidNetwork,
+  KillAllResponse,
+  WalletsResponse,
+} from "./bot-types";
 import type { BacktestResponse, Strategy, StrategyConfig } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
@@ -28,13 +40,17 @@ function detailMessage(detail: unknown): string | null {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PUT" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
   timeoutMs?: number;
+  botToken?: string | null;
 }
 
-async function request<T>(path: string, { method = "GET", body, signal, timeoutMs = 20_000 }: RequestOptions = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  { method = "GET", body, signal, timeoutMs = 20_000, botToken }: RequestOptions = {},
+): Promise<T> {
   const controller = new AbortController();
   const forwardAbort = () => controller.abort(signal?.reason);
   if (signal?.aborted) forwardAbort();
@@ -45,13 +61,17 @@ async function request<T>(path: string, { method = "GET", body, signal, timeoutM
     controller.abort();
   }, timeoutMs);
 
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (botToken && botToken.trim()) headers["X-Bot-Token"] = botToken.trim();
+
   try {
     let res: Response;
     try {
       res = await fetch(`${API_URL}${path}`, {
         method,
-        // No Content-Type on GET/DELETE: keeps them "simple" requests without a CORS preflight.
-        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        // Avoid setting headers on simple GET/DELETE when none are needed (keeps CORS preflights minimal).
+        headers: Object.keys(headers).length ? headers : undefined,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
@@ -89,4 +109,42 @@ export const api = {
   /** Long histories on a cold cache take a few seconds to download from Binance. */
   runBacktest: (params: { strategy_id: string } | { config: StrategyConfig }, signal?: AbortSignal) =>
     request<BacktestResponse>("/backtest/", { method: "POST", body: params, signal, timeoutMs: 180_000 }),
+};
+
+const botPath = (id: string, suffix = "") => `/bots/${encodeURIComponent(id)}${suffix}`;
+
+export const botApi = {
+  status: (botToken?: string | null, signal?: AbortSignal) =>
+    request<BotStatusProbe>("/bots/status", { botToken, signal }),
+  getWallets: (botToken: string | null, signal?: AbortSignal) =>
+    request<WalletsResponse>("/bots/wallet", { botToken, signal }),
+  saveWallet: (
+    botToken: string | null,
+    payload: { network: HyperliquidNetwork; account_address: string; api_private_key: string; confirm_mainnet: boolean },
+  ) => request<WalletsResponse>("/bots/wallet", { method: "PUT", body: payload, botToken }),
+  deleteWallet: (botToken: string | null, network: HyperliquidNetwork) =>
+    request<WalletsResponse>(`/bots/wallet/${network}`, { method: "DELETE", botToken }),
+  testWallet: (botToken: string | null, network: HyperliquidNetwork) =>
+    request<AccountSnapshot>("/bots/wallet/test", { method: "POST", body: { network }, botToken, timeoutMs: 25_000 }),
+
+  listBots: (botToken: string | null, signal?: AbortSignal) =>
+    request<BotRecord[]>("/bots/", { botToken, signal }),
+  createBot: (botToken: string | null, payload: BotCreatePayload) =>
+    request<BotRecord>("/bots/", { method: "POST", body: payload, botToken }),
+  startBot: (botToken: string | null, id: string, confirmMainnet = false) =>
+    request<BotRecord>(botPath(id, "/start"), { method: "POST", body: { confirm_mainnet: confirmMainnet }, botToken }),
+  stopBot: (botToken: string | null, id: string, closePosition = false) =>
+    request<BotRecord>(botPath(id, "/stop"), { method: "POST", body: { close_position: closePosition }, botToken }),
+  tickBot: (botToken: string | null, id: string) =>
+    request<BotTickResponse>(botPath(id, "/tick"), { method: "POST", botToken, timeoutMs: 60_000 }),
+  flattenBot: (botToken: string | null, id: string) =>
+    request<BotTickResponse>(botPath(id, "/flatten"), { method: "POST", botToken, timeoutMs: 30_000 }),
+  deleteBot: (botToken: string | null, id: string, force = false) =>
+    request<{ detail: string }>(botPath(id, force ? "?force=true" : ""), { method: "DELETE", botToken }),
+  killAll: (botToken: string | null) =>
+    request<KillAllResponse>("/bots/kill-all", { method: "POST", botToken, timeoutMs: 45_000 }),
+  listOrders: (botToken: string | null, id: string) =>
+    request<BotOrder[]>(botPath(id, "/orders"), { botToken }),
+  listEvents: (botToken: string | null, id: string) =>
+    request<BotEvent[]>(botPath(id, "/events"), { botToken }),
 };

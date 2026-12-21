@@ -16,8 +16,10 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 COMPARATORS = (">", "<", "crosses_above", "crosses_below")
+DIRECTIONS = ("long", "short", "both")
 EXCHANGES = ("binance", "kraken", "hyperliquid")
 LOGIC_MODES = ("and", "or")
+MAX_LEVERAGE = 20.0
 MAX_PERIOD = 1000
 MAX_RULES = 20
 
@@ -63,9 +65,18 @@ class StrategyRule(BaseModel):
 
 
 class StrategyConfig(BaseModel):
-    buy_rules: list[StrategyRule]
-    sell_rules: list[StrategyRule]
-    filters: list[StrategyRule] = []
+    # Long side. Empty by default so a short-only strategy serialises cleanly.
+    buy_rules: list[StrategyRule] = []
+    sell_rules: list[StrategyRule] = []
+    filters: list[StrategyRule] = []             # gate long entries only
+    # Short side (added in engine v3; absent from every strategy saved before it).
+    direction: str = "long"                      # "long", "short" or "both"
+    short_rules: list[StrategyRule] = []         # short entry conditions
+    cover_rules: list[StrategyRule] = []         # short exit (cover) conditions
+    short_filters: list[StrategyRule] = []       # gate short entries only
+    short_logic: str = "and"                     # "and" = every short rule, "or" = any short rule
+    cover_logic: str = "and"                     # "and" = every cover rule, "or" = any cover rule
+    leverage: float = 1.0                        # isolated margin multiplier, 1x = spot
     timeframe: str = "1h"                       # any N + h/d/w, e.g. "4h", "3d", "2w"
     initial_balance: float = 10000.0
     exchange: str = "binance"                   # "binance", "kraken", "hyperliquid"
@@ -154,9 +165,16 @@ class RuleInput(StrategyRule):
 
 
 class StrategyConfigInput(StrategyConfig):
-    buy_rules: list[RuleInput] = Field(max_length=MAX_RULES)
-    sell_rules: list[RuleInput] = Field(max_length=MAX_RULES)
+    buy_rules: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
+    sell_rules: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
     filters: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
+    direction: Literal["long", "short", "both"] = "long"
+    short_rules: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
+    cover_rules: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
+    short_filters: list[RuleInput] = Field(default=[], max_length=MAX_RULES)
+    short_logic: Literal["and", "or"] = "and"
+    cover_logic: Literal["and", "or"] = "and"
+    leverage: float = Field(1.0, ge=1.0, le=MAX_LEVERAGE)
     exchange: Literal["binance", "kraken", "hyperliquid"] = "binance"
     initial_balance: float = Field(10000.0, ge=1, le=1e12)
     position_size_pct: float = Field(100.0, ge=1, le=100)
@@ -171,7 +189,8 @@ class StrategyConfigInput(StrategyConfig):
     max_drawdown_pct: Optional[float] = Field(None, le=99)
     cooldown_candles: int = Field(0, ge=0, le=500)
 
-    @field_validator("exchange", "buy_logic", "sell_logic", mode="before")
+    @field_validator("exchange", "buy_logic", "sell_logic",
+                     "direction", "short_logic", "cover_logic", mode="before")
     @classmethod
     def _normalize_choice(cls, v):
         return v.strip().lower() if isinstance(v, str) else v
@@ -244,7 +263,10 @@ class TradeRecord(BaseModel):
     exit_price: float
     pnl: float
     pnl_pct: float
-    # "sell_rule", "trailing_stop", "stop_loss", "take_profit", "max_drawdown", "end_of_data"
+    side: Literal["long", "short"] = "long"
+    # Rule exits are named after the side they close: "sell_rule" for a long, "cover_rule" for a
+    # short. The rest are "trailing_stop", "stop_loss", "take_profit", "max_drawdown",
+    # "liquidation" (isolated margin wiped out) and "end_of_data".
     exit_reason: Optional[str] = None
 
 
@@ -274,6 +296,9 @@ class BacktestResultResponse(BaseModel):
     sharpe_ratio: Optional[float] = None    # annualised, from per-candle equity returns
     winning_trades: int = 0
     losing_trades: int = 0
+    long_trades: int = 0
+    short_trades: int = 0
+    liquidations: int = 0                   # positions wiped out by the isolated-margin liquidation
     halted_by_drawdown: bool = False        # the max-drawdown circuit breaker stopped the run
     drawdown_halt_date: Optional[str] = None
     trades: list[TradeRecord]

@@ -1,23 +1,38 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import ORJSONResponse
 
 from app.config import settings
-from app.routers import backtest, strategies
-from app.services import data_fetcher, sentiment_fetcher
+from app.routers import backtest, bots, strategies
+from app.services import data_fetcher, hyperliquid_client, sentiment_fetcher
+from app.services.bot_runner import get_runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
-    data_fetcher.close()
-    sentiment_fetcher.close()
+    """Own the trading bot runner for the lifetime of the process.
+
+    The background poll loop starts here and is cancelled *and awaited* on shutdown, so a SIGTERM
+    during a redeploy can never leave a half-executed order behind.
+    """
+    runner = get_runner()
+    if settings.bot_runner_enabled:
+        await runner.start()
+    try:
+        yield
+    finally:
+        await runner.stop()
+        data_fetcher.close()
+        sentiment_fetcher.close()
+        hyperliquid_client.close()
 
 
 app = FastAPI(title="BTC Backtester API", default_response_class=ORJSONResponse, lifespan=lifespan)
@@ -36,8 +51,39 @@ app.add_middleware(
 
 app.include_router(strategies.router, prefix="/strategies", tags=["strategies"])
 app.include_router(backtest.router, prefix="/backtest", tags=["backtest"])
+app.include_router(bots.router, prefix="/bots", tags=["bots"])
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+# FastAPI's default 422 body echoes the offending input back to the caller, which for
+# PUT /bots/wallet would mean replaying a Hyperliquid private key into an HTTP response (and into
+# whatever logs it). Validation errors keep their location and message; secret-looking values in
+# the echoed input are replaced.
+SENSITIVE_FIELD_MARKERS = ("private_key", "secret", "password", "token")
+
+
+def _redact_secrets(value):
+    if isinstance(value, dict):
+        return {
+            key: "<redacted>" if any(m in str(key).lower() for m in SENSITIVE_FIELD_MARKERS)
+            else _redact_secrets(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_secrets(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    errors = []
+    for error in exc.errors():
+        error = dict(error)
+        if "input" in error:
+            error["input"] = _redact_secrets(error["input"])
+        errors.append(error)
+    return ORJSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})

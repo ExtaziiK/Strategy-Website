@@ -6,6 +6,9 @@ export interface StrategyRule {
   delta_pct: number; // offset applied to a series value, in %
 }
 
+/** Which sides of the market a strategy is allowed to trade. */
+export type Direction = "long" | "short" | "both";
+
 /**
  * Everything added after the first release is optional, so strategies saved by an older version
  * (which simply omit those keys) still load and edit cleanly.
@@ -14,6 +17,18 @@ export interface StrategyConfig {
   buy_rules: StrategyRule[];
   sell_rules: StrategyRule[];
   filters: StrategyRule[];
+  /** "long", "short" or "both" (engine v3); absent from everything saved before it. */
+  direction?: Direction;
+  /** Short entry conditions. */
+  short_rules?: StrategyRule[];
+  /** Short exit (cover) conditions. */
+  cover_rules?: StrategyRule[];
+  /** Gate short entries only. */
+  short_filters?: StrategyRule[];
+  short_logic?: "and" | "or";
+  cover_logic?: "and" | "or";
+  /** Isolated margin multiplier; 1 = spot. */
+  leverage?: number;
   timeframe: string;
   initial_balance: number;
   exchange: string;
@@ -58,10 +73,12 @@ export interface Strategy {
 
 export type ExitReason =
   | "sell_rule"
+  | "cover_rule"
   | "trailing_stop"
   | "stop_loss"
   | "take_profit"
   | "max_drawdown"
+  | "liquidation"
   | "end_of_data";
 
 export interface TradeRecord {
@@ -71,6 +88,8 @@ export interface TradeRecord {
   exit_price: number;
   pnl: number;
   pnl_pct: number;
+  /** Absent on results produced before engine v3; those runs are long-only. */
+  side?: "long" | "short";
   exit_reason?: ExitReason | string | null;
 }
 
@@ -90,6 +109,11 @@ export interface BacktestResult {
   sharpe_ratio: number | null;
   winning_trades: number;
   losing_trades: number;
+  /** Split of `total_trades` by side (engine v3); absent on older results. */
+  long_trades?: number;
+  short_trades?: number;
+  /** Positions wiped out by the isolated-margin liquidation. */
+  liquidations?: number;
   /** The max-drawdown circuit breaker liquidated the position and stopped the run. */
   halted_by_drawdown?: boolean;
   drawdown_halt_date?: string | null;
@@ -120,6 +144,15 @@ export interface BacktestResponse {
   stop_loss?: (number | null)[];
   take_profit?: (number | null)[];
 }
+
+export const DIRECTIONS = [
+  { value: "long", label: "Long only" },
+  { value: "short", label: "Short only" },
+  { value: "both", label: "Long & Short" },
+] as const;
+
+/** Isolated margin cap; must stay in sync with models.MAX_LEVERAGE. */
+export const MAX_LEVERAGE = 20;
 
 export const EXCHANGES = [
   { value: "binance", label: "Binance", fee: 0.1 },
@@ -155,6 +188,13 @@ export function defaultConfig(): StrategyConfig {
     buy_rules: [{ indicator: "rsi", params: { period: 14 }, comparator: "<", value: 30, delta_pct: 0 }],
     sell_rules: [{ indicator: "rsi", params: { period: 14 }, comparator: ">", value: 70, delta_pct: 0 }],
     filters: [],
+    direction: "long",
+    short_rules: [],
+    cover_rules: [],
+    short_filters: [],
+    short_logic: "and",
+    cover_logic: "and",
+    leverage: 1,
     timeframe: "1h",
     initial_balance: 10000,
     exchange: "binance",

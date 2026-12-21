@@ -1,8 +1,22 @@
-"""Backtesting engine (long only, one position at a time).
+"""Backtesting engine (long and/or short, one position at a time).
 
 Signals are evaluated once per candle, while price-based protective exits (stop loss, take profit,
-ATR and percentage trailing stops, and the max-drawdown circuit breaker) execute **intrabar** at
-the exact trigger price — never waiting for the strategy candle to close.
+ATR and percentage trailing stops, the isolated-margin liquidation and the max-drawdown circuit
+breaker) execute **intrabar** at the exact trigger price — never waiting for the strategy candle
+to close.
+
+Direction
+``config.direction`` selects which sides trade: ``"long"`` uses ``buy_rules``/``sell_rules``
+gated by ``filters``, ``"short"`` uses ``short_rules``/``cover_rules`` gated by ``short_filters``,
+and ``"both"`` runs the two side by side and may reverse straight from one into the other. The
+rules of a disabled side are never even compiled, so a config can carry both and switch freely.
+
+Isolated-margin leverage
+``config.leverage`` multiplies the notional of every position while only ``position_size_pct`` of
+the balance is committed as collateral, exactly like an isolated-margin perpetual: the worst case
+is losing that collateral. A position is liquidated once price travels
+``(1 - MAINT_MARGIN_RATE) / leverage`` against the entry, which pays out nothing and books a clean
+-100% of the allocated margin. At 1x the whole accounting collapses back to plain spot trading.
 
 Execution model
 - Indicator/level rules (>, <, RSI, EMA vs EMA, MACD, ...) are judged on the candle close and fill
@@ -19,12 +33,38 @@ Execution model
   - Bearish (close < open):  open -> high -> low -> close
   This guarantees trailing stops never falsely trigger against a low that printed before a new
   high, while catching intra-bar spikes followed by reversals at the exact stop price.
-- Intrabar protective exits always execute before candle-close sell rules, so a close-based sell
-  rule can never overwrite an earlier stop loss, trailing stop, take profit, or drawdown exit.
-- Close-filled entries initialise ``highest = entry_price`` (never the prior wick of the entry
+- Every protective exit is mirrored for shorts: the adverse direction is up instead of down, the
+  take profit sits below the entry, and the trailing watermark tracks the lowest low.
+- Intrabar protective exits always execute before candle-close exit rules, so a close-based exit
+  rule can never overwrite an earlier stop loss, trailing stop, take profit, liquidation or
+  drawdown exit. Nothing ever beats a liquidation on the bar that triggers it.
+- Close-filled entries initialise ``watermark = entry_price`` (never the prior wick of the entry
   candle); intrabar entries immediately activate protective exits on the remainder of that candle.
-- Filters gate new entries only; exits (sell rules and protective stops) are always evaluated.
-- Fees are charged on both sides; trade P&L is measured against the full cash outlay.
+- Filters gate new entries only; exits (exit rules and protective stops) are always evaluated.
+- Fees are charged on both sides; trade P&L is measured against the allocated margin.
+
+Zero lookahead
+An order can only reference information that already existed when it was placed, so nothing in a
+candle's own close may influence an execution that happens before that close:
+- "Price crosses <series>" rules (bb_lower_20, ema_200, donchian_high_20, ...) compare against the
+  series value of the **previously closed** candle (``rhs[i - 1]``). Candle ``i``'s own indicator
+  value embeds its close, which is still in the future while an intrabar order rests at the
+  threshold. The shift costs one extra warm-up candle per rule. Numeric thresholds
+  ("Price crosses_below 50000") are constants and are never shifted, and indicator-vs-indicator
+  crossings (MACD vs signal, EMA vs EMA) are judged on the close, where both sides are known.
+- Filters are evaluated on candle ``i`` *and* candle ``i - 1``: a candle-close entry is gated by
+  candle ``i`` (its close is known at execution time), an intrabar entry by candle ``i - 1``
+  (candle ``i``'s close has not happened yet). Without this split, a candle that dipped to the
+  buy threshold and then crashed through its EMA filter would be rejected in hindsight, and one
+  that rebounded above it would be accepted in hindsight.
+- Exits are strictly chronological: ``exit_date >= entry_date`` always holds, and an exit may only
+  use price that printed *after* the entry. On the entry candle the surviving legs follow the
+  OHLC path, so e.g. after a crosses_below fill on a bearish candle only ``low -> close`` remains
+  and the candle's (earlier) high can no longer trigger a take profit or an upside sell rule.
+- A same-candle re-entry or reversal may only fill on price that printed after the exit it
+  follows: it inherits ``max(candle_open_ms, exit_ms)`` as its entry timestamp, needs the candle
+  to travel its way (up for a long, down for a short), and an intrabar level must sit beyond the
+  exit price in that direction.
 """
 from __future__ import annotations
 
@@ -35,7 +75,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-from app.models import BacktestResultResponse, StrategyConfig, TradeRecord
+from app.models import DIRECTIONS, BacktestResultResponse, StrategyConfig, TradeRecord
 from app.services.indicators import indicator_column, value_column
 
 # Taker (market order) fee rates per exchange
@@ -44,6 +84,12 @@ EXCHANGE_FEES = {
     "kraken": 0.0026,       # 0.26%
     "hyperliquid": 0.00035,  # 0.035%
 }
+
+# Maintenance margin kept by the exchange, matching the Hyperliquid BTC perpetual tier (0.5%).
+MAINT_MARGIN_RATE = 0.005
+
+# Rule-based exits are named after the side they close, so a trade log reads unambiguously.
+RULE_EXIT_REASON = {"long": "sell_rule", "short": "cover_rule"}
 
 _LEVEL, _CROSS_ABOVE, _CROSS_BELOW = 0, 1, 2
 _EPOCH = pd.Timestamp(0, tz="UTC")
@@ -72,11 +118,70 @@ class _Rule:
 
 @dataclass(slots=True)
 class _Position:
+    """One open position, long or short, collateralised with isolated margin."""
+
+    side: str             # "long" or "short"
     entry_price: float
     entry_ms: int
-    qty: float
-    cost: float     # cash committed, entry fee included
-    highest: float  # high watermark for the trailing stop
+    qty: float            # units of the asset controlled (margin x leverage, minus the entry fee)
+    margin: float         # cash committed as collateral; the most this position can lose
+    entry_fee: float      # already paid out of the margin
+    watermark: float      # highest high (long) / lowest low (short) since entry
+    liq_price: float | None = None  # isolated liquidation level, None while unleveraged
+
+    @property
+    def basis(self) -> float:
+        """Collateral still backing the position. Equals ``qty * entry_price`` at 1x."""
+        return self.margin - self.entry_fee
+
+
+@dataclass(slots=True)
+class _Signals:
+    """One compiled rule set plus the crossing state it carries between candles."""
+
+    rules: list[_Rule]
+    logic: str = "and"
+    states: list = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        self.states = [None] * len(self.rules)
+
+    def evaluate(self, i: int) -> tuple[bool, list[int]]:
+        """Judge candle ``i`` and advance the crossing state."""
+        triggered, self.states, fired = _evaluate(self.rules, self.states, i, self.logic)
+        return triggered, fired
+
+    def sync(self, i: int) -> None:
+        """Drop any armed crossing and settle on candle ``i``'s end-of-candle side."""
+        self.states = _sync_states(self.rules, self.states, i)
+
+
+def _signed_pnl(pos: _Position, price: float) -> float:
+    """Unrealised P&L of ``pos`` at ``price``; a short earns what a long loses."""
+    if pos.side == "long":
+        return pos.qty * (price - pos.entry_price)
+    return pos.qty * (pos.entry_price - price)
+
+
+def _mtm_value(pos: _Position, price: float) -> float:
+    """Mark-to-market value of the position: collateral plus P&L, never below zero.
+
+    Isolated margin cannot go negative — once the collateral is gone the position is worth
+    nothing and the rest of the balance is untouched.
+    """
+    return max(0.0, pos.basis + _signed_pnl(pos, price))
+
+
+def _liquidation_price(side: str, entry_price: float, leverage: float) -> float | None:
+    """Price at which the isolated margin is exhausted, or None when unleveraged.
+
+    At 1x the position can only be wiped out by price reaching zero, which no exchange calls a
+    liquidation, so there is no level to watch.
+    """
+    if leverage <= 1.0:
+        return None
+    offset = (1.0 - MAINT_MARGIN_RATE) / leverage
+    return entry_price * (1.0 - offset) if side == "long" else entry_price * (1.0 + offset)
 
 
 class _Columns:
@@ -120,6 +225,14 @@ def _compile(rule, cols: _Columns) -> _Rule:
     with np.errstate(invalid="ignore"):
         if rule.comparator in ("crosses_above", "crosses_below"):
             above = rule.comparator == "crosses_above"
+            if is_price and value_column(rule.value) is not None:
+                # Zero lookahead: a resting intrabar order on candle ``i`` can only know the
+                # series value of the last *closed* candle, because ``rhs[i]`` embeds ``close[i]``.
+                # Shifting here keeps threshold/hit/close_above/fill/valid mutually consistent and
+                # preserves the original crossing semantics, just judged one candle later.
+                shifted = np.full(cols.n, np.nan)
+                shifted[1:] = rhs[:-1]
+                rhs = shifted
             if delta == 0.0:
                 threshold = rhs
             else:
@@ -223,11 +336,6 @@ def _fill_info(
     return fallback, None
 
 
-def _fill_price(rules: list[_Rule], i: int, fallback: float, fired_indices: list[int] | None = None) -> float:
-    """Fill price for candle ``i``, only considering the rules that actually triggered."""
-    return _fill_info(rules, i, fallback, fired_indices)[0]
-
-
 def _sync_states(rules: list[_Rule], states: list, i: int) -> list:
     """Advance crossing states to the true end-of-candle side on candle ``i``."""
     out = list(states)
@@ -273,7 +381,11 @@ def _iso(ms: int) -> str:
 def _sharpe(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
     if len(equity) < 3:
         return None
-    returns = equity[1:] / equity[:-1] - 1.0
+    # A balance of zero (a liquidation that took everything) has no return to annualise.
+    priced = equity[:-1] > 0
+    if priced.sum() < 2:
+        return None
+    returns = equity[1:][priced] / equity[:-1][priced] - 1.0
     std = returns.std(ddof=1)
     if not std > 1e-12:
         return None
@@ -282,18 +394,30 @@ def _sharpe(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
     return float(returns.mean() / std * math.sqrt(periods_per_year))
 
 
-def _trailing_level(highest: float, atr_now: float | None, stop_mult: float, trail_pct: float) -> float | None:
-    """Active trailing stop level (tightest of ATR and percentage trailing stops)."""
+def _trailing_level(
+    watermark: float, atr_now: float | None, stop_mult: float, trail_pct: float, side: str = "long",
+) -> float | None:
+    """Active trailing stop level (tightest of the ATR and percentage trailing stops).
+
+    A long trails below its highest high, a short above its lowest low, so "tightest" means the
+    highest level for a long and the lowest one for a short.
+    """
+    long_side = side == "long"
     level = None
     if stop_mult and atr_now is not None and atr_now == atr_now:
-        level = highest - stop_mult * atr_now
+        offset = stop_mult * atr_now
+        level = watermark - offset if long_side else watermark + offset
     if trail_pct:
-        pct_level = highest * (1.0 - trail_pct / 100.0)
-        level = pct_level if level is None else max(level, pct_level)
+        pct_level = watermark * (1.0 - trail_pct / 100.0) if long_side \
+            else watermark * (1.0 + trail_pct / 100.0)
+        if level is None:
+            level = pct_level
+        else:
+            level = max(level, pct_level) if long_side else min(level, pct_level)
     return level
 
 
-def _downside_stop(
+def _adverse_stop(
     pos: _Position,
     atr_now: float | None,
     sl_pct: float,
@@ -303,30 +427,85 @@ def _downside_stop(
     balance: float,
     peak_equity: float,
 ) -> tuple[float | None, str, float | None, float | None]:
-    """Compute ``(tightest_downside_price, reason, sl_level, trail_level)``.
+    """Compute ``(first_adverse_price, reason, sl_level, trail_level)``.
 
-    Because a falling price reaches higher stop levels first, the highest active downside price
-    wins. Ties resolve in priority order: ``stop_loss`` > ``trailing_stop`` > ``max_drawdown``.
+    "Adverse" is down for a long and up for a short. Price reaches the nearest level first, so
+    the highest active level wins for a long and the lowest one for a short. Ties resolve in
+    priority order: ``liquidation`` > ``stop_loss`` > ``trailing_stop`` > ``max_drawdown``.
     """
-    sl_level = pos.entry_price * (1.0 - sl_pct / 100.0) if sl_pct else None
-    trail_level = _trailing_level(pos.highest, atr_now, stop_mult, trail_pct)
+    long_side = pos.side == "long"
+    sign = 1.0 if long_side else -1.0
+    sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
+    trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
 
     dd_level = None
     if max_dd_pct and peak_equity > 0 and pos.qty > 0:
         floor_eq = peak_equity * (1.0 - max_dd_pct / 100.0)
+        # Below that the position could go to zero without breaching the floor, so no price does.
         if floor_eq > balance:
-            dd_level = (floor_eq - balance) / pos.qty
+            dd_level = pos.entry_price + sign * (floor_eq - balance - pos.basis) / pos.qty
 
     best_price: float | None = None
     best_reason = ""
     for level, reason in (
+        (pos.liq_price, "liquidation"),
         (sl_level, "stop_loss"),
         (trail_level, "trailing_stop"),
         (dd_level, "max_drawdown"),
     ):
-        if level is not None and (best_price is None or level > best_price):
+        if level is None:
+            continue
+        if best_price is None or ((level > best_price) if long_side else (level < best_price)):
             best_price, best_reason = level, reason
     return best_price, best_reason, sl_level, trail_level
+
+
+def _bar_legs(
+    bar_o: float, bar_h: float, bar_l: float, bar_c: float, entry_kind: int | None = None,
+) -> list[tuple[float, bool]]:
+    """One bar's sequential OHLC path as ``(target_price, moving_up)`` legs, after the open.
+
+    Bullish bars (``close >= open``) walk open -> low -> high -> close, bearish ones
+    open -> high -> low -> close. ``entry_kind`` drops the legs that printed *before* an intrabar
+    entry: such an order fills on the first leg travelling in its own crossing direction.
+    """
+    legs = ([(bar_h, True), (bar_l, False), (bar_c, True)] if bar_c < bar_o
+            else [(bar_l, False), (bar_h, True), (bar_c, False)])
+    if entry_kind is None:
+        return legs
+    fills_going_up = entry_kind == _CROSS_ABOVE
+    for k, (_, up) in enumerate(legs):
+        if up == fills_going_up:
+            return legs[k:]
+    return legs
+
+
+def _post_entry_extremes(
+    bar_o: float, bar_h: float, bar_l: float, bar_c: float, entry_kind: int | None,
+) -> tuple[float, float]:
+    """``(highest, lowest)`` price that printed *after* an intrabar entry on this bar.
+
+    Mirrors the leg order walked by :func:`_eval_protective_bar`. ``entry_kind`` of ``None`` means
+    the position was already open before the bar, so the full range counts.
+    """
+    if entry_kind is None:
+        return bar_h, bar_l
+    prices = [target for target, _ in _bar_legs(bar_o, bar_h, bar_l, bar_c, entry_kind)]
+    return max(prices), min(prices)
+
+
+def _rule_beats_stop(
+    reason: str, stop_price: float, rule_price: float, rule_kind: int, side: str = "long",
+) -> bool:
+    """Does an intrabar exit rule's level come before the protective exit on the same bar?"""
+    if reason == "liquidation":
+        return False  # the exchange closes the position itself; no order of ours can get ahead
+    # Price rises when a long takes profit or a short is stopped out, and falls the other way
+    # around; whichever way it travels, the nearer level is reached first.
+    moving_up = (reason == "take_profit") == (side == "long")
+    if moving_up:
+        return rule_kind == _CROSS_ABOVE and rule_price < stop_price
+    return rule_kind == _CROSS_BELOW and rule_price > stop_price
 
 
 def _eval_protective_bar(
@@ -349,97 +528,69 @@ def _eval_protective_bar(
 
     Returns ``(exec_price, reason, updated_peak_equity, sl_level, tp_level, trail_level)``.
     When ``entry_kind`` is set, the position opened intrabar on this same bar, so only the legs
-    remaining *after* the entry price are evaluated.
+    remaining *after* the entry price are evaluated. Long and short walk the same path; only
+    which direction counts as adverse differs.
     """
-    tp_level = pos.entry_price * (1.0 + tp_pct / 100.0) if tp_pct else None
-    sl_level = pos.entry_price * (1.0 - sl_pct / 100.0) if sl_pct else None
-    trail_level = _trailing_level(pos.highest, atr_now, stop_mult, trail_pct)
+    long_side = pos.side == "long"
+    sign = 1.0 if long_side else -1.0
+    tp_level = pos.entry_price * (1.0 + sign * tp_pct / 100.0) if tp_pct else None
+    sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
+    trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
 
-    def check_down(low_target: float, gap_open: bool = False) -> tuple[float | None, str]:
+    def check_adverse(target: float, gap_open: bool = False) -> tuple[float | None, str]:
         nonlocal sl_level, trail_level
-        down_lvl, down_reason, sl_level, trail_level = _downside_stop(
+        level, reason, sl_level, trail_level = _adverse_stop(
             pos, atr_now, sl_pct, stop_mult, trail_pct, max_dd_pct, balance, peak_equity,
         )
-        if down_lvl is not None and low_target <= down_lvl:
-            return (bar_o if gap_open else down_lvl), down_reason
-        return None, ""
+        if level is None or not ((target <= level) if long_side else (target >= level)):
+            return None, ""
+        if gap_open and pos.liq_price is not None and (
+                (bar_o <= pos.liq_price) if long_side else (bar_o >= pos.liq_price)):
+            # The bar opened straight through the liquidation level: the exchange closes the
+            # position at the open, before any resting stop of ours could have filled.
+            return bar_o, "liquidation"
+        return (bar_o if gap_open else level), reason
 
-    def check_up(high_target: float, gap_open: bool = False) -> tuple[float | None, str]:
+    def check_favorable(target: float, gap_open: bool = False) -> tuple[float | None, str]:
         nonlocal peak_equity, trail_level
-        if tp_level is not None and high_target >= tp_level:
+        if tp_level is not None and ((target >= tp_level) if long_side else (target <= tp_level)):
             return (bar_o if gap_open else tp_level), "take_profit"
-        if high_target > pos.highest:
-            pos.highest = high_target
-            trail_level = _trailing_level(pos.highest, atr_now, stop_mult, trail_pct)
-        eq_high = balance + pos.qty * high_target
-        if eq_high > peak_equity:
-            peak_equity = eq_high
+        if (target > pos.watermark) if long_side else (target < pos.watermark):
+            pos.watermark = target
+            trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
+        best_eq = balance + _mtm_value(pos, target)
+        if best_eq > peak_equity:
+            peak_equity = best_eq
         return None, ""
-
-    bearish = bar_c < bar_o
 
     if entry_kind is None:
-        # Step 0: check gap at the open before updating watermarks.
-        fill, reason = check_down(bar_o, gap_open=True)
-        if fill is not None:
-            return fill, reason, peak_equity, sl_level, tp_level, trail_level
-        fill, reason = check_up(bar_o, gap_open=True)
-        if fill is not None:
-            return fill, reason, peak_equity, sl_level, tp_level, trail_level
+        # Step 0: check the gap at the open before updating watermarks.
+        for check in (check_adverse, check_favorable):
+            fill, reason = check(bar_o, gap_open=True)
+            if fill is not None:
+                return fill, reason, peak_equity, sl_level, tp_level, trail_level
 
-        if bearish:
-            # Bearish path: open -> high -> low -> close
-            fill, reason = check_up(bar_h)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_down(bar_l)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_up(bar_c)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-        else:
-            # Bullish path: open -> low -> high -> close
-            fill, reason = check_down(bar_l)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_up(bar_h)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_down(bar_c)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-    else:
-        # Intrabar entry on this same candle: evaluate only legs after the fill.
-        if bearish:
-            # Entry happened on the open/up-leg: continue up to high, then down to low and close.
-            fill, reason = check_up(bar_h)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_down(bar_l)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-        elif entry_kind == _CROSS_BELOW:
-            # Bullish candle, dipped to trigger entry on the down-leg: continue low -> high -> close.
-            fill, reason = check_down(bar_l)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_up(bar_h)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_down(bar_c)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-        else:
-            # Bullish candle, broke upward to trigger entry: continue up to high -> close.
-            fill, reason = check_up(bar_h)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
-            fill, reason = check_down(bar_c)
-            if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
+    for target, up in _bar_legs(bar_o, bar_h, bar_l, bar_c, entry_kind):
+        fill, reason = (check_favorable if up == long_side else check_adverse)(target)
+        if fill is not None:
+            return fill, reason, peak_equity, sl_level, tp_level, trail_level
 
     return None, "", peak_equity, sl_level, tp_level, trail_level
+
+
+def _direction(value) -> str:
+    """Trading direction of a stored config; anything older or unknown trades long only."""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if text in DIRECTIONS else "long"
+
+
+def _leverage(value) -> float:
+    """Isolated-margin multiplier of a stored config, never below 1x (plain spot)."""
+    try:
+        lev = float(value if value is not None else 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    return lev if math.isfinite(lev) and lev > 1.0 else 1.0
 
 
 def run_backtest(
@@ -450,19 +601,40 @@ def run_backtest(
     """Simulate the strategy over ``df`` (OHLCV + the indicator columns its rules need).
 
     When ``intrabar`` (finer-resolution OHLC candles covering the same period) is supplied,
-    protective exits (stop loss, take profit, trailing stops, and the max-drawdown circuit
-    breaker) are stepped through each real sub-bar inside every strategy candle, recording the
-    exact sub-bar exit timestamp and price.
+    protective exits (stop loss, take profit, trailing stops, the isolated-margin liquidation and
+    the max-drawdown circuit breaker) are stepped through each real sub-bar inside every strategy
+    candle, recording the exact sub-bar exit timestamp and price.
     """
     n = len(df)
     fee_rate = EXCHANGE_FEES.get((config.exchange or "binance").lower(), EXCHANGE_FEES["binance"])
     size_frac = (config.position_size_pct or 100.0) / 100.0
     initial = float(config.initial_balance)
+    direction = _direction(config.direction)
+    leverage = _leverage(config.leverage)
+    long_on = direction in ("long", "both")
+    short_on = direction in ("short", "both")
+    # Reversals need both sides live at once; one-directional runs never look at the other side.
+    flip_on = direction == "both"
 
     cols = _Columns(df)
-    buy = [_compile(r, cols) for r in config.buy_rules]
-    sell = [_compile(r, cols) for r in config.sell_rules]
-    filters = [_compile(r, cols) for r in config.filters]
+
+    def signals(rules, enabled: bool, logic=None) -> _Signals:
+        """Compile one rule set. A disabled side compiles to nothing, so it cannot signal."""
+        return _Signals([_compile(r, cols) for r in rules] if enabled else [], _logic(logic))
+
+    entries = {
+        "long": signals(config.buy_rules, long_on, config.buy_logic),
+        "short": signals(config.short_rules, short_on, config.short_logic),
+    }
+    exits = {
+        "long": signals(config.sell_rules, long_on, config.sell_logic),
+        "short": signals(config.cover_rules, short_on, config.cover_logic),
+    }
+    gates = {
+        "long": signals(config.filters, long_on),
+        "short": signals(config.short_filters, short_on),
+    }
+
     O = cols.get("open").tolist()
     H = cols.get("high").tolist()
     L = cols.get("low").tolist()
@@ -476,14 +648,14 @@ def run_backtest(
         if atr_col in df.columns:
             atr = cols.get(atr_col).tolist()
 
-    buy_logic = _logic(config.buy_logic)
-    sell_logic = _logic(config.sell_logic)
     sl_pct = config.stop_loss_pct or 0.0
     tp_pct = config.take_profit_pct or 0.0
     trail_pct = config.trailing_stop_pct or 0.0
     max_dd_pct = config.max_drawdown_pct or 0.0
     cooldown = max(int(config.cooldown_candles or 0), 0)
-    has_protective = bool(sl_pct or tp_pct or trail_pct or (stop_mult and atr is not None) or max_dd_pct)
+    # Leverage always needs intrabar stepping: a liquidation can print long before a candle closes.
+    has_protective = bool(sl_pct or tp_pct or trail_pct or (stop_mult and atr is not None)
+                          or max_dd_pct or leverage > 1.0)
 
     # Optional finer-resolution sub-bars ("bar magnifier") for real-price intrabar execution.
     sub_ms: np.ndarray | None = None
@@ -511,9 +683,9 @@ def run_backtest(
     halted = False
     halt_date: str | None = None
 
-    buy_states: list = [None] * len(buy)
-    sell_states: list = [None] * len(sell)
-    filter_states: list = [None] * len(filters)
+    # Filter verdict of the previous candle; intrabar entries on candle 0 have no filter data yet.
+    prev_gate_ok = {side: not gates[side].rules for side in ("long", "short")}
+    gate_ok = dict(prev_gate_ok)
 
     def can_open(i: int) -> bool:
         """Entries are blocked after a circuit breaker, and during the cooldown after an exit."""
@@ -521,212 +693,381 @@ def run_backtest(
             return False
         return cooldown == 0 or last_exit_index is None or i - last_exit_index > cooldown
 
-    def open_position(entry_ms: int, price: float) -> _Position:
+    def open_position(side: str, entry_ms: int, price: float) -> _Position | None:
+        """Commit isolated margin and open ``side``, or None when there is nothing left to risk."""
         nonlocal balance, total_fees
-        allocated = balance * size_frac
-        fee = allocated * fee_rate
-        total_fees += fee
-        qty = (allocated - fee) / price
-        balance -= allocated
-        # Always seed highest at the actual fill price (never a pre-entry candle wick).
-        return _Position(entry_price=price, entry_ms=entry_ms, qty=qty, cost=allocated, highest=price)
+        margin = balance * size_frac
+        if not margin > 0 or not price > 0:
+            return None
+        notional = margin * leverage
+        entry_fee = notional * fee_rate
+        qty = (notional - entry_fee) / price
+        if not qty > 0:
+            return None
+        total_fees += entry_fee
+        balance -= margin
+        # Always seed the watermark at the actual fill price (never a pre-entry candle wick).
+        return _Position(
+            side=side, entry_price=price, entry_ms=entry_ms, qty=qty,
+            margin=margin, entry_fee=entry_fee, watermark=price,
+            liq_price=_liquidation_price(side, price, leverage),
+        )
 
     def close_position(p: _Position, i: int, exit_ms: int, price: float, reason: str) -> None:
         nonlocal balance, total_fees, last_exit_index
         last_exit_index = i
-        gross = p.qty * price
-        fee = gross * fee_rate
-        total_fees += fee
-        proceeds = gross - fee
+        # Hard invariant: a trade can never exit before it was opened. Entry timestamps are
+        # refined to sub-bar precision, so candle-close exits can land on the entry's own candle.
+        exit_ms = max(exit_ms, p.entry_ms)
+        exit_fee = p.qty * price * fee_rate
+        total_fees += exit_fee
+        if reason == "liquidation":
+            # The maintenance margin is consumed by the liquidation itself: isolated margin loses
+            # exactly 100% of what was allocated, and not a cent of the rest of the balance.
+            proceeds = 0.0
+        else:
+            proceeds = max(0.0, p.basis + _signed_pnl(p, price) - exit_fee)
         balance += proceeds
-        pnl = proceeds - p.cost
-        pnl_pct = pnl / p.cost * 100
+        pnl = proceeds - p.margin
         trades.append(TradeRecord(
             entry_date=_iso(p.entry_ms),
             exit_date=_iso(exit_ms),
             entry_price=round(p.entry_price, 2),
             exit_price=round(price, 2),
             pnl=round(pnl, 2),
-            pnl_pct=round(pnl_pct, 2),
+            pnl_pct=round(pnl / p.margin * 100 if p.margin > 0 else 0.0, 2),
+            side=p.side,
             exit_reason=reason,
         ))
+
+    def sub_bar_span(i: int) -> tuple[int, int] | None:
+        """``[lo, hi)`` sub-bar indices covering candle ``i``, or None when it has none."""
+        if sub_ms is None or sub_O is None:
+            return None
+        c_ms = int(times_ms[i])
+        next_ms = int(times_ms[i + 1]) if i + 1 < n else c_ms + candle_span_ms
+        lo = int(np.searchsorted(sub_ms, c_ms, side="left"))
+        hi = int(np.searchsorted(sub_ms, next_ms, side="left"))
+        return (lo, hi) if lo < hi else None
+
+    def first_touch(span: tuple[int, int], price: float, kind: int) -> int:
+        """First sub-bar in ``span`` that reached ``price``, or ``hi`` when none of them did."""
+        lo, hi = span
+        for s in range(lo, hi):
+            reached = (
+                (sub_O[s] >= price or sub_H[s] >= price) if kind == _CROSS_ABOVE
+                else (sub_O[s] <= price or sub_L[s] <= price)
+            )
+            if reached:
+                return s
+        return hi
+
+    def fills_first(i: int, price: float, kind: int | None) -> tuple[int, int]:
+        """Sort key for how early an entry fills inside candle ``i`` — earlier sorts smaller.
+
+        Candle-close fills come last by definition. Intrabar fills are ranked by the sub-bar that
+        reached them, falling back to the bar's own OHLC path when there are no sub-bars (both
+        sides of a race are ranked the same way, so the two keys are always comparable).
+        """
+        if kind is None:
+            return (1, 0)
+        span = sub_bar_span(i)
+        if span is not None:
+            return (0, first_touch(span, price, kind))
+        path = [O[i]] + [target for target, _ in _bar_legs(O[i], H[i], L[i], C[i])]
+        for k, level in enumerate(path):
+            if (level >= price) if kind == _CROSS_ABOVE else (level <= price):
+                return (0, k)
+        return (0, len(path))
 
     def step_position_in_candle(
         i: int,
         p: _Position,
         atr_now: float | None,
         entry_kind: int | None = None,
+        rule_price: float | None = None,
+        rule_kind: int | None = None,
     ) -> tuple[float | None, str, int]:
-        """Run all protective parameters across candle ``i`` (sub-bar by sub-bar when available)."""
+        """Walk candle ``i`` chronologically, sub-bar by sub-bar when sub-bars are available.
+
+        Protective exits and an optional intrabar price-crossing exit rule
+        (``rule_price``/``rule_kind``, already gap-adjusted by :func:`_fill_info`) compete bar by
+        bar; the first one the price path reaches wins, and ties inside one bar are resolved by
+        :func:`_rule_beats_stop`.
+
+        ``entry_kind`` marks an intrabar entry on this very candle: ``p.entry_ms`` is refined to
+        the sub-bar that actually reached the fill price, and only the price path *after* that
+        fill can trigger an exit.
+
+        Returns ``(exec_price, reason, exit_ms)``.
+        """
         nonlocal peak_equity
         c_ms = int(times_ms[i])
+        sl_lvl = tp_lvl = trail_lvl = None
+        idle = not has_protective and rule_price is None  # nothing on this candle can exit
+
+        def walk(bar_o: float, bar_h: float, bar_l: float, bar_c: float,
+                 kind: int | None) -> tuple[float | None, str]:
+            """Resolve one bar: the earlier of a protective exit and the exit-rule level."""
+            nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl
+            fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl = _eval_protective_bar(
+                p, bar_o, bar_h, bar_l, bar_c,
+                atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
+                balance, peak_equity, entry_kind=kind,
+            )
+            if rule_price is not None:
+                high_px, low_px = _post_entry_extremes(bar_o, bar_h, bar_l, bar_c, kind)
+                reached = high_px >= rule_price if rule_kind == _CROSS_ABOVE else low_px <= rule_price
+                if reached and (fill is None
+                                or _rule_beats_stop(reason, fill, rule_price, rule_kind, p.side)):
+                    return rule_price, RULE_EXIT_REASON[p.side]
+            return fill, reason
+
+        def record_levels() -> None:
+            if sl_lvl is not None:
+                stop_loss_levels[i] = sl_lvl
+            if tp_lvl is not None:
+                take_profit_levels[i] = tp_lvl
+            if trail_lvl is not None:
+                stop_levels[i] = trail_lvl
 
         # Use finer sub-bars when available for real intrabar chronology & timestamps.
-        if sub_ms is not None and sub_O is not None:
-            next_ms = int(times_ms[i + 1]) if i + 1 < n else c_ms + candle_span_ms
-            lo = int(np.searchsorted(sub_ms, c_ms, side="left"))
-            hi = int(np.searchsorted(sub_ms, next_ms, side="left"))
-            if lo < hi:
-                start_s = lo
-                first_kind = entry_kind
-                if entry_kind is not None:
-                    # Locate the first sub-bar that actually reached the intrabar entry price.
-                    found = False
-                    for s in range(lo, hi):
-                        hit = (
-                            (sub_O[s] >= p.entry_price or sub_H[s] >= p.entry_price)
-                            if entry_kind == _CROSS_ABOVE
-                            else (sub_O[s] <= p.entry_price or sub_L[s] <= p.entry_price)
-                        )
-                        if hit:
-                            start_s = s
-                            p.entry_ms = int(sub_ms[s])
-                            found = True
-                            break
-                    if not found:
-                        start_s = hi  # entry threshold wasn't in sub-bars; fall through safely
+        span = sub_bar_span(i)
+        if span is not None:
+            lo, hi = span
+            start_s = lo
+            if entry_kind is not None:
+                # Locate the first sub-bar that actually reached the intrabar entry price.
+                # Falls through safely to ``hi`` when the threshold wasn't in the sub-bars.
+                start_s = first_touch(span, p.entry_price, entry_kind)
                 if start_s < hi:
-                    last_sl = last_tp = last_trail = None
-                    for s in range(start_s, hi):
-                        fill, reason, peak_equity, last_sl, last_tp, last_trail = _eval_protective_bar(
-                            p, sub_O[s], sub_H[s], sub_L[s], sub_C[s],
-                            atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
-                            balance, peak_equity,
-                            entry_kind=first_kind if s == start_s else None,
-                        )
-                        if fill is not None:
-                            if last_sl is not None:
-                                stop_loss_levels[i] = last_sl
-                            if last_tp is not None:
-                                take_profit_levels[i] = last_tp
-                            if last_trail is not None:
-                                stop_levels[i] = last_trail
-                            return fill, reason, int(sub_ms[s])
-                    if last_sl is not None:
-                        stop_loss_levels[i] = last_sl
-                    if last_tp is not None:
-                        take_profit_levels[i] = last_tp
-                    if last_trail is not None:
-                        stop_levels[i] = last_trail
-                    return None, "", c_ms
+                    p.entry_ms = int(sub_ms[start_s])
+            if start_s < hi:
+                if idle:
+                    return None, "", c_ms  # the refined entry timestamp was all that was needed
+                for s in range(start_s, hi):
+                    fill, reason = walk(sub_O[s], sub_H[s], sub_L[s], sub_C[s],
+                                        entry_kind if s == start_s else None)
+                    if fill is not None:
+                        record_levels()
+                        return fill, reason, int(sub_ms[s])
+                record_levels()
+                # Sub-bars are the authority on what printed when: a level the candle's own
+                # aggregate OHLC reached but no sub-bar did stays untriggered here.
+                return None, "", c_ms
 
-        fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl = _eval_protective_bar(
-            p, O[i], H[i], L[i], C[i],
-            atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
-            balance, peak_equity, entry_kind=entry_kind,
-        )
-        if sl_lvl is not None:
-            stop_loss_levels[i] = sl_lvl
-        if tp_lvl is not None:
-            take_profit_levels[i] = tp_lvl
-        if trail_lvl is not None:
-            stop_levels[i] = trail_lvl
+        if idle:
+            return None, "", c_ms
+        fill, reason = walk(O[i], H[i], L[i], C[i], entry_kind)
+        record_levels()
         return fill, reason, c_ms
+
+    def exit_after_intrabar_entry(
+        i: int,
+        p: _Position,
+        atr_now: float | None,
+        entry_kind: int,
+    ) -> tuple[float | None, str, int]:
+        """Same-candle exit for a position that filled *intrabar* on candle ``i``.
+
+        Exit rules are evaluated once so their crossing state stays current, but only the price
+        path after the fill may execute them: an intrabar price-crossing rule competes with the
+        protective exits bar by bar, while a candle-close rule can only fill at ``C[i]``.
+        """
+        ex = exits[p.side]
+        triggered, fired = ex.evaluate(i)
+        rule_price, rule_kind = _fill_info(ex.rules, i, C[i], fired) if triggered else (None, None)
+        exec_price, reason, exit_ms = step_position_in_candle(
+            i, p, atr_now, entry_kind=entry_kind,
+            rule_price=rule_price if rule_kind is not None else None, rule_kind=rule_kind,
+        )
+        if exec_price is None and triggered and rule_kind is None:
+            # Candle-close exit rule: it fills at the close, which comes after the intrabar entry.
+            exec_price, reason, exit_ms = rule_price, RULE_EXIT_REASON[p.side], int(times_ms[i])
+        return exec_price, reason, max(exit_ms, p.entry_ms)
+
+    def try_entry(side: str, i: int, blocked: bool) -> tuple[float | None, int | None]:
+        """Entry signal for ``side`` on candle ``i`` as ``(fill_price, intrabar_kind)``.
+
+        A candle-close fill is gated by candle ``i``'s own filters (its close is known when the
+        order executes), an intrabar fill by candle ``i - 1``'s (candle ``i``'s close has not
+        happened yet). Either way the crossing state is advanced exactly once per candle.
+        """
+        sig = entries[side]
+        if blocked or not (gate_ok[side] or prev_gate_ok[side]):
+            sig.sync(i)
+            return None, None
+        triggered, fired = sig.evaluate(i)
+        if not triggered:
+            return None, None
+        fill_price, fill_kind = _fill_info(sig.rules, i, C[i], fired)
+        if prev_gate_ok[side] if fill_kind is not None else gate_ok[side]:
+            return fill_price, fill_kind
+        # Rejected by the filter state this order could actually see: spend the crossing at the
+        # candle close instead of leaving a phantom armed trigger.
+        sig.sync(i)
+        return None, None
+
+    def rides_the_exit(side: str, i: int, exit_price: float, price: float,
+                       kind: int | None, exit_at_close: bool) -> bool:
+        """May a same-candle entry on ``side`` still fill after the exit it follows?
+
+        A long needs the rest of the candle to travel up and a short needs it to travel down, so
+        the candle's own direction has to agree. Candle-close fills happen last of all and need
+        nothing more; a resting intrabar order has to sit beyond the exit price in the direction
+        of travel, and can never follow an exit that happened at the close — every price it could
+        have filled at printed *before* that close.
+        """
+        up = side == "long"
+        if (C[i] < O[i]) if up else (C[i] > O[i]):
+            return False
+        if kind is None:
+            return True
+        return not exit_at_close and ((price >= exit_price) if up else (price <= exit_price))
 
     for i in range(n):
         price = C[i]
         c_ms = int(times_ms[i])
         atr_now = atr[i] if atr is not None else None
 
-        # Filters are evaluated on every candle so their crossing state stays current.
-        filter_ok = True
-        if filters:
-            filter_ok, filter_states, _ = _evaluate(filters, filter_states, i)
-
-        bearish = C[i] < O[i]
+        # Filters are evaluated on every candle so their crossing state stays current. Each side
+        # has its own: ``filters`` gate long entries, ``short_filters`` gate short entries.
+        for side in ("long", "short"):
+            gate_ok[side] = gates[side].evaluate(i)[0] if gates[side].rules else True
 
         if pos is None:
-            if filter_ok and can_open(i):
-                triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
-                if triggered:
-                    entry_price, entry_kind = _fill_info(buy, i, price, buy_fired)
-                    pos = open_position(c_ms, entry_price)
-                    sell_states = _states_at_price(sell, sell_states, i, entry_price)
-
-                    # Intrabar entries immediately activate protective stops/TP on the same candle.
-                    prot_fill, prot_reason, prot_ms = (None, "", c_ms)
-                    if entry_kind is not None and has_protective:
-                        prot_fill, prot_reason, prot_ms = step_position_in_candle(i, pos, atr_now, entry_kind=entry_kind)
-
-                    if prot_fill is not None:
-                        close_position(pos, i, prot_ms, prot_fill, prot_reason)
-                        pos = None
-                        buy_states = _sync_states(buy, buy_states, i)
-                        sell_states = _sync_states(sell, sell_states, i)
-                        if prot_reason == "max_drawdown":
-                            halted = True
-                            halt_date = _iso(prot_ms)
-                    elif bearish:
-                        # Bearish candle: the high came first, so the low can still hit a sell rule.
-                        triggered, sell_states, sell_fired = _evaluate(sell, sell_states, i, sell_logic)
-                        if triggered:
-                            close_position(pos, i, c_ms, _fill_price(sell, i, price, sell_fired), "sell_rule")
-                            pos = None
-                            buy_states = _sync_states(buy, buy_states, i)
-                    else:
-                        sell_states = _sync_states(sell, sell_states, i)
+            entry_side = entry_price = entry_kind = None
+            blocked = not can_open(i)
+            long_px, long_kind = try_entry("long", i, blocked)
+            short_px, short_kind = try_entry("short", i, blocked)
+            if long_px is not None and short_px is not None:
+                # Both sides fired on the same candle: the one the price path reaches first takes
+                # the slot, and an exact tie resolves to long deterministically.
+                if fills_first(i, short_px, short_kind) < fills_first(i, long_px, long_kind):
+                    long_px = None
                 else:
-                    sell_states = _sync_states(sell, sell_states, i)
+                    short_px = None
+            if long_px is not None:
+                entry_side, entry_price, entry_kind = "long", long_px, long_kind
+            elif short_px is not None:
+                entry_side, entry_price, entry_kind = "short", short_px, short_kind
+
+            if entry_price is not None:
+                pos = open_position(entry_side, c_ms, entry_price)
+            if pos is None:
+                exits["long"].sync(i)
+                exits["short"].sync(i)
             else:
-                buy_states = _sync_states(buy, buy_states, i)
-                sell_states = _sync_states(sell, sell_states, i)
+                ex = exits[pos.side]
+                exits["short" if pos.side == "long" else "long"].sync(i)
+                ex.states = _states_at_price(ex.rules, ex.states, i, entry_price)
+                if entry_kind is None:
+                    # Candle-close entry: nothing on candle ``i`` happens after the fill, so
+                    # neither a protective exit nor an exit rule can act before candle ``i + 1``.
+                    ex.sync(i)
+                else:
+                    # Intrabar entry: protective exits and exit rules act on the remainder of the
+                    # candle only, and the entry timestamp is refined to its real sub-bar.
+                    exec_price, reason, exit_ms = exit_after_intrabar_entry(i, pos, atr_now, entry_kind)
+                    if exec_price is not None:
+                        close_position(pos, i, exit_ms, exec_price, reason)
+                        pos = None
+                        entries["long"].sync(i)
+                        entries["short"].sync(i)
+                        exits["long"].sync(i)
+                        exits["short"].sync(i)
+                        if reason == "max_drawdown":
+                            halted = True
+                            halt_date = _iso(exit_ms)
         else:
-            # 1. Step protective parameters intrabar (before candle-close sell rules).
-            prot_fill, prot_reason, prot_ms = (None, "", c_ms)
-            if has_protective:
-                prot_fill, prot_reason, prot_ms = step_position_in_candle(i, pos, atr_now)
-            else:
-                if H[i] > pos.highest:
-                    pos.highest = H[i]
+            cur = pos.side
+            opp = "short" if cur == "long" else "long"
+            ex = exits[cur]
+            rule_reason = RULE_EXIT_REASON[cur]
 
-            # 2. Evaluate sell rules so crossing state stays current even if a stop fired.
-            triggered, sell_states, sell_fired = _evaluate(sell, sell_states, i, sell_logic)
+            # 1. Evaluate this side's exit rules first so their crossing state stays current
+            #    either way; the idle side's state is simply carried forward.
+            triggered, fired = ex.evaluate(i)
+            rule_price, rule_kind = _fill_info(ex.rules, i, price, fired) if triggered else (None, None)
+            exits[opp].sync(i)
 
+            # 2. Long & Short only: the opposite side's entry signal, evaluated once. It reverses
+            #    the position after a rule exit and, when this side has no exit rules of its own,
+            #    it *is* the exit signal (the cooldown gates the reversal, never the exit).
+            flip_px = flip_kind = None
+            flip_is_exit = False
+            if flip_on:
+                flip_px, flip_kind = try_entry(opp, i, blocked=False)
+                if not ex.rules and flip_px is not None:
+                    triggered, rule_price, rule_kind = True, flip_px, flip_kind
+                    flip_is_exit = True
+
+            # 3. Walk the candle: intrabar protective exits and intrabar price-crossing exit rules
+            #    compete chronologically (a close-only exit rule fills at C[i], so it can never
+            #    overwrite an exit that already happened inside the candle).
             exec_price: float | None = None
             reason = ""
             exit_ms = c_ms
+            if has_protective or rule_kind is not None:
+                exec_price, reason, exit_ms = step_position_in_candle(
+                    i, pos, atr_now,
+                    rule_price=rule_price if rule_kind is not None else None, rule_kind=rule_kind,
+                )
+            else:
+                extreme = H[i] if cur == "long" else L[i]
+                if (extreme > pos.watermark) if cur == "long" else (extreme < pos.watermark):
+                    pos.watermark = extreme
 
-            if prot_fill is not None:
-                exec_price, reason, exit_ms = prot_fill, prot_reason, prot_ms
-                # Only an *intrabar* price-crossing sell rule can beat a protective stop; a
-                # candle-close sell rule fires after the candle ends and never overrides a stop.
-                if triggered:
-                    rule_price, rule_kind = _fill_info(sell, i, price, sell_fired)
-                    if rule_kind is not None:
-                        if reason != "take_profit" and rule_kind == _CROSS_BELOW and rule_price > exec_price:
-                            # Falling price hits the higher downside trigger first.
-                            exec_price, reason, exit_ms = rule_price, "sell_rule", c_ms
-                        elif reason == "take_profit" and rule_kind == _CROSS_ABOVE and rule_price < exec_price:
-                            # Rising price hits the lower upside trigger first.
-                            exec_price, reason, exit_ms = rule_price, "sell_rule", c_ms
-            elif triggered:
-                exec_price, reason, exit_ms = _fill_price(sell, i, price, sell_fired), "sell_rule", c_ms
+            if exec_price is None and triggered and rule_kind is None:
+                exec_price, reason, exit_ms = rule_price, rule_reason, c_ms
 
+            # 4. Close, then consider what may still open on the remainder of this candle. Only a
+            #    rule exit leaves room for that: after a protective stop, take profit, liquidation
+            #    or drawdown exit the candle is done.
+            reused_entry = False
             if exec_price is not None:
                 close_position(pos, i, exit_ms, exec_price, reason)
                 pos = None
                 if reason == "max_drawdown":
                     halted = True
                     halt_date = _iso(exit_ms)
-                # Same-candle re-entry on a bullish candle is only valid after a sell_rule exit
-                # (never after a protective stop/TP, which would risk backward timestamps or
-                # phantom re-entries while still above the buy threshold).
-                if reason == "sell_rule" and not bearish and filter_ok and can_open(i):
-                    buy_states = _states_at_price(buy, buy_states, i, exec_price)
-                    re_triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
-                    if re_triggered:
-                        re_price, re_kind = _fill_info(buy, i, price, buy_fired)
-                        # Only accept intrabar re-entry if its threshold sits at or above the exit.
-                        if re_kind is None or re_price >= exec_price:
-                            pos = open_position(c_ms, re_price)
-                            sell_states = _sync_states(sell, sell_states, i)
-                else:
-                    buy_states = _sync_states(buy, buy_states, i)
-            else:
-                buy_states = _sync_states(buy, buy_states, i)
+                if reason == rule_reason and can_open(i):
+                    at_close = rule_kind is None
+                    if flip_is_exit:
+                        # The opposite entry signal is what closed this position: reverse into it
+                        # at the very same price and instant.
+                        pos = open_position(opp, max(c_ms, exit_ms), exec_price)
+                    else:
+                        # Re-entry on the side just closed (its rules are re-judged from the exit
+                        # price, so a level it already sits beyond cannot fire a phantom entry),
+                        # and otherwise the reversal into the opposite side.
+                        if rides_the_exit(cur, i, exec_price, exec_price, None, at_close) \
+                                and (gate_ok[cur] or prev_gate_ok[cur]):
+                            reused_entry = True
+                            sig = entries[cur]
+                            sig.states = _states_at_price(sig.rules, sig.states, i, exec_price)
+                            re_px, re_kind = try_entry(cur, i, blocked=False)
+                            if re_px is not None:
+                                if rides_the_exit(cur, i, exec_price, re_px, re_kind, at_close):
+                                    pos = open_position(cur, max(c_ms, exit_ms), re_px)
+                                if pos is None:
+                                    sig.sync(i)
+                        if pos is None and flip_px is not None and (
+                                (at_close and flip_kind is None)
+                                or rides_the_exit(opp, i, exec_price, flip_px,
+                                                  flip_kind, at_close)):
+                            # Close-to-close reversal: both fills are the very same price, so the
+                            # candle's own direction is irrelevant — there is no distance left to
+                            # travel between the exit and the entry.
+                            pos = open_position(opp, max(c_ms, exit_ms), flip_px)
+                if pos is not None:
+                    # A fresh position cannot be closed again by this candle's exit rules.
+                    exits[pos.side].sync(i)
+            if not reused_entry:
+                entries[cur].sync(i)
 
         # Mark to market after this candle's trades.
-        equity[i] = balance + (pos.qty * price if pos else 0.0)
+        equity[i] = balance + (_mtm_value(pos, price) if pos else 0.0)
         in_position[i] = pos is not None
 
         # Keep peak_equity current and catch flat/post-fee drawdown breaches too.
@@ -737,11 +1078,14 @@ def run_backtest(
             if pos is not None:
                 close_position(pos, i, c_ms, price, "max_drawdown")
                 pos = None
-                buy_states = _sync_states(buy, buy_states, i)
+                entries["long"].sync(i)
+                entries["short"].sync(i)
                 equity[i] = balance
                 in_position[i] = False
             halted = True
             halt_date = _iso(c_ms)
+
+        prev_gate_ok = dict(gate_ok)
 
     # Close anything still open at the last close.
     if pos is not None:
@@ -752,6 +1096,7 @@ def run_backtest(
     final_balance = balance
     winning = sum(1 for t in trades if t.pnl > 0)
     losing = sum(1 for t in trades if t.pnl < 0)
+    long_trades = sum(1 for t in trades if t.side == "long")
     result = BacktestResultResponse(
         final_balance=round(final_balance, 2),
         roi_pct=round((final_balance - initial) / initial * 100, 2),
@@ -761,6 +1106,9 @@ def run_backtest(
         total_fees=round(total_fees, 2),
         winning_trades=winning,
         losing_trades=losing,
+        long_trades=long_trades,
+        short_trades=len(trades) - long_trades,
+        liquidations=sum(1 for t in trades if t.exit_reason == "liquidation"),
         halted_by_drawdown=halted,
         drawdown_halt_date=halt_date,
         trades=trades,

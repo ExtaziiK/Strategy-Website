@@ -15,6 +15,12 @@ export const CHART = {
   sell: "#f97316",
   buyLine: "rgba(6,182,212,0.42)",
   sellLine: "rgba(249,115,22,0.42)",
+  // Short side (milestone 2B): fuchsia reads clearly against both the red candles and the
+  // cyan/orange long markers; the cover tint is a teal that no long marker uses.
+  short: "#e879f9",
+  cover: "#2dd4bf",
+  shortLine: "rgba(232,121,249,0.42)",
+  coverLine: "rgba(45,212,191,0.42)",
   zoneWin: "rgba(34,197,94,0.055)",
   zoneLoss: "rgba(239,68,68,0.055)",
   stop: "#fb923c",

@@ -100,3 +100,80 @@ def test_stored_configs_without_risk_settings_still_load():
     cfg = StrategyConfig.model_validate({"buy_rules": [], "sell_rules": []})
     assert cfg.buy_logic == "and" and cfg.cooldown_candles == 0
     assert cfg.stop_loss_pct is None and cfg.max_drawdown_pct is None
+
+
+# ── Direction & leverage ─────────────────────────────────────────────────────
+
+def test_direction_and_leverage_default_to_long_spot():
+    cfg = config()
+    assert cfg.direction == "long" and cfg.leverage == 1.0
+    assert cfg.short_rules == [] and cfg.cover_rules == [] and cfg.short_filters == []
+    assert cfg.short_logic == "and" and cfg.cover_logic == "and"
+
+
+def test_direction_and_short_logic_modes_are_normalised():
+    cfg = config(direction="  BOTH ", short_logic="OR", cover_logic=" Or ")
+    assert (cfg.direction, cfg.short_logic, cfg.cover_logic) == ("both", "or", "or")
+
+
+@pytest.mark.parametrize("patch", [
+    {"direction": "sideways"},
+    {"short_logic": "nand"},
+    {"cover_logic": "xor"},
+    {"leverage": 0.5},
+    {"leverage": 0},
+    {"leverage": 20.5},
+])
+def test_invalid_direction_and_leverage_are_rejected(patch):
+    with pytest.raises(ValidationError):
+        config(**patch)
+
+
+@pytest.mark.parametrize("leverage", [1, 2.5, 10, 20])
+def test_leverage_in_range_is_accepted(leverage):
+    assert config(leverage=leverage).leverage == float(leverage)
+
+
+def test_a_short_only_config_needs_no_long_rules():
+    """Short-only strategies serialise with empty buy/sell rules, and stay valid."""
+    cfg = StrategyConfigInput.model_validate({
+        "direction": "short",
+        "short_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 70}],
+        "cover_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 30}],
+    })
+    assert cfg.buy_rules == [] and cfg.sell_rules == []
+    assert cfg.short_rules[0].value == 70.0 and cfg.cover_rules[0].value == 30.0
+
+
+def test_short_rule_lists_are_capped_like_the_long_ones():
+    from app.models import MAX_RULES
+
+    many = [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 70}] * (MAX_RULES + 1)
+    for field in ("short_rules", "cover_rules", "short_filters"):
+        with pytest.raises(ValidationError):
+            config(**{field: many})
+
+
+def test_stored_configs_without_a_direction_still_load():
+    """Every strategy saved before engine v3 is long-only, unleveraged spot."""
+    from app.models import StrategyConfig
+
+    cfg = StrategyConfig.model_validate({"buy_rules": [], "sell_rules": []})
+    assert cfg.direction == "long" and cfg.leverage == 1.0
+    assert cfg.short_rules == [] and cfg.cover_rules == [] and cfg.short_filters == []
+
+
+def test_stored_trade_records_without_a_side_still_load():
+    """Older stored results have no ``side``; they were all long."""
+    from app.models import BacktestResultResponse, TradeRecord
+
+    trade = TradeRecord.model_validate({
+        "entry_date": "2024-01-01T00:00:00Z", "exit_date": "2024-01-02T00:00:00Z",
+        "entry_price": 100.0, "exit_price": 110.0, "pnl": 10.0, "pnl_pct": 10.0,
+    })
+    assert trade.side == "long"
+    result = BacktestResultResponse.model_validate({
+        "final_balance": 1.0, "roi_pct": 0.0, "win_rate": 0.0, "total_trades": 0,
+        "max_drawdown": 0.0, "total_fees": 0.0, "trades": [],
+    })
+    assert (result.long_trades, result.short_trades, result.liquidations) == (0, 0, 0)

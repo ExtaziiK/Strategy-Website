@@ -2,6 +2,7 @@
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, Select, TextInput } from "@/components/ui/field";
+import { Badge } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
 import { Segmented, Switch } from "@/components/ui/segmented";
 import { cn, formatLongDate, splitTimeframe } from "@/lib/format";
@@ -19,12 +20,20 @@ import {
   type DraftRule,
   type YearSpan,
 } from "@/lib/rules";
-import { EXCHANGES, FIRST_CANDLE_DATE, LOOKBACK_OPTIONS, TIMEFRAME_UNITS } from "@/lib/types";
+import {
+  DIRECTIONS,
+  EXCHANGES,
+  FIRST_CANDLE_DATE,
+  LOOKBACK_OPTIONS,
+  MAX_LEVERAGE,
+  TIMEFRAME_UNITS,
+  type Direction,
+} from "@/lib/types";
 import type { FormErrors } from "@/lib/validate";
 import { RuleEditor } from "./RuleEditor";
 
-type RuleList = "buy_rules" | "sell_rules" | "filters";
-type LogicKey = "buy_logic" | "sell_logic";
+type RuleList = "buy_rules" | "sell_rules" | "filters" | "short_rules" | "cover_rules" | "short_filters";
+type LogicKey = "buy_logic" | "sell_logic" | "short_logic" | "cover_logic";
 
 interface RuleSection {
   key: RuleList;
@@ -34,26 +43,125 @@ interface RuleSection {
   dot: string;
   first: string;
   logic?: LogicKey;
+  /** Small label introducing a side's block when both sides are shown. */
+  group?: string;
+  /** Extra one-liner under the hint. */
+  note?: string;
 }
 
-const SECTIONS: RuleSection[] = [
-  { key: "buy_rules", title: "Entry conditions", hint: (q) => `Buy when ${q} of these are true`, dot: "bg-buy", first: "rsi", logic: "buy_logic" },
-  { key: "sell_rules", title: "Exit conditions", hint: (q) => `Sell when ${q} of these are true`, dot: "bg-sell", first: "rsi", logic: "sell_logic" },
-  { key: "filters", title: "Filters", hint: () => "Only enter while all of these are true", dot: "bg-faint", first: "price" },
-];
+/** The rule sections a direction actually uses, in the order they are edited. */
+function sectionsFor(direction: Direction): RuleSection[] {
+  const both = direction === "both";
+  // In "both" mode an empty exit list is not an error: the opposite entry reverses the position.
+  const flipNote = both ? "Leave empty to flip on opposite entry" : undefined;
+  const long: RuleSection[] = [
+    {
+      key: "buy_rules",
+      title: both ? "Long entry" : "Entry conditions",
+      hint: (q) => `Buy when ${q} of these are true`,
+      dot: "bg-buy",
+      first: "rsi",
+      logic: "buy_logic",
+      group: both ? "Long side" : undefined,
+    },
+    {
+      key: "sell_rules",
+      title: both ? "Long exit" : "Exit conditions",
+      hint: (q) => `Sell when ${q} of these are true`,
+      dot: "bg-sell",
+      first: "rsi",
+      logic: "sell_logic",
+      note: flipNote,
+    },
+    {
+      key: "filters",
+      title: both ? "Long filters" : "Filters",
+      hint: () => "Only enter while all of these are true",
+      dot: "bg-faint",
+      first: "price",
+    },
+  ];
+  const short: RuleSection[] = [
+    {
+      key: "short_rules",
+      title: "Short entry",
+      hint: (q) => `Short when ${q} of these are true`,
+      dot: "bg-short",
+      first: "price",
+      logic: "short_logic",
+      group: both ? "Short side" : undefined,
+    },
+    {
+      key: "cover_rules",
+      title: "Short exit (cover)",
+      hint: (q) => `Cover when ${q} of these are true`,
+      dot: "bg-short-exit",
+      first: "price",
+      logic: "cover_logic",
+      note: flipNote,
+    },
+    {
+      key: "short_filters",
+      title: "Short filters",
+      hint: () => "Only short while all of these are true",
+      dot: "bg-faint",
+      first: "price",
+    },
+  ];
+  if (direction === "long") return long;
+  if (direction === "short") return short;
+  return [...long, ...short];
+}
 
 const LOGIC_OPTIONS = [
   { value: "and" as const, label: "All (AND)" },
   { value: "or" as const, label: "Any (OR)" },
 ];
 
-function Section({ title, hint, action, children }: { title: ReactNode; hint?: string; action?: ReactNode; children?: ReactNode }) {
+const LEVERAGE_PRESETS = [1, 2, 3, 5, 10];
+
+/**
+ * How far price has to move against an isolated position before the margin is gone.
+ * Mirrors backtester._liquidation_price: (1 − maintenance margin) / leverage.
+ */
+function liquidationDistance(leverage: number): string {
+  const pct = 99.5 / leverage;
+  return `${pct.toFixed(pct >= 10 ? 0 : 1)}%`;
+}
+
+/** Price crossing the 50 EMA: the condition a new side starts with. */
+const seedRule = (comparator: ">" | "<"): DraftRule => ({
+  indicator: "price",
+  params: {},
+  comparator,
+  value: "ema_50",
+  delta_pct: 0,
+  id: newRuleId(),
+});
+
+function Section({
+  title,
+  hint,
+  note,
+  group,
+  action,
+  children,
+}: {
+  title: ReactNode;
+  hint?: string;
+  note?: string;
+  group?: string;
+  action?: ReactNode;
+  children?: ReactNode;
+}) {
   return (
     <section className="border-t border-line pt-4 first:border-t-0 first:pt-0">
+      {group && <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-faint">{group}</p>}
       <div className="mb-2.5 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-[13px] font-semibold text-fg">{title}</h3>
           {hint && <p className="mt-0.5 text-xs text-faint">{hint}</p>}
+          {note && <p className="mt-0.5 text-[11px] leading-4 text-faint">{note}</p>}
         </div>
         {action}
       </div>
@@ -140,6 +248,15 @@ export function StrategyForm({
       return;
     }
     onChange({ ...draft, periodMode });
+  };
+
+  // Switching sides seeds the newly visible entry list, so the user lands on an editable rule
+  // instead of an empty section with a validation error.
+  const changeDirection = (direction: Direction) => {
+    const patch: Partial<DraftConfig> = { direction };
+    if (direction !== "long" && c.short_rules.length === 0) patch.short_rules = [seedRule("<")];
+    if (direction !== "short" && c.buy_rules.length === 0) patch.buy_rules = [seedRule(">")];
+    setConfig(patch);
   };
 
   const setRules = (list: RuleList, rules: DraftRule[]) => onChange({ ...draft, config: { ...c, [list]: rules } });
@@ -339,12 +456,32 @@ export function StrategyForm({
         )}
       </Section>
 
-      {SECTIONS.map((section) => {
+      <Section
+        title="Direction"
+        hint={
+          c.direction === "both"
+            ? "Trades both sides: a short entry can reverse an open long, and the other way round"
+            : c.direction === "short"
+              ? "Sells short only; profits when price falls"
+              : "Buys long only; sits in cash between trades"
+        }
+      >
+        <Segmented
+          label="Trade direction"
+          value={c.direction}
+          onChange={changeDirection}
+          options={DIRECTIONS.map((d) => ({ value: d.value, label: d.label }))}
+          className="w-full [&>button]:flex-1"
+        />
+      </Section>
+
+      {sectionsFor(c.direction).map((section) => {
         const rules = c[section.key];
         const mode = section.logic ? c[section.logic] : "and";
         return (
           <Section
             key={section.key}
+            group={section.group}
             title={
               <>
                 <span className={cn("h-2 w-2 rounded-full", section.dot)} />
@@ -353,6 +490,7 @@ export function StrategyForm({
               </>
             }
             hint={section.hint(mode === "or" ? "any" : "all")}
+            note={section.note}
             action={
               <div className="flex items-center gap-1.5">
                 {section.logic && rules.length >= 2 && (
@@ -387,7 +525,7 @@ export function StrategyForm({
                   onClick={() => addRule(section.key, section.first)}
                   className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-line py-2.5 text-xs text-faint transition-colors hover:border-line-strong hover:text-muted focus-visible:outline-2 focus-visible:outline-brand"
                 >
-                  + Add {section.key === "filters" ? "a filter" : "a condition"}
+                  + Add {section.key === "filters" || section.key === "short_filters" ? "a filter" : "a condition"}
                 </button>
               )}
               {errors[section.key] && <p className="text-xs text-down">{errors[section.key]}</p>}
@@ -398,6 +536,55 @@ export function StrategyForm({
 
       <Section title="Risk management" hint="Protective exits, applied on top of your exit conditions">
         <div className="space-y-2">
+          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">Leverage (isolated)</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-faint">
+                  Position notional as a multiple of the margin committed; a liquidation only loses that margin
+                </p>
+              </div>
+              <NumberInput
+                size="sm"
+                aria-label="Leverage multiplier"
+                suffix="×"
+                min={1}
+                max={MAX_LEVERAGE}
+                step={0.5}
+                value={c.leverage}
+                onChange={(leverage) => setConfig({ leverage })}
+                className="w-24 shrink-0"
+              />
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1" role="group" aria-label="Leverage presets">
+              {LEVERAGE_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={c.leverage === preset}
+                  onClick={() => setConfig({ leverage: preset })}
+                  className={cn(
+                    "h-6 min-w-9 rounded-md border px-1.5 text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    c.leverage === preset
+                      ? "border-brand bg-brand/25 font-semibold text-fg"
+                      : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
+                  )}
+                >
+                  {preset}×
+                </button>
+              ))}
+            </div>
+            {c.leverage > 1 && Number.isFinite(c.leverage) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <p className="text-[11px] leading-4 text-faint">
+                  ~{liquidationDistance(c.leverage)} adverse move liquidates the margin at {c.leverage}×
+                </p>
+                {c.leverage >= 5 && <Badge tone="warn">High liquidation risk</Badge>}
+              </div>
+            )}
+            {errors.leverage && <p className="mt-1.5 text-xs text-down">{errors.leverage}</p>}
+          </div>
+
           <RiskRow
             label="Stop loss (%)"
             hint="Exit when price falls this far below the entry price"
