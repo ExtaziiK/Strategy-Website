@@ -1,104 +1,117 @@
-from fastapi import APIRouter, HTTPException
-from app.models import StrategyCreate, StrategyResponse, StrategyLastResult
-from app.database import get_supabase
+import logging
 import uuid
 
+from fastapi import APIRouter, HTTPException
+
+from app.database import DatabaseNotConfigured, get_supabase
+from app.models import StrategyCreate, StrategyResponse
+
+log = logging.getLogger(__name__)
 router = APIRouter()
+
+STRATEGY_COLUMNS = "id,name,config,created_at"
+SUMMARY_COLUMNS = "strategy_id,final_balance,roi_pct,win_rate,total_trades,max_drawdown,total_fees,created_at"
+
+
+def _db():
+    try:
+        return get_supabase()
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _valid_id(strategy_id: str) -> str:
+    try:
+        return str(uuid.UUID(strategy_id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Strategy not found") from None
 
 
 @router.get("/", response_model=list[StrategyResponse])
 def list_strategies():
+    db = _db()
     try:
-        db = get_supabase()
-        result = db.table("strategies").select("*").order("created_at", desc=True).execute()
-        strategies = result.data or []
+        strategies = db.table("strategies").select(STRATEGY_COLUMNS).order("created_at", desc=True).execute().data or []
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to list strategies: {exc}") from exc
 
-        if strategies:
-            try:
-                strategy_ids = [s["id"] for s in strategies]
-                br = db.table("backtest_results") \
-                    .select("strategy_id,final_balance,roi_pct,win_rate,total_trades,max_drawdown") \
-                    .in_("strategy_id", strategy_ids) \
-                    .execute()
-
-                latest_map: dict = {}
-                for r in (br.data or []):
-                    sid = r.get("strategy_id")
-                    if sid and sid not in latest_map:
-                        latest_map[sid] = StrategyLastResult(
-                            final_balance=r.get("final_balance"),
-                            roi_pct=r.get("roi_pct"),
-                            win_rate=r.get("win_rate"),
-                            total_trades=r.get("total_trades"),
-                            max_drawdown=r.get("max_drawdown"),
-                            total_fees=r.get("total_fees"),
-                        )
-
-                for s in strategies:
-                    s["last_result"] = latest_map.get(s["id"])
-            except Exception as inner_e:
-                print(f"[strategies] last_result fetch failed (non-fatal): {inner_e}")
-
-        return strategies
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to list strategies: {str(e)}")
+    if strategies:
+        try:
+            rows = (
+                db.table("backtest_results")
+                .select(SUMMARY_COLUMNS)
+                .in_("strategy_id", [s["id"] for s in strategies])
+                .order("created_at", desc=True)  # newest first, so the first row per strategy is its latest
+                .execute()
+                .data
+                or []
+            )
+            latest: dict[str, dict] = {}
+            for row in rows:
+                latest.setdefault(row["strategy_id"], row)
+            for s in strategies:
+                s["last_result"] = latest.get(s["id"])
+        except Exception as exc:  # the list is still useful without results
+            log.warning("Fetching last results failed (non-fatal): %s", exc)
+    return strategies
 
 
 @router.get("/{strategy_id}", response_model=StrategyResponse)
 def get_strategy(strategy_id: str):
+    strategy_id = _valid_id(strategy_id)
     try:
-        db = get_supabase()
-        result = db.table("strategies").select("*").eq("id", strategy_id).execute()
-        if not result.data:
-            raise HTTPException(status_code=404, detail="Strategy not found")
-        return result.data[0]
+        rows = _db().table("strategies").select(STRATEGY_COLUMNS).eq("id", strategy_id).limit(1).execute().data
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get strategy: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to get strategy: {exc}") from exc
+    if not rows:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    return rows[0]
 
 
 @router.post("/", response_model=StrategyResponse)
 def create_strategy(strategy: StrategyCreate):
+    record = {"id": str(uuid.uuid4()), "name": strategy.name, "config": strategy.config.model_dump()}
     try:
-        db = get_supabase()
-        record = {
-            "id": str(uuid.uuid4()),
-            "name": strategy.name,
-            "config": strategy.config.model_dump(),
-        }
-        result = db.table("strategies").insert(record).execute()
-        if not result.data:
-            raise HTTPException(status_code=500, detail="Insert returned no data — check your Supabase table schema")
-        return result.data[0]
+        rows = _db().table("strategies").insert(record).execute().data
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save strategy: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to save strategy: {exc}") from exc
+    if not rows:
+        raise HTTPException(status_code=500, detail="Insert returned no data; check the Supabase table schema")
+    return rows[0]
 
 
 @router.put("/{strategy_id}", response_model=StrategyResponse)
 def update_strategy(strategy_id: str, strategy: StrategyCreate):
+    strategy_id = _valid_id(strategy_id)
     try:
-        db = get_supabase()
-        result = db.table("strategies").update({
-            "name": strategy.name,
-            "config": strategy.config.model_dump(),
-        }).eq("id", strategy_id).execute()
-        if not result.data:
-            raise HTTPException(status_code=404, detail="Strategy not found")
-        return result.data[0]
+        rows = (
+            _db().table("strategies")
+            .update({"name": strategy.name, "config": strategy.config.model_dump()})
+            .eq("id", strategy_id)
+            .execute()
+            .data
+        )
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to update strategy: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to update strategy: {exc}") from exc
+    if not rows:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    return rows[0]
 
 
 @router.delete("/{strategy_id}")
 def delete_strategy(strategy_id: str):
+    strategy_id = _valid_id(strategy_id)
+    db = _db()
     try:
-        db = get_supabase()
+        # Results first: works whether or not the foreign key cascades.
+        db.table("backtest_results").delete().eq("strategy_id", strategy_id).execute()
         db.table("strategies").delete().eq("id", strategy_id).execute()
-        return {"detail": "Strategy deleted"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to delete strategy: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to delete strategy: {exc}") from exc
+    return {"detail": "Strategy deleted"}

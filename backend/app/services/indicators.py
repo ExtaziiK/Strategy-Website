@@ -1,53 +1,104 @@
+"""Technical indicators, computed with vectorised pandas/numpy.
+
+Every indicator covers the full range (min_periods=1, RSI seeds with a neutral 50), so chart
+overlays start at the first candle.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+
+import numpy as np
 import pandas as pd
 
+MACD_COLUMNS = ("macd", "macd_signal", "macd_hist")
+DEFAULT_PERIODS = {"ema": 20, "rsi": 14, "atr": 14}
+_PERIOD_REF_RE = re.compile(r"^(ema|rsi|atr)_(\d+)$")
+
+
+# ── Column naming ────────────────────────────────────────────────────────────
+
+def indicator_column(indicator: str, params: dict | None) -> str | None:
+    """Column holding a rule's left-hand side ("close" for price)."""
+    ind = indicator.lower()
+    if ind == "price":
+        return "close"
+    if ind in DEFAULT_PERIODS:
+        return f"{ind}_{int((params or {}).get('period', DEFAULT_PERIODS[ind]))}"
+    if ind in MACD_COLUMNS:
+        return ind
+    return None
+
+
+def value_column(value) -> str | None:
+    """Column referenced by a rule's comparison value, or None for plain numbers."""
+    if not isinstance(value, str):
+        return None
+    ref = value.strip().lower()
+    if ref == "price":
+        return "close"
+    if ref in MACD_COLUMNS or _PERIOD_REF_RE.match(ref):
+        return ref
+    return None
+
+
+def required_columns(rules: Iterable) -> set[str]:
+    """All indicator columns the given rules read (excluding raw OHLCV)."""
+    cols: set[str] = set()
+    for rule in rules:
+        for col in (indicator_column(rule.indicator, rule.params), value_column(rule.value)):
+            if col and col != "close":
+                cols.add(col)
+    return cols
+
+
+# ── Indicators ───────────────────────────────────────────────────────────────
 
 def add_ema(df: pd.DataFrame, period: int) -> pd.DataFrame:
-    """Add EMA column to DataFrame. Uses min_periods=1 so values start from the first candle."""
-    col = f"ema_{period}"
-    df[col] = df["close"].ewm(span=period, min_periods=1, adjust=False).mean()
+    """Add an ``ema_{period}`` column."""
+    df[f"ema_{period}"] = df["close"].ewm(span=period, min_periods=1, adjust=False).mean()
     return df
 
 
 def add_rsi(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
-    """Add RSI column using Wilder smoothing. SMA seed for the first `period` rows, then EWM."""
-    col = f"rsi_{period}"
-    delta = df["close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
+    """Add an ``rsi_{period}`` column using Wilder smoothing.
 
-    avg_gain = pd.Series(index=df.index, dtype="float64")
-    avg_loss = pd.Series(index=df.index, dtype="float64")
-
-    # SMA seed
-    avg_gain.iloc[period] = gain.iloc[1:period + 1].mean()
-    avg_loss.iloc[period] = loss.iloc[1:period + 1].mean()
-
-    # Wilder EWM from period+1 onward
-    alpha = 1 / period
-    for i in range(period + 1, len(df)):
-        avg_gain.iloc[i] = avg_gain.iloc[i - 1] * (1 - alpha) + gain.iloc[i] * alpha
-        avg_loss.iloc[i] = avg_loss.iloc[i - 1] * (1 - alpha) + loss.iloc[i] * alpha
-
-    rs = avg_gain / avg_loss
-    df[col] = 100 - (100 / (1 + rs))
-    # Fill the first `period` rows with 50 (neutral) so the indicator covers the full range
-    df[col] = df[col].fillna(50)
+    The averages are seeded with the simple mean of the first ``period`` changes, then smoothed
+    with alpha = 1/period. Rows before the seed (and series too short to seed) read 50.
+    """
+    close = df["close"].to_numpy(dtype=np.float64)
+    n = len(close)
+    rsi = np.full(n, 50.0)
+    if n > period:
+        delta = np.diff(close)
+        gain = np.where(delta > 0, delta, 0.0)
+        loss = np.where(delta < 0, -delta, 0.0)
+        seeded_gain = np.concatenate(([gain[:period].mean()], gain[period:]))
+        seeded_loss = np.concatenate(([loss[:period].mean()], loss[period:]))
+        alpha = 1.0 / period
+        avg_gain = pd.Series(seeded_gain).ewm(alpha=alpha, adjust=False).mean().to_numpy()
+        avg_loss = pd.Series(seeded_loss).ewm(alpha=alpha, adjust=False).mean().to_numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            values = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+        # 0/0 (a perfectly flat stretch) is neutral; x/0 already resolves to 100.
+        rsi[period:] = np.where(np.isnan(values), 50.0, values)
+    df[f"rsi_{period}"] = rsi
     return df
 
 
 def add_atr(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
-    """Add ATR column to DataFrame. Uses min_periods=1 for full coverage."""
-    col = f"atr_{period}"
-    high_low = df["high"] - df["low"]
-    high_close = (df["high"] - df["close"].shift()).abs()
-    low_close = (df["low"] - df["close"].shift()).abs()
-    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df[col] = tr.ewm(span=period, min_periods=1, adjust=False).mean()
+    """Add an ``atr_{period}`` column (EMA of the true range)."""
+    prev_close = df["close"].shift()
+    true_range = pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    df[f"atr_{period}"] = true_range.ewm(span=period, min_periods=1, adjust=False).mean()
     return df
 
 
 def add_macd(df: pd.DataFrame) -> pd.DataFrame:
-    """Add MACD, MACD signal, and MACD histogram columns. Uses min_periods=1 for full coverage."""
+    """Add ``macd``, ``macd_signal`` and ``macd_hist`` columns (12/26/9)."""
     ema12 = df["close"].ewm(span=12, min_periods=1, adjust=False).mean()
     ema26 = df["close"].ewm(span=26, min_periods=1, adjust=False).mean()
     df["macd"] = ema12 - ema26
@@ -56,64 +107,21 @@ def add_macd(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def compute_indicators(df: pd.DataFrame, rules: list) -> pd.DataFrame:
-    """Compute all indicators needed by the given rules."""
-    indicators_added = set()
+def ensure_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
+    """Compute the indicator behind ``col`` if it is not there yet."""
+    if col in df.columns:
+        return df
+    if col in MACD_COLUMNS:
+        return add_macd(df)
+    match = _PERIOD_REF_RE.match(col)
+    if not match:
+        raise ValueError(f"Unknown indicator column '{col}'")
+    name, period = match.group(1), int(match.group(2))
+    return {"ema": add_ema, "rsi": add_rsi, "atr": add_atr}[name](df, period)
 
-    for rule in rules:
-        indicator = rule.indicator.lower()
-        params = rule.params
 
-        if indicator == "ema":
-            period = int(params.get("period", 20))
-            key = f"ema_{period}"
-            if key not in indicators_added:
-                df = add_ema(df, period)
-                indicators_added.add(key)
-
-        elif indicator == "rsi":
-            period = int(params.get("period", 14))
-            key = f"rsi_{period}"
-            if key not in indicators_added:
-                df = add_rsi(df, period)
-                indicators_added.add(key)
-
-        elif indicator == "atr":
-            period = int(params.get("period", 14))
-            key = f"atr_{period}"
-            if key not in indicators_added:
-                df = add_atr(df, period)
-                indicators_added.add(key)
-
-        elif indicator in ("macd", "macd_signal", "macd_hist"):
-            if "macd" not in indicators_added:
-                df = add_macd(df)
-                indicators_added.add("macd")
-
-        # Handle value references to other indicators
-        if isinstance(rule.value, str):
-            val = rule.value.lower()
-            if val.startswith("ema_"):
-                period = int(val.split("_")[1])
-                key = f"ema_{period}"
-                if key not in indicators_added:
-                    df = add_ema(df, period)
-                    indicators_added.add(key)
-            elif val.startswith("rsi_"):
-                period = int(val.split("_")[1])
-                key = f"rsi_{period}"
-                if key not in indicators_added:
-                    df = add_rsi(df, period)
-                    indicators_added.add(key)
-            elif val.startswith("atr_"):
-                period = int(val.split("_")[1])
-                key = f"atr_{period}"
-                if key not in indicators_added:
-                    df = add_atr(df, period)
-                    indicators_added.add(key)
-            elif val in ("macd", "macd_signal", "macd_hist"):
-                if "macd" not in indicators_added:
-                    df = add_macd(df)
-                    indicators_added.add("macd")
-
+def compute_indicators(df: pd.DataFrame, rules: Iterable, extra_columns: Iterable[str] = ()) -> pd.DataFrame:
+    """Add every indicator column the rules (plus ``extra_columns``) need."""
+    for col in sorted(required_columns(rules) | set(extra_columns)):
+        df = ensure_column(df, col)
     return df

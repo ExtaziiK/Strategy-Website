@@ -1,0 +1,213 @@
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.routers import backtest as backtest_router
+
+RSI_CONFIG = {
+    "buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 40}],
+    "sell_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 60}],
+    "filters": [],
+    "timeframe": "1h",
+}
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+@pytest.fixture
+def api(client, fake_db, fake_market):
+    return client
+
+
+def create(api, name="RSI", config=None):
+    resp = api.post("/strategies/", json={"name": name, "config": config or RSI_CONFIG})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+# ── Strategies ───────────────────────────────────────────────────────────────
+
+def test_health(client):
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_strategy_crud(api):
+    created = create(api, name="  My strategy  ")
+    sid = created["id"]
+    assert created["name"] == "My strategy"
+    assert created["config"]["exchange"] == "binance" and created["config"]["lookback_days"] == 365
+
+    assert api.get(f"/strategies/{sid}").json()["name"] == "My strategy"
+
+    updated = api.put(f"/strategies/{sid}", json={"name": "Renamed", "config": {**RSI_CONFIG, "timeframe": "4H"}})
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Renamed" and updated.json()["config"]["timeframe"] == "4h"
+
+    assert api.delete(f"/strategies/{sid}").status_code == 200
+    assert api.get(f"/strategies/{sid}").status_code == 404
+
+
+def test_unknown_and_malformed_ids_are_404(api):
+    for path in (f"/strategies/{uuid.uuid4()}", "/strategies/not-a-uuid", "/backtest/not-a-uuid"):
+        assert api.get(path).status_code == 404
+    assert api.put("/strategies/nope", json={"name": "x", "config": RSI_CONFIG}).status_code == 404
+    assert api.post("/backtest/", json={"strategy_id": str(uuid.uuid4())}).status_code == 404
+
+
+def test_list_is_newest_first_with_latest_result(api, fake_db):
+    a = create(api, "A")
+    b = create(api, "B")
+    assert [s["name"] for s in api.get("/strategies/").json()] == ["B", "A"]
+
+    assert api.post("/backtest/", json={"strategy_id": a["id"]}).status_code == 200
+    second = api.post("/backtest/", json={"strategy_id": a["id"]}).json()["result"]
+    listed = {s["name"]: s for s in api.get("/strategies/").json()}
+    assert listed["B"]["last_result"] is None
+    last = listed["A"]["last_result"]
+    assert last["total_trades"] == second["total_trades"]
+    assert last["total_fees"] == second["total_fees"]  # used to be missing, showing "—"
+    assert last["created_at"]
+
+
+def test_rules_are_normalised(api):
+    config = {
+        "buy_rules": [{"indicator": "EMA", "params": {"period": "50"}, "comparator": "crosses_above", "value": "EMA_200"}],
+        "sell_rules": [{"indicator": "price", "params": {"period": 9}, "comparator": "<", "value": "100.5"}],
+        "trailing_stop_atr": 0,
+    }
+    saved = create(api, config=config)["config"]
+    assert saved["buy_rules"][0] == {"indicator": "ema", "params": {"period": 50}, "comparator": "crosses_above",
+                                     "value": "ema_200", "delta_pct": 0.0}
+    assert saved["sell_rules"][0]["params"] == {} and saved["sell_rules"][0]["value"] == 100.5
+    assert saved["trailing_stop_atr"] is None
+
+
+@pytest.mark.parametrize("patch, fragment", [
+    ({"timeframe": "15m"}, "timeframe"),
+    ({"buy_rules": [{"indicator": "rsi", "params": {"period": 0}, "comparator": "<", "value": 30}]}, "period"),
+    ({"buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": "banana"}]}, "banana"),
+    ({"buy_rules": [{"indicator": "vwap", "params": {}, "comparator": "<", "value": 1}]}, "indicator"),
+    ({"buy_rules": [{"indicator": "rsi", "params": {}, "comparator": "<=", "value": 1}]}, "comparator"),
+    ({"initial_balance": 0}, "initial_balance"),
+    ({"position_size_pct": 150}, "position_size_pct"),
+    ({"start_date": "2024-02-01", "end_date": "2024-01-01"}, "end_date"),
+    ({"start_date": "yesterday"}, "valid date"),
+    ({"exchange": "ftx"}, "exchange"),
+])
+def test_invalid_configs_are_422(api, patch, fragment):
+    resp = api.post("/strategies/", json={"name": "bad", "config": {**RSI_CONFIG, **patch}})
+    assert resp.status_code == 422
+    assert fragment in resp.text
+    # The same validation applies to inline backtests.
+    assert api.post("/backtest/", json={"config": {**RSI_CONFIG, **patch}}).status_code == 422
+
+
+def test_blank_name_is_422(api):
+    assert api.post("/strategies/", json={"name": "   ", "config": RSI_CONFIG}).status_code == 422
+
+
+def test_database_not_configured_is_503(client):
+    assert client.get("/strategies/").status_code == 503
+    assert client.post("/strategies/", json={"name": "x", "config": RSI_CONFIG}).status_code == 503
+
+
+# ── Backtests ────────────────────────────────────────────────────────────────
+
+def test_inline_backtest_payload(api, fake_db, fake_market):
+    resp = api.post("/backtest/", json={"config": {**RSI_CONFIG, "filters": [
+        {"indicator": "price", "params": {}, "comparator": ">", "value": "ema_50"}]}})
+    assert resp.status_code == 200
+    body = resp.json()
+    candles = body["candles"]
+    n = len(candles["time"])
+    assert n == 400
+    assert all(len(candles[k]) == n for k in ("open", "high", "low", "close", "volume"))
+    assert candles["time"] == sorted(candles["time"]) and candles["time"][1] - candles["time"][0] == 3600
+    assert set(body["indicators"]) == {"rsi_14", "ema_50"}
+    assert all(len(v) == n for v in body["indicators"].values())
+    assert len(body["equity"]) == n
+    assert body["equity"][-1] == body["result"]["final_balance"]
+    assert "trailing_stop" not in body and "equity_curve" not in body["result"]
+    for key in ("buy_hold_roi_pct", "sharpe_ratio", "exposure_pct", "profit_factor", "avg_trade_pct"):
+        assert key in body["result"]
+    # Previews are not stored.
+    assert fake_db.tables.get("backtest_results", []) == []
+    assert fake_market == [("1h", 365, None, None)]
+
+
+def test_saved_backtest_is_recorded(api, fake_db, monkeypatch):
+    monkeypatch.setattr(backtest_router, "STORED_EQUITY_POINTS", 100)
+    sid = create(api)["id"]
+    body = api.post("/backtest/", json={"strategy_id": sid}).json()
+    (stored,) = fake_db.tables["backtest_results"]
+    assert stored["strategy_id"] == sid and stored["id"] == body["result"]["id"]
+    assert stored["total_trades"] == body["result"]["total_trades"]
+    assert 90 <= len(stored["equity_curve"]) <= 100  # downsampled
+    assert stored["equity_curve"][0]["timestamp"].endswith("Z")
+    assert stored["equity_curve"][-1]["equity"] == body["result"]["final_balance"]
+
+    latest = api.get(f"/backtest/{sid}").json()
+    assert latest["id"] == body["result"]["id"]
+
+
+def test_trailing_stop_series(api):
+    config = {**RSI_CONFIG, "sell_rules": [], "trailing_stop_atr": 2, "trailing_stop_atr_period": 10}
+    body = api.post("/backtest/", json={"config": config}).json()
+    assert "atr_10" in body["indicators"]
+    stops = body["trailing_stop"]
+    assert len(stops) == len(body["candles"]["time"])
+    assert any(s is None for s in stops) and any(isinstance(s, float) for s in stops)
+    assert body["result"]["total_trades"] > 0
+    assert {t["exit_reason"] for t in body["result"]["trades"]} <= {"trailing_stop", "end_of_data"}
+
+
+def test_backtest_needs_a_strategy_or_config(api):
+    assert api.post("/backtest/", json={}).status_code == 400
+
+
+def test_invalid_saved_config_gives_a_helpful_422(api, fake_db):
+    sid = str(uuid.uuid4())
+    fake_db.table("strategies").insert({"id": sid, "name": "old", "config": {**RSI_CONFIG, "timeframe": "15m"}}).execute()
+    resp = api.post("/backtest/", json={"strategy_id": sid})
+    assert resp.status_code == 422
+    assert "Open it in the editor" in resp.json()["detail"]
+    # Listing stays lenient, so the strategy can still be opened and fixed.
+    assert api.get("/strategies/").json()[0]["config"]["timeframe"] == "15m"
+
+
+def test_market_errors_are_mapped(client, fake_db, monkeypatch):
+    from app.services.data_fetcher import MarketDataError
+
+    def boom(*args, **kwargs):
+        raise MarketDataError("Binance is down")
+
+    monkeypatch.setattr(backtest_router, "get_btc_data", boom)
+    resp = client.post("/backtest/", json={"config": RSI_CONFIG})
+    assert resp.status_code == 502 and "Binance is down" in resp.json()["detail"]
+
+    def empty(*args, **kwargs):
+        raise ValueError("No BTC/USDT data for this period")
+
+    monkeypatch.setattr(backtest_router, "get_btc_data", empty)
+    assert client.post("/backtest/", json={"config": RSI_CONFIG}).status_code == 400
+
+
+def test_large_responses_are_gzipped(api):
+    resp = api.post("/backtest/", json={"config": RSI_CONFIG}, headers={"Accept-Encoding": "gzip"})
+    assert resp.headers.get("content-encoding") == "gzip"
+
+
+def test_cors_preflight_for_vercel_previews(client):
+    resp = client.options("/backtest/", headers={
+        "Origin": "https://strategy-website-git-feature-x.vercel.app",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    })
+    assert resp.status_code == 200
+    assert resp.headers["access-control-allow-origin"] == "https://strategy-website-git-feature-x.vercel.app"
+    assert resp.headers["access-control-max-age"] == "86400"

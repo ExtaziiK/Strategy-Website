@@ -1,470 +1,369 @@
-import pandas as pd
-import numpy as np
-from dataclasses import dataclass
-from app.models import StrategyConfig, TradeRecord, EquityPoint, BacktestResultResponse
+"""Backtesting engine (long only, one position at a time).
 
+Signals are evaluated once per candle. Everything that does not depend on the simulation state
+(indicator values, thresholds, rule truth values, fill prices) is precomputed with numpy; the
+per-candle loop only runs the small state machine (crossing states, position, cash) over plain
+Python lists, which keeps a multi-year hourly backtest well under a second.
+
+Execution model
+- Level rules (>, <) are judged on the candle close and fill at the close.
+- "Price crosses X" rules can trigger intra-candle: crosses_above when the high reaches the
+  threshold, crosses_below when the low does. They fill at the threshold, or at the open if the
+  candle gapped through it.
+- Crossings of other indicators (EMA vs EMA, MACD vs signal, RSI vs 30, ...) are only known at
+  the close, so they fill at the close.
+- Crossing state persists across candles: a cross that happened while another rule blocked the
+  trade stays "armed" for as long as the condition still holds.
+- Within one candle, a bearish candle is assumed to print its high before its low (so a buy can
+  be followed by a sell on the same candle) and a bullish candle its low before its high (so a
+  sell can be followed by a re-entry).
+- Filters gate new entries only; exits (sell rules and the trailing stop) are always evaluated.
+- Fees are charged on both sides; trade P&L is measured against the full cash outlay.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+from app.models import BacktestResultResponse, StrategyConfig, TradeRecord
+from app.services.indicators import indicator_column, value_column
 
 # Taker (market order) fee rates per exchange
 EXCHANGE_FEES = {
-    "binance":      0.001,    # 0.10%
-    "kraken":       0.0026,   # 0.26%
-    "hyperliquid":  0.00035,  # 0.035%
+    "binance": 0.001,       # 0.10%
+    "kraken": 0.0026,       # 0.26%
+    "hyperliquid": 0.00035,  # 0.035%
 }
+
+_LEVEL, _CROSS_ABOVE, _CROSS_BELOW = 0, 1, 2
+_EPOCH = pd.Timestamp(0, tz="UTC")
+_ONE_MS = pd.Timedelta(1, "ms")
 
 
 @dataclass
-class Position:
+class BacktestOutput:
+    result: BacktestResultResponse
+    equity: np.ndarray      # mark-to-market equity at each candle close (aligned with the candles)
+    stop_level: np.ndarray  # trailing stop level while in a position, NaN otherwise
+
+
+@dataclass(slots=True)
+class _Rule:
+    kind: int
+    ok: list | None = None           # level rule: condition holds at this close
+    valid: list | None = None        # crossing: threshold and trigger are both defined
+    hit: list | None = None          # crossing: trigger reached the threshold on this candle
+    close_above: list | None = None  # crossing: close-based value >= threshold (state after candle)
+    fill: list | None = None         # price crossing: threshold, or the open on a gap
+
+
+@dataclass(slots=True)
+class _Position:
     entry_price: float
-    entry_date: str
+    entry_index: int
     qty: float
-    highest_price: float = 0.0  # high watermark for trailing stop
+    cost: float     # cash committed, entry fee included
+    highest: float  # high watermark for the trailing stop
 
 
-def get_indicator_value(row, indicator: str, params: dict) -> float:
-    """Get the value of an indicator from a DataFrame row."""
-    indicator = indicator.lower()
-    if indicator == "price":
-        return float(row["close"])
-    elif indicator == "ema":
-        period = int(params.get("period", 20))
-        return float(row[f"ema_{period}"])
-    elif indicator == "rsi":
-        period = int(params.get("period", 14))
-        return float(row[f"rsi_{period}"])
-    elif indicator == "macd":
-        return float(row["macd"])
-    elif indicator == "macd_signal":
-        return float(row["macd_signal"])
-    elif indicator == "macd_hist":
-        return float(row["macd_hist"])
-    elif indicator == "atr":
-        period = int(params.get("period", 14))
-        return float(row[f"atr_{period}"])
-    return 0.0
+class _Columns:
+    """float64 arrays for OHLC and indicator columns, resolved once per backtest."""
+
+    def __init__(self, df: pd.DataFrame):
+        self._df = df
+        self.n = len(df)
+        self._cache: dict[str, np.ndarray] = {}
+
+    def get(self, name: str) -> np.ndarray:
+        arr = self._cache.get(name)
+        if arr is None:
+            arr = self._df[name].to_numpy(dtype=np.float64)
+            self._cache[name] = arr
+        return arr
+
+    def lhs(self, rule) -> np.ndarray:
+        col = indicator_column(rule.indicator, rule.params)
+        return self.get(col) if col else np.zeros(self.n)
+
+    def rhs(self, value) -> np.ndarray:
+        if isinstance(value, str):
+            col = value_column(value)
+            if col:
+                return self.get(col)
+            try:
+                return np.full(self.n, float(value))
+            except ValueError:
+                return np.zeros(self.n)
+        return np.full(self.n, float(value))
 
 
-def get_comparison_value(row, value) -> float:
-    """Get the comparison value - either a number or another indicator reference."""
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        val = value.lower()
-        if val.startswith("ema_"):
-            return float(row[val])
-        elif val.startswith("rsi_"):
-            return float(row[val])
-        elif val.startswith("atr_"):
-            return float(row[val])
-        elif val in ("macd", "macd_signal", "macd_hist"):
-            return float(row[val])
-        elif val == "price":
-            return float(row["close"])
-        try:
-            return float(val)
-        except ValueError:
-            return 0.0
-    return float(value)
+def _compile(rule, cols: _Columns) -> _Rule:
+    """Precompute everything about a rule that does not depend on simulation state."""
+    o, h, l, c = cols.get("open"), cols.get("high"), cols.get("low"), cols.get("close")
+    lhs, rhs = cols.lhs(rule), cols.rhs(rule.value)
+    delta = float(rule.delta_pct or 0.0)
+    is_price = rule.indicator.lower() == "price"
 
-
-def apply_delta(comp_val: float, delta_pct: float, direction: str) -> float:
-    """Shift comp_val up or down by delta_pct depending on direction."""
-    if delta_pct == 0.0:
-        return comp_val
-    if direction == "above":
-        return comp_val * (1 + delta_pct / 100)
-    else:  # below
-        return comp_val * (1 - delta_pct / 100)
-
-
-def evaluate_rule(row, rule) -> bool:
-    """Evaluate a non-crossing rule (> or <) against the current row."""
-    ind_val = get_indicator_value(row, rule.indicator, rule.params)
-    comp_val = get_comparison_value(row, rule.value)
-    delta_pct = getattr(rule, "delta_pct", 0.0) or 0.0
-
-    if pd.isna(ind_val) or pd.isna(comp_val):
-        return False
-
-    if rule.comparator == ">":
-        return ind_val > apply_delta(comp_val, delta_pct, "above")
-    elif rule.comparator == "<":
-        return ind_val < apply_delta(comp_val, delta_pct, "below")
-    return False
-
-
-def get_crossing_threshold(row, rule) -> float:
-    """Return the threshold value for a crossing rule."""
-    comp_val = get_comparison_value(row, rule.value)
-    delta_pct = getattr(rule, "delta_pct", 0.0) or 0.0
-    direction = "above" if rule.comparator == "crosses_above" else "below"
-    return apply_delta(comp_val, delta_pct, direction)
-
-
-def get_trigger_value(row, rule, side: str) -> float:
-    """
-    For price indicator:
-      - crosses_above: use max(open, high) — catches both gap-ups and intra-candle crosses.
-      - crosses_below: use min(open, low)  — catches both gap-downs and intra-candle crosses.
-    For other indicators: use the close-based indicator value.
-    """
-    if rule.indicator.lower() == "price":
-        if side == "above":
-            return max(float(row["open"]), float(row["high"]))
-        else:
-            return min(float(row["open"]), float(row["low"]))
-    return get_indicator_value(row, rule.indicator, rule.params)
-
-
-def get_close_state(row, rule, side: str) -> bool:
-    """
-    Returns the crossing state based on the candle CLOSE.
-    True  = close is above the threshold (for crosses_above tracking)
-    False = close is below the threshold (for crosses_below tracking)
-    """
-    comp_val = get_comparison_value(row, rule.value)
-    delta_pct = getattr(rule, "delta_pct", 0.0) or 0.0
-    threshold = apply_delta(comp_val, delta_pct, side)
-    ind_val = get_indicator_value(row, rule.indicator, rule.params)
-    if rule.indicator.lower() == "price":
-        ind_val = float(row["close"])
-    return ind_val >= threshold
-
-
-def evaluate_rules_stateful(row, rules: list, states: list[bool | None]) -> tuple[bool, list[bool | None]]:
-    """
-    Evaluate all rules using stateful crossing detection.
-    `states[i]` is the last known crossing state for rule i:
-      - For crosses_above: True = was above threshold at last close
-      - For crosses_below: True = was above threshold at last close
-      - None = not yet initialised (first candle seen)
-    Returns (all_triggered, new_states).
-    """
-    results = []
-    new_states = []
-
-    for i, rule in enumerate(rules):
-        if rule.comparator == "crosses_above":
-            threshold = get_crossing_threshold(row, rule)
-            trigger_val = get_trigger_value(row, rule, "above")
-            was_above = states[i]
-            new_state = get_close_state(row, rule, "above")
-            if pd.isna(threshold) or pd.isna(trigger_val):
-                results.append(False)
-                new_states.append(was_above)
-                continue
-            if was_above is None:
-                # Initialise without triggering
-                results.append(False)
-                new_states.append(new_state)
+    with np.errstate(invalid="ignore"):
+        if rule.comparator in ("crosses_above", "crosses_below"):
+            above = rule.comparator == "crosses_above"
+            if delta == 0.0:
+                threshold = rhs
             else:
-                triggered = (not was_above) and (trigger_val >= threshold)
-                results.append(triggered)
-                new_states.append(new_state)
-
-        elif rule.comparator == "crosses_below":
-            threshold = get_crossing_threshold(row, rule)
-            trigger_val = get_trigger_value(row, rule, "below")
-            was_above = states[i]
-            new_state = get_close_state(row, rule, "below")
-            if pd.isna(threshold) or pd.isna(trigger_val):
-                results.append(False)
-                new_states.append(was_above)
-                continue
-            if was_above is None:
-                results.append(False)
-                new_states.append(new_state)
+                threshold = rhs * ((1 + delta / 100) if above else (1 - delta / 100))
+            if is_price:
+                trigger = np.maximum(o, h) if above else np.minimum(o, l)
+                state_value = c
             else:
-                triggered = was_above and (trigger_val <= threshold)
-                results.append(triggered)
-                new_states.append(new_state)
-
+                trigger = state_value = lhs
+            fill = None
+            if is_price:
+                gap = (o >= threshold) if above else (o <= threshold)
+                fill = np.where(gap, o, threshold).tolist()  # NaN threshold -> NaN fill (skipped)
+            return _Rule(
+                kind=_CROSS_ABOVE if above else _CROSS_BELOW,
+                valid=(~(np.isnan(threshold) | np.isnan(trigger))).tolist(),
+                hit=((trigger >= threshold) if above else (trigger <= threshold)).tolist(),
+                close_above=(state_value >= threshold).tolist(),
+                fill=fill,
+            )
+        if rule.comparator == ">":
+            ok = lhs > (rhs if delta == 0.0 else rhs * (1 + delta / 100))
+        elif rule.comparator == "<":
+            ok = lhs < (rhs if delta == 0.0 else rhs * (1 - delta / 100))
         else:
-            results.append(evaluate_rule(row, rule))
-            new_states.append(states[i])
-
-    triggered = bool(results) and all(results)
-
-    # If the combined signal didn't fire, revert crossing states for rules that
-    # DID trigger individually.  This preserves the "a cross happened" info so
-    # the crossing isn't consumed when another rule (e.g. RSI threshold) blocked
-    # the trade on this candle.
-    if not triggered:
-        for i, rule in enumerate(rules):
-            if rule.comparator in ("crosses_above", "crosses_below"):
-                if results[i]:                 # this crossing rule fired …
-                    new_states[i] = states[i]  # … but combined didn't → revert
-
-    return triggered, new_states
+            ok = np.zeros(cols.n, dtype=bool)
+    return _Rule(kind=_LEVEL, ok=ok.tolist())  # NaN comparisons are already False
 
 
-def get_execution_price(row, rules: list, fallback_price: float) -> float:
-    """
-    For crossing rules, execute at the threshold or the candle open if price gapped past it.
-    - crosses_above: threshold = ema*(1+delta%). If open > threshold, fill at open (gap up).
-    - crosses_below: threshold = ema*(1-delta%). If open < threshold, fill at open (gap down).
-    Falls back to close price for non-crossing rules.
-    """
+def _evaluate(rules: list[_Rule], states: list, i: int) -> tuple[bool, list]:
+    """Evaluate all rules on candle ``i``; returns (all triggered, new crossing states)."""
+    if not rules:
+        return False, states
+    new_states = list(states)
+    all_true = True
+    fired = None
+    for j, rule in enumerate(rules):
+        if rule.kind == _LEVEL:
+            if not rule.ok[i]:
+                all_true = False
+            continue
+        if not rule.valid[i]:
+            all_true = False  # undefined values: no signal, keep the previous state
+            continue
+        prev = states[j]
+        new_states[j] = rule.close_above[i]
+        if prev is None:
+            all_true = False  # first defined candle only initialises the state
+        elif (rule.hit[i] and not prev) if rule.kind == _CROSS_ABOVE else (rule.hit[i] and prev):
+            if fired is None:
+                fired = [j]
+            else:
+                fired.append(j)
+        else:
+            all_true = False
+    # A cross that fired while another rule blocked the trade stays armed.
+    if fired and not all_true:
+        for j in fired:
+            new_states[j] = states[j]
+    return all_true, new_states
+
+
+def _fill_price(rules: list[_Rule], i: int, fallback: float) -> float:
     for rule in rules:
-        if rule.comparator not in ("crosses_above", "crosses_below"):
-            continue
-        comp_val = get_comparison_value(row, rule.value)
-        if pd.isna(comp_val):
-            continue
-        delta_pct = getattr(rule, "delta_pct", 0.0) or 0.0
-        open_price = float(row["open"])
-        if rule.comparator == "crosses_above":
-            threshold = apply_delta(comp_val, delta_pct, "above")
-            # Gap up: price already opened above threshold → fill at open
-            return open_price if open_price >= threshold else threshold
-        else:
-            threshold = apply_delta(comp_val, delta_pct, "below")
-            # Gap down: price already opened below threshold → fill at open
-            return open_price if open_price <= threshold else threshold
-    return fallback_price
+        if rule.fill is not None:
+            price = rule.fill[i]
+            if price == price:  # not NaN
+                return price
+    return fallback
 
 
-def seed_states_after_buy(rules: list) -> list[bool | None]:
+def _seed_states(rules: list[_Rule]) -> list:
+    """Crossing states right after a trade on the other side.
+
+    After a buy the price is above any crosses_below sell level (state True) and needs to dip
+    and come back for a crosses_above sell (state False); symmetrically for buys after a sell.
     """
-    After entering a long, seed crossing states so same-candle sell detection works.
-    crosses_below sell → was_above = True  (we're above the sell threshold after buying)
-    crosses_above sell → was_above = False (we just went high; need to dip and re-cross)
-    """
-    return [
-        True  if r.comparator == "crosses_below" else
-        False if r.comparator == "crosses_above" else None
-        for r in rules
-    ]
+    return [True if r.kind == _CROSS_BELOW else False if r.kind == _CROSS_ABOVE else None for r in rules]
 
 
-def seed_states_after_sell(rules: list) -> list[bool | None]:
-    """
-    After closing a long, seed crossing states so same-candle buy detection works.
-    crosses_above buy → was_above = False (we're below the buy threshold after selling)
-    crosses_below buy → was_above = True  (we just went low; need to rise and re-cross)
-    """
-    return [
-        False if r.comparator == "crosses_above" else
-        True  if r.comparator == "crosses_below" else None
-        for r in rules
-    ]
+def _epoch_ms(timestamps: pd.Series) -> np.ndarray:
+    return ((timestamps - _EPOCH) // _ONE_MS).to_numpy(dtype=np.int64)
 
 
-def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestResultResponse:
-    """Run the backtesting simulation."""
-    exchange = getattr(config, "exchange", "binance") or "binance"
-    fee_rate = EXCHANGE_FEES.get(exchange.lower(), EXCHANGE_FEES["binance"])
-    position_size_pct = getattr(config, "position_size_pct", 100.0) or 100.0
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    balance = config.initial_balance
-    position: Position | None = None
-    trades: list[TradeRecord] = []
-    equity_curve: list[EquityPoint] = []
+
+def _sharpe(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
+    if len(equity) < 3:
+        return None
+    returns = equity[1:] / equity[:-1] - 1.0
+    std = returns.std(ddof=1)
+    if not std > 1e-12:
+        return None
+    spacing_s = float(np.median(np.diff(times_ms))) / 1000.0
+    periods_per_year = 365 * 86400 / spacing_s if spacing_s > 0 else 0.0
+    return float(returns.mean() / std * math.sqrt(periods_per_year))
+
+
+def run_backtest(df: pd.DataFrame, config: StrategyConfig) -> BacktestOutput:
+    """Simulate the strategy over ``df`` (OHLCV + the indicator columns its rules need)."""
+    n = len(df)
+    fee_rate = EXCHANGE_FEES.get((config.exchange or "binance").lower(), EXCHANGE_FEES["binance"])
+    size_frac = (config.position_size_pct or 100.0) / 100.0
+    initial = float(config.initial_balance)
+
+    cols = _Columns(df)
+    buy = [_compile(r, cols) for r in config.buy_rules]
+    sell = [_compile(r, cols) for r in config.sell_rules]
+    filters = [_compile(r, cols) for r in config.filters]
+    O = cols.get("open").tolist()
+    H = cols.get("high").tolist()
+    L = cols.get("low").tolist()
+    C = cols.get("close").tolist()
+    times_ms = _epoch_ms(df["timestamp"])
+
+    stop_mult = config.trailing_stop_atr or 0.0
+    atr = None
+    if stop_mult:
+        atr_col = f"atr_{config.trailing_stop_atr_period}"
+        if atr_col in df.columns:
+            atr = cols.get(atr_col).tolist()
+
+    balance = initial
     total_fees = 0.0
+    pos: _Position | None = None
+    trades: list[TradeRecord] = []
+    equity = np.empty(n)
+    in_position = np.zeros(n, dtype=bool)
+    stop_levels = np.full(n, np.nan)
 
-    peak_equity = balance
-    max_drawdown = 0.0
-    first_trade_ts: str | None = None
+    buy_states: list = [None] * len(buy)
+    sell_states: list = [None] * len(sell)
+    filter_states: list = [None] * len(filters)
 
-    # Crossing state: None = uninitialised, True = was above threshold at last close
-    buy_states: list[bool | None] = [None] * len(config.buy_rules)
-    sell_states: list[bool | None] = [None] * len(config.sell_rules)
-    filter_states: list[bool | None] = [None] * len(config.filters)
+    def open_position(i: int, price: float) -> _Position:
+        nonlocal balance, total_fees
+        allocated = balance * size_frac
+        fee = allocated * fee_rate
+        total_fees += fee
+        qty = (allocated - fee) / price
+        balance -= allocated
+        return _Position(entry_price=price, entry_index=i, qty=qty, cost=allocated, highest=H[i])
 
-    for i in range(len(df)):
-        row = df.iloc[i]
-        timestamp = str(row["timestamp"])
-        price = float(row["close"])
-
-        # Equity = cash balance + current value of open position
-        current_equity = balance + (position.qty * price if position else 0.0)
-
-        # Only record equity curve from the first trade onward
-        if first_trade_ts is not None:
-            equity_curve.append(EquityPoint(timestamp=timestamp, equity=round(current_equity, 2)))
-
-        # Track max drawdown
-        if current_equity > peak_equity:
-            peak_equity = current_equity
-        drawdown = (peak_equity - current_equity) / peak_equity if peak_equity > 0 else 0
-        if drawdown > max_drawdown:
-            max_drawdown = drawdown
-
-        # Evaluate filters (always update state)
-        filter_triggered, filter_states = evaluate_rules_stateful(row, config.filters, filter_states)
-        if config.filters and not filter_triggered:
-            continue
-
-        # Candle direction determines intra-candle order of HIGH and LOW:
-        # bearish (close < open)  → HIGH first, LOW second  → buy then sell possible
-        # bullish (close >= open) → LOW first, HIGH second  → sell then buy possible
-        candle_is_bearish = float(row["close"]) < float(row["open"])
-
-        # If not in position, check buy rules
-        if position is None:
-            buy_triggered, buy_states = evaluate_rules_stateful(row, config.buy_rules, buy_states)
-            if buy_triggered:
-                exec_price = get_execution_price(row, config.buy_rules, price)
-                allocated = balance * (position_size_pct / 100.0)
-                fee = allocated * fee_rate
-                total_fees += fee
-                invested = allocated - fee
-                qty = invested / exec_price
-                position = Position(
-                    entry_price=exec_price,
-                    entry_date=timestamp,
-                    qty=qty,
-                    highest_price=float(row["high"]),
-                )
-                balance -= allocated
-                if first_trade_ts is None:
-                    first_trade_ts = timestamp
-                    equity_curve.append(EquityPoint(timestamp=timestamp, equity=round(balance + qty * exec_price, 2)))
-
-                # Same-candle sell only valid on bearish candles (HIGH hit first → LOW hit second)
-                if candle_is_bearish:
-                    sell_states = seed_states_after_buy(config.sell_rules)
-                    sell_triggered, sell_states = evaluate_rules_stateful(row, config.sell_rules, sell_states)
-                    if sell_triggered:
-                        sell_exec = get_execution_price(row, config.sell_rules, price)
-                        gross = position.qty * sell_exec
-                        sell_fee = gross * fee_rate
-                        total_fees += sell_fee
-                        proceeds = gross - sell_fee
-                        balance += proceeds
-
-                        entry_cost = position.entry_price * position.qty
-                        pnl = proceeds - entry_cost * (1 + fee_rate)
-                        pnl_pct = ((sell_exec / position.entry_price) - 1) * 100 - (fee_rate * 2 * 100)
-
-                        trades.append(TradeRecord(
-                            entry_date=position.entry_date,
-                            exit_date=timestamp,
-                            entry_price=round(position.entry_price, 2),
-                            exit_price=round(sell_exec, 2),
-                            pnl=round(pnl, 2),
-                            pnl_pct=round(pnl_pct, 2),
-                            exit_reason="sell_rule",
-                        ))
-                        position = None
-                        buy_states = seed_states_after_sell(config.buy_rules)
-                else:
-                    # Bullish: LOW came first, HIGH came after buy — seed sell for next candle
-                    sell_states = seed_states_after_buy(config.sell_rules)
-
-        # If in position, check trailing stop and sell rules
-        elif position is not None:
-            # Update trailing stop high watermark
-            position.highest_price = max(position.highest_price, float(row["high"]))
-
-            # Check trailing stop
-            trailing_stop_hit = False
-            trailing_stop_price = None
-            if config.trailing_stop_atr:
-                atr_col = f"atr_{config.trailing_stop_atr_period}"
-                atr_val = row.get(atr_col)
-                if atr_val is not None and not pd.isna(atr_val):
-                    stop_level = position.highest_price - config.trailing_stop_atr * float(atr_val)
-                    if float(row["low"]) <= stop_level:
-                        trailing_stop_hit = True
-                        open_price = float(row["open"])
-                        trailing_stop_price = open_price if open_price <= stop_level else stop_level
-
-            sell_triggered, sell_states = evaluate_rules_stateful(row, config.sell_rules, sell_states)
-
-            if trailing_stop_hit or sell_triggered:
-                # Determine exit price and reason
-                if trailing_stop_hit and sell_triggered:
-                    rule_exec = get_execution_price(row, config.sell_rules, price)
-                    exec_price = min(trailing_stop_price, rule_exec)
-                    exit_reason = "trailing_stop" if exec_price == trailing_stop_price else "sell_rule"
-                elif trailing_stop_hit:
-                    exec_price = trailing_stop_price
-                    exit_reason = "trailing_stop"
-                else:
-                    exec_price = get_execution_price(row, config.sell_rules, price)
-                    exit_reason = "sell_rule"
-
-                gross = position.qty * exec_price
-                fee = gross * fee_rate
-                total_fees += fee
-                proceeds = gross - fee
-                balance += proceeds
-
-                entry_cost = position.entry_price * position.qty
-                pnl = proceeds - entry_cost * (1 + fee_rate)
-                pnl_pct = ((exec_price / position.entry_price) - 1) * 100 - (fee_rate * 2 * 100)
-
-                trades.append(TradeRecord(
-                    entry_date=position.entry_date,
-                    exit_date=timestamp,
-                    entry_price=round(position.entry_price, 2),
-                    exit_price=round(exec_price, 2),
-                    pnl=round(pnl, 2),
-                    pnl_pct=round(pnl_pct, 2),
-                    exit_reason=exit_reason,
-                ))
-                position = None
-
-                # Same-candle re-buy only valid on bullish candles (LOW hit first → HIGH hit second)
-                if not candle_is_bearish:
-                    buy_states = seed_states_after_sell(config.buy_rules)
-                    buy_triggered, buy_states = evaluate_rules_stateful(row, config.buy_rules, buy_states)
-                    if buy_triggered:
-                        buy_exec = get_execution_price(row, config.buy_rules, price)
-                        allocated = balance * (position_size_pct / 100.0)
-                        buy_fee = allocated * fee_rate
-                        total_fees += buy_fee
-                        invested = allocated - buy_fee
-                        qty = invested / buy_exec
-                        position = Position(
-                            entry_price=buy_exec,
-                            entry_date=timestamp,
-                            qty=qty,
-                            highest_price=float(row["high"]),
-                        )
-                        balance -= allocated
-                        sell_states = seed_states_after_buy(config.sell_rules)
-                else:
-                    # Bearish: HIGH came first (sell already happened at LOW) — seed buy for next candle
-                    buy_states = seed_states_after_sell(config.buy_rules)
-
-    # If still in a position at the end, close at last price
-    if position is not None:
-        last_row = df.iloc[-1]
-        price = float(last_row["close"])
-        gross = position.qty * price
+    def close_position(p: _Position, i: int, price: float, reason: str) -> None:
+        nonlocal balance, total_fees
+        gross = p.qty * price
         fee = gross * fee_rate
         total_fees += fee
         proceeds = gross - fee
         balance += proceeds
-
-        entry_cost = position.entry_price * position.qty
-        pnl = proceeds - entry_cost * (1 + fee_rate)
-        pnl_pct = ((price / position.entry_price) - 1) * 100 - (fee_rate * 2 * 100)
-
+        pnl = proceeds - p.cost
+        pnl_pct = pnl / p.cost * 100
         trades.append(TradeRecord(
-            entry_date=position.entry_date,
-            exit_date=str(last_row["timestamp"]),
-            entry_price=round(position.entry_price, 2),
+            entry_date=_iso(int(times_ms[p.entry_index])),
+            exit_date=_iso(int(times_ms[i])),
+            entry_price=round(p.entry_price, 2),
             exit_price=round(price, 2),
             pnl=round(pnl, 2),
             pnl_pct=round(pnl_pct, 2),
-            exit_reason="end_of_data",
+            exit_reason=reason,
         ))
-        position = None
+
+    for i in range(n):
+        price = C[i]
+
+        # Filters are evaluated on every candle so their crossing state stays current.
+        filter_ok = True
+        if filters:
+            filter_ok, filter_states = _evaluate(filters, filter_states, i)
+
+        bearish = C[i] < O[i]
+
+        if pos is None:
+            if filter_ok:
+                triggered, buy_states = _evaluate(buy, buy_states, i)
+                if triggered:
+                    pos = open_position(i, _fill_price(buy, i, price))
+                    sell_states = _seed_states(sell)
+                    # Bearish candle: the high came first, so the low can still hit a sell.
+                    if bearish:
+                        triggered, sell_states = _evaluate(sell, sell_states, i)
+                        if triggered:
+                            close_position(pos, i, _fill_price(sell, i, price), "sell_rule")
+                            pos = None
+                            buy_states = _seed_states(buy)
+        else:
+            if H[i] > pos.highest:
+                pos.highest = H[i]
+            stop_price = None
+            if atr is not None:
+                atr_now = atr[i]
+                if atr_now == atr_now:  # not NaN
+                    level = pos.highest - stop_mult * atr_now
+                    stop_levels[i] = level
+                    if L[i] <= level:
+                        stop_price = O[i] if O[i] <= level else level
+
+            triggered, sell_states = _evaluate(sell, sell_states, i)
+            if stop_price is not None or triggered:
+                if stop_price is not None and triggered:
+                    exec_price = min(stop_price, _fill_price(sell, i, price))
+                    reason = "trailing_stop" if exec_price == stop_price else "sell_rule"
+                elif stop_price is not None:
+                    exec_price, reason = stop_price, "trailing_stop"
+                else:
+                    exec_price, reason = _fill_price(sell, i, price), "sell_rule"
+                close_position(pos, i, exec_price, reason)
+                pos = None
+                buy_states = _seed_states(buy)
+                # Bullish candle: the low came first, so the high can still trigger a re-entry.
+                if not bearish and filter_ok:
+                    triggered, buy_states = _evaluate(buy, buy_states, i)
+                    if triggered:
+                        pos = open_position(i, _fill_price(buy, i, price))
+                        sell_states = _seed_states(sell)
+
+        # Mark to market after this candle's trades.
+        equity[i] = balance + (pos.qty * price if pos else 0.0)
+        in_position[i] = pos is not None
+
+    # Close anything still open at the last close.
+    if pos is not None:
+        close_position(pos, n - 1, C[n - 1], "end_of_data")
+        pos = None
+        equity[n - 1] = balance
 
     final_balance = balance
-    roi_pct = ((final_balance - config.initial_balance) / config.initial_balance) * 100
     winning = sum(1 for t in trades if t.pnl > 0)
-    win_rate = (winning / len(trades) * 100) if trades else 0.0
-
-    return BacktestResultResponse(
+    losing = sum(1 for t in trades if t.pnl < 0)
+    result = BacktestResultResponse(
         final_balance=round(final_balance, 2),
-        roi_pct=round(roi_pct, 2),
-        win_rate=round(win_rate, 2),
+        roi_pct=round((final_balance - initial) / initial * 100, 2),
+        win_rate=round(winning / len(trades) * 100, 2) if trades else 0.0,
         total_trades=len(trades),
-        max_drawdown=round(max_drawdown * 100, 2),
+        max_drawdown=0.0,
         total_fees=round(total_fees, 2),
+        winning_trades=winning,
+        losing_trades=losing,
         trades=trades,
-        equity_curve=equity_curve,
     )
+
+    if n:
+        peaks = np.maximum.accumulate(np.maximum(equity, initial))
+        result.max_drawdown = round(float(((peaks - equity) / peaks).max()) * 100, 2)
+        result.exposure_pct = round(float(in_position.mean()) * 100, 2)
+        result.buy_hold_roi_pct = round((C[-1] / C[0] - 1) * 100, 2)
+        sharpe = _sharpe(equity, times_ms)
+        result.sharpe_ratio = round(sharpe, 2) if sharpe is not None else None
+    if trades:
+        gross_win = sum(t.pnl for t in trades if t.pnl > 0)
+        gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
+        result.profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else None
+        result.avg_trade_pct = round(sum(t.pnl_pct for t in trades) / len(trades), 2)
+    return BacktestOutput(result=result, equity=equity, stop_level=stop_levels)

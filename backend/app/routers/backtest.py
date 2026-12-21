@@ -1,71 +1,69 @@
-from fastapi import APIRouter, HTTPException
-from app.models import BacktestRequest, BacktestResultResponse, StrategyConfig, CandleData
-from app.database import get_supabase
-from app.services.data_fetcher import get_btc_data
-from app.services.indicators import compute_indicators
-from app.services.backtester import run_backtest
+import logging
 import uuid
 
+import numpy as np
+from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi.responses import ORJSONResponse
+from pydantic import ValidationError
+
+from app.database import DatabaseNotConfigured, get_supabase
+from app.models import BacktestRequest, BacktestResultResponse, StrategyConfigInput
+from app.services.backtester import BacktestOutput, run_backtest
+from app.services.data_fetcher import MarketDataError, get_btc_data
+from app.services.indicators import compute_indicators
+
+log = logging.getLogger(__name__)
 router = APIRouter()
 
+CHART_COLUMN_PREFIXES = ("ema_", "rsi_", "atr_")
+CHART_COLUMNS = ("macd", "macd_signal", "macd_hist")
+STORED_EQUITY_POINTS = 1500  # stored curves are downsampled; the live response has every candle
 
-@router.post("/")
-def run_backtest_endpoint(request: BacktestRequest):
-    """Run a backtest with either a saved strategy or an inline config."""
-    config: StrategyConfig | None = request.config
 
-    if request.strategy_id:
-        db = get_supabase()
-        result = db.table("strategies").select("*").eq("id", request.strategy_id).execute()
-        if not result.data:
-            raise HTTPException(status_code=404, detail="Strategy not found")
-        strategy = result.data[0]
-        config = StrategyConfig(**strategy["config"])
-
-    if config is None:
-        raise HTTPException(status_code=400, detail="Provide strategy_id or config")
-
-    # Fetch data
+def _valid_id(strategy_id: str) -> str:
     try:
-        supabase_client = None
-        try:
-            supabase_client = get_supabase()
-        except Exception:
-            pass
-        df = get_btc_data(
-            timeframe=config.timeframe,
-            lookback_days=config.lookback_days,
-            supabase_client=supabase_client,
-            start_date=config.start_date,
-            end_date=config.end_date,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch data: {str(e)}")
+        return str(uuid.UUID(strategy_id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Strategy not found") from None
 
-    # Compute indicators (min_periods=1, so values start from the first candle)
-    all_rules = config.buy_rules + config.sell_rules + config.filters
-    df = compute_indicators(df, all_rules)
 
-    # Ensure ATR is computed when trailing stop is enabled
-    if config.trailing_stop_atr:
-        atr_col = f"atr_{config.trailing_stop_atr_period}"
-        if atr_col not in df.columns:
-            from app.services.indicators import add_atr
-            df = add_atr(df, config.trailing_stop_atr_period)
+def _first_error(exc: ValidationError) -> str:
+    err = exc.errors()[0]
+    where = ".".join(str(p) for p in err.get("loc", ()))
+    return f"{where}: {err.get('msg')}" if where else str(err.get("msg"))
 
-    # Run backtest
-    result = run_backtest(df, config)
 
-    # Attach strategy_id if available
-    if request.strategy_id:
-        result.strategy_id = request.strategy_id
-
-    # Save result to Supabase
+def _load_saved_config(strategy_id: str) -> StrategyConfigInput:
     try:
-        db = get_supabase()
-        save_record = {
-            "id": str(uuid.uuid4()),
-            "strategy_id": request.strategy_id,
+        rows = get_supabase().table("strategies").select("config").eq("id", strategy_id).limit(1).execute().data
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load strategy: {exc}") from exc
+    if not rows:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    try:
+        return StrategyConfigInput.model_validate(rows[0]["config"])
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"This saved strategy has invalid settings ({_first_error(exc)}). Open it in the editor and save it again.",
+        ) from exc
+
+
+def _iso(ms: int) -> str:
+    return np.datetime_as_string(np.datetime64(int(ms), "ms"), unit="s") + "Z"
+
+
+def _save_result(result: BacktestResultResponse, times_ms: np.ndarray, equity: np.ndarray) -> None:
+    """Persist a summary of the run (runs after the response has been sent)."""
+    try:
+        n = len(equity)
+        idx = range(n) if n <= STORED_EQUITY_POINTS else np.unique(
+            np.linspace(0, n - 1, STORED_EQUITY_POINTS).round().astype(int))
+        record = {
+            "id": result.id,
+            "strategy_id": result.strategy_id,
             "final_balance": result.final_balance,
             "roi_pct": result.roi_pct,
             "win_rate": result.win_rate,
@@ -73,46 +71,92 @@ def run_backtest_endpoint(request: BacktestRequest):
             "max_drawdown": result.max_drawdown,
             "total_fees": result.total_fees,
             "trades": [t.model_dump() for t in result.trades],
-            "equity_curve": [e.model_dump() for e in result.equity_curve],
+            "equity_curve": [{"timestamp": _iso(times_ms[i]), "equity": round(float(equity[i]), 2)} for i in idx],
         }
-        db.table("backtest_results").insert(save_record).execute()
-        result.id = save_record["id"]
-    except Exception as e:
-        print(f"Warning: Failed to save backtest result to database: {e}", flush=True)
+        get_supabase().table("backtest_results").insert(record).execute()
+    except Exception as exc:  # never fail a backtest because the history could not be saved
+        log.warning("Failed to save backtest result for %s: %s", result.strategy_id, exc)
 
-    # Build candle data for frontend chart (vectorized)
-    candle_df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
-    candle_df["timestamp"] = candle_df["timestamp"].astype(str)
-    candles = candle_df.to_dict(orient="records")
 
-    # Build indicator data for overlays (vectorized)
-    indicator_data = {}
-    for col in df.columns:
-        if col.startswith("ema_") or col.startswith("rsi_") or col.startswith("atr_") or col in ("macd", "macd_signal", "macd_hist"):
-            col_df = df[["timestamp", col]].dropna(subset=[col]).copy()
-            col_df["timestamp"] = col_df["timestamp"].astype(str)
-            col_df[col] = col_df[col].round(2)
-            indicator_data[col] = col_df.rename(columns={col: "value"}).to_dict(orient="records")
-
-    return {
-        "result": result.model_dump(),
-        "candles": candles,
-        "indicators": indicator_data,
+def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
+    """Columnar response: every series is an array aligned with ``candles.time`` (NaN -> null)."""
+    indicators = {
+        col: np.round(df[col].to_numpy(dtype=np.float64), 2)
+        for col in df.columns
+        if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS
     }
+    payload = {
+        "result": output.result.model_dump(exclude={"equity_curve"}),
+        "candles": {
+            "time": times_ms // 1000,
+            "open": np.round(df["open"].to_numpy(dtype=np.float64), 2),
+            "high": np.round(df["high"].to_numpy(dtype=np.float64), 2),
+            "low": np.round(df["low"].to_numpy(dtype=np.float64), 2),
+            "close": np.round(df["close"].to_numpy(dtype=np.float64), 2),
+            "volume": np.round(df["volume"].to_numpy(dtype=np.float64), 2),
+        },
+        "indicators": indicators,
+        "equity": np.round(output.equity, 2),
+    }
+    if np.isfinite(output.stop_level).any():
+        payload["trailing_stop"] = np.round(output.stop_level, 2)
+    return payload
+
+
+@router.post("/")
+def run_backtest_endpoint(request: BacktestRequest, background_tasks: BackgroundTasks):
+    """Run a backtest for a saved strategy (``strategy_id``) or an inline ``config``.
+
+    Runs of saved strategies are recorded (in the background) so the dashboard can show the
+    latest result; inline previews are not stored.
+    """
+    strategy_id = _valid_id(request.strategy_id) if request.strategy_id else None
+    if strategy_id:
+        config = _load_saved_config(strategy_id)
+    elif request.config is not None:
+        config = request.config
+    else:
+        raise HTTPException(status_code=400, detail="Provide strategy_id or config")
+
+    try:
+        df = get_btc_data(config.timeframe, config.lookback_days, config.start_date, config.end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters, extra)
+    output = run_backtest(df, config)
+    times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
+
+    if strategy_id:
+        output.result.strategy_id = strategy_id
+        output.result.id = str(uuid.uuid4())
+        background_tasks.add_task(_save_result, output.result, times_ms, output.equity)
+
+    # Returned directly: orjson serialises the numpy arrays without a per-element Python pass.
+    return ORJSONResponse(_payload(df, times_ms, output))
 
 
 @router.get("/{strategy_id}")
 def get_backtest_result(strategy_id: str):
-    """Get the most recent backtest result for a strategy."""
-    db = get_supabase()
-    result = (
-        db.table("backtest_results")
-        .select("*")
-        .eq("strategy_id", strategy_id)
-        .order("created_at", desc=True)
-        .limit(1)
-        .execute()
-    )
-    if not result.data:
+    """Most recent stored backtest result for a strategy."""
+    strategy_id = _valid_id(strategy_id)
+    try:
+        rows = (
+            get_supabase().table("backtest_results")
+            .select("*")
+            .eq("strategy_id", strategy_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+            .data
+        )
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load results: {exc}") from exc
+    if not rows:
         raise HTTPException(status_code=404, detail="No backtest results found")
-    return result.data[0]
+    return rows[0]
