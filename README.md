@@ -4,9 +4,9 @@ Build rule-based trading strategies for BTC/USDT (RSI, EMA, MACD, ATR, price), b
 history, and compare variants side by side.
 
 - **backend/**: FastAPI + pandas. Fetches candles from Binance, computes indicators, runs the simulation,
-  and stores strategies and their latest results in Supabase. Deployed on Railway (`backend/Dockerfile`).
-- **frontend/**: Next.js 16 + React 19 + Tailwind 4, charts with lightweight-charts. Deployed on Vercel
-  (root directory `frontend`).
+  and stores strategies and their results in Supabase. Runs in Docker on the VPS (see Deployment).
+- **frontend/**: Next.js 16 + React 19 + Tailwind 4, charts with lightweight-charts. Published as a static
+  site on GitHub Pages: https://extaziik.github.io/Strategy-Website/
 
 ## Running locally
 
@@ -39,14 +39,39 @@ Backend (environment or a `.env` file in the repo root or `backend/`):
 | Variable | Default | Purpose |
 |---|---|---|
 | `SUPABASE_URL`, `SUPABASE_KEY` | none | Database. Without them, saving strategies returns 503; inline backtests still work. |
-| `ALLOWED_ORIGINS` | `http://localhost:3000,https://strategy-website.vercel.app` | CORS origins, comma separated. |
+| `SUPABASE_SCHEMA` | `public` | Postgres schema holding the tables (it must be exposed by PostgREST). |
+| `ALLOWED_ORIGINS` | `http://localhost:3000,https://extaziik.github.io,https://strategy-website.vercel.app` | CORS origins, comma separated. |
 | `ALLOWED_ORIGIN_REGEX` | `https://.*\.vercel\.app` | Extra CORS origins by pattern (Vercel previews). |
 | `BINANCE_BASE_URL` | `https://api.binance.com` | Falls back to `data-api.binance.vision` automatically when Binance blocks the region (403/451). |
 
 Frontend: `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`). It is read at **build** time.
+For the static build also set `STATIC_EXPORT=1` and `NEXT_PUBLIC_BASE_PATH` (e.g. `/Strategy-Website`),
+then run `npm run build:pages`; the site is written to `frontend/out/`.
 
 Supabase tables used: `strategies` (`id`, `name`, `config`, `created_at`) and `backtest_results`
-(one row per run of a saved strategy; the newest is shown). The old `candles` table is no longer used: candles are cached in memory.
+(one row per run of a saved strategy; the newest is shown). Candles are not stored: they are cached in memory.
+
+## Deployment
+
+**Frontend: GitHub Pages.** `.github/workflows/pages.yml` builds the static site and publishes it on every
+push to `master` that touches `frontend/` (or by hand from the Actions tab). The backend address comes from the
+repository variable `API_URL` (Settings > Secrets and variables > Actions > Variables). Strategy pages take the
+id as a query parameter (`/strategy/results?id=…`), since a static host cannot serve a page per id; old
+`/strategy/<id>/results` links are redirected.
+
+**Backend: the VPS**, next to the self-hosted Supabase in `/opt/supabase`:
+
+- Tables live in their own schema, `backtester`, exposed through PostgREST (`PGRST_DB_SCHEMAS` in
+  `/opt/supabase/.env`). Only `service_role` has access; row level security is on.
+- The API runs from a clone of this repo in `/opt/backtester`, with its settings in
+  `/opt/backtester/deploy/vps/api.env` (not in git). To update it:
+
+  ```bash
+  cd /opt/backtester && git pull && docker compose -f deploy/vps/docker-compose.yml up -d --build
+  ```
+
+- It listens on `127.0.0.1:8010` only. The firewall stays closed: Tailscale Funnel publishes it at
+  `https://srv2249692.tail76469c.ts.net` (`tailscale funnel status` shows the setup).
 
 ## Tests
 

@@ -1,6 +1,6 @@
 import threading
 
-from supabase import Client, create_client
+from supabase import Client, ClientOptions, create_client
 
 from app.config import settings
 
@@ -21,5 +21,9 @@ def get_supabase() -> Client:
                     raise DatabaseNotConfigured(
                         "Database is not configured: set SUPABASE_URL and SUPABASE_KEY."
                     )
-                _client = create_client(settings.supabase_url, settings.supabase_key)
+                _client = create_client(
+                    settings.supabase_url,
+                    settings.supabase_key,
+                    options=ClientOptions(schema=settings.supabase_schema, postgrest_client_timeout=20),
+                )
     return _client

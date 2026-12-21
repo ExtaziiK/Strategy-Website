@@ -17,7 +17,9 @@ class Settings(BaseSettings):
 
     supabase_url: str = ""
     supabase_key: str = ""
-    allowed_origins: str = "http://localhost:3000,https://strategy-website.vercel.app"
+    # Postgres schema holding this app's tables (it must be exposed by PostgREST).
+    supabase_schema: str = "public"
+    allowed_origins: str = "http://localhost:3000,https://extaziik.github.io,https://strategy-website.vercel.app"
     allowed_origin_regex: str = r"https://.*\.vercel\.app"
     # Public market data; data-api.binance.vision is tried automatically if this is geo-blocked.
     binance_base_url: str = "https://api.binance.com"

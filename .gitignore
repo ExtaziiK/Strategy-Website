@@ -51,3 +51,6 @@ desktop.ini
 # Misc
 *.pem
 .vercel
+
+# VPS deployment secrets
+deploy/vps/api.env
