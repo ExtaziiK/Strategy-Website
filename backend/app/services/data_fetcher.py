@@ -28,8 +28,10 @@ log = logging.getLogger(__name__)
 SYMBOL = "BTCUSDT"
 LISTING_MS = 1_502_942_400_000  # first BTCUSDT candle on Binance: 2017-08-17 04:00 UTC
 PAGE_LIMIT = 1000
-UNIT_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
-NATIVE_INTERVALS = {"1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w"}  # all epoch/Monday aligned
+UNIT_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+NATIVE_INTERVALS = {"5m", "15m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w"}  # all epoch/Monday aligned
+INTRABAR_INTERVALS = ("5m", "15m", "1h", "4h")  # finest-first candidates for intrabar stop/TP evaluation
+MAX_INTRABAR_BARS = 24_000                       # keeps cold sub-candle fetches fast (~1s) and cached runs instant
 WEEK_ORIGIN_MS = 4 * 86_400_000  # 1970-01-05, a Monday: Binance weeks open on Mondays
 TAIL_TTL_MS = 30_000
 MAX_CONCURRENCY = 8
@@ -286,6 +288,40 @@ def resolve_window(lookback_days: int, start_date: str | None, end_date: str | N
     if end_ms <= start_ms:
         raise ValueError("The end date must be after the start date")
     return start_ms, end_ms
+
+
+def choose_intrabar_interval(timeframe: str, start_ms: int, end_ms: int) -> str | None:
+    """Pick the finest native sub-interval strictly finer than ``timeframe`` within our bar budget."""
+    tf_ms = timeframe_ms(timeframe)
+    span_ms = max(0, end_ms - start_ms)
+    for interval in INTRABAR_INTERVALS:
+        step = UNIT_MS[interval[-1]] * int(interval[:-1])
+        if step >= tf_ms:
+            continue
+        if span_ms // step <= MAX_INTRABAR_BARS:
+            return interval
+    return None
+
+
+def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int) -> pd.DataFrame | None:
+    """Finer-resolution OHLC candles covering ``[start_ms, end_ms]`` for intrabar order execution."""
+    interval = choose_intrabar_interval(timeframe, start_ms, end_ms)
+    if interval is None or end_ms < start_ms:
+        return None
+    now_ms = int(time.time() * 1000)
+    clamped_end = min(end_ms, now_ms)
+    if clamped_end < start_ms:
+        return None
+    times, data = _cache_for(interval).get(start_ms, clamped_end, now_ms)
+    if len(times) == 0:
+        return None
+    return pd.DataFrame({
+        "timestamp": pd.to_datetime(times, unit="ms", utc=True),
+        "open": data[:, 0],
+        "high": data[:, 1],
+        "low": data[:, 2],
+        "close": data[:, 3],
+    })
 
 
 def get_btc_data(timeframe: str = "1h", lookback_days: int = 365,

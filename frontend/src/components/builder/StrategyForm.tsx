@@ -383,7 +383,7 @@ export function StrategyForm({
 
           <RiskRow
             label="Max drawdown limit (%)"
-            hint="Liquidate at candle close and pause all further trades if equity drops this far from peak"
+            hint="Liquidate intrabar and pause all further trades if equity drops this far from peak"
             checked={c.max_drawdown_pct !== null}
             onToggle={(on) => setConfig({ max_drawdown_pct: on ? 20 : null })}
             error={errors.max_drawdown_pct}

@@ -159,4 +159,5 @@ def fake_market(monkeypatch):
         return make_candles(400)
 
     monkeypatch.setattr(backtest_router, "get_btc_data", fake_get_btc_data)
+    monkeypatch.setattr(backtest_router, "get_intrabar_data", lambda *args, **kwargs: None)
     return calls

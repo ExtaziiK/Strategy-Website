@@ -60,6 +60,11 @@ export function TradeTable({
     () => trades.map((t, index) => ({ ...t, index, duration: Date.parse(t.exit_date) - Date.parse(t.entry_date) })),
     [trades],
   );
+  // Show HH:MM even on daily/weekly charts when intrabar stops executed mid-candle.
+  const showTime = useMemo(
+    () => intraday || trades.some((t) => !t.entry_date.endsWith("T00:00:00Z") || !t.exit_date.endsWith("T00:00:00Z")),
+    [intraday, trades],
+  );
   const { best, worst } = useMemo(() => {
     let b = -1;
     let w = -1;
@@ -149,8 +154,8 @@ export function TradeTable({
                       {t.index === worst && <Badge tone="down">Worst</Badge>}
                     </span>
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.entry_date, intraday)}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.exit_date, intraday)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.entry_date, showTime)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.exit_date, showTime)}</td>
                   <td className="px-3 py-2 text-right text-muted">{formatDuration(t.duration)}</td>
                   <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.entry_price)}</td>
                   <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.exit_price)}</td>

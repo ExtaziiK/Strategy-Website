@@ -369,7 +369,7 @@ def test_a_tighter_trailing_stop_beats_a_wide_stop_loss(no_fees):
     assert (trade.exit_price, trade.exit_reason) == (pytest.approx(104.5), "trailing_stop")
 
 
-def test_a_sell_rule_below_the_stop_wins(no_fees):
+def test_intrabar_stop_beats_close_only_sell_rule(no_fees):
     df = frame([(100, 100, 100, 100), (100, 100, 90, 92)], rsi_14=[20, 80])
     config = StrategyConfig(
         buy_rules=[rule("rsi", "<", 30, period=14)],
@@ -378,8 +378,21 @@ def test_a_sell_rule_below_the_stop_wins(no_fees):
         exchange=no_fees,
     )
     (trade,) = run_backtest(df, config).result.trades
-    # The sell rule fills at the close (92), worse than the 95 stop: that happened first.
-    assert (trade.exit_price, trade.exit_reason) == (92.0, "sell_rule")
+    # Price hit the 95 stop intrabar long before candle close at 92 triggered RSI > 70.
+    assert (trade.exit_price, trade.exit_reason) == (95.0, "stop_loss")
+
+
+def test_intrabar_price_cross_sell_above_stop_wins(no_fees):
+    df = frame([(100, 100, 100, 100), (100, 100, 90, 92)], rsi_14=[20, 50], ema_3=[97, 97])
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("price", "crosses_below", "ema_3")],
+        stop_loss_pct=5.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Falling from 100 -> 90 reaches the intrabar price-cross sell at 97 before the 95 stop.
+    assert (trade.exit_price, trade.exit_reason) == (97.0, "sell_rule")
 
 
 def test_a_reached_take_profit_wins_over_a_sell_rule(no_fees):
@@ -404,7 +417,7 @@ def test_risk_levels_are_not_reported_when_flat(no_fees):
 
 # ── Max drawdown circuit breaker ─────────────────────────────────────────────
 
-def test_max_drawdown_liquidates_and_halts(no_fees):
+def test_max_drawdown_liquidates_intrabar_and_halts(no_fees):
     df = frame([(100, 100, 100, 100), (100, 100, 80, 80), (80, 80, 80, 80), (80, 80, 80, 80)],
                rsi_14=[20, 50, 20, 20])
     config = StrategyConfig(
@@ -415,13 +428,21 @@ def test_max_drawdown_liquidates_and_halts(no_fees):
     )
     out = run_backtest(df, config)
     (trade,) = out.result.trades
-    # Equity falls 20% below its 10,000 peak on candle 1: liquidate at that close, then stop.
-    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 1), 80.0, "max_drawdown")
+    # Equity crosses -15% intrabar at price 85 (not waiting for the 80 candle close), then stops.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (iso(df, 1), 85.0, "max_drawdown")
     assert out.result.halted_by_drawdown is True
     assert out.result.drawdown_halt_date == iso(df, 1)
     assert out.result.total_trades == 1  # candles 2 and 3 would have bought again
-    assert out.result.final_balance == 8000.0
-    assert out.equity[1] == 8000.0 and out.equity[3] == 8000.0
+    assert out.result.final_balance == 8500.0
+    assert out.equity[1] == 8500.0 and out.equity[3] == 8500.0
+
+
+def test_max_drawdown_fills_at_gapped_open(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (75, 76, 74, 75)])
+    out = run_backtest(df, risk_config(no_fees, max_drawdown_pct=15.0))
+    (trade,) = out.result.trades
+    assert (trade.exit_price, trade.exit_reason) == (75.0, "max_drawdown")
+    assert out.result.halted_by_drawdown is True
 
 
 def test_max_drawdown_halts_without_a_second_exit(no_fees):
@@ -587,3 +608,113 @@ def test_an_or_rule_that_still_holds_re_enters_on_a_bullish_candle(no_fees):
         (iso(df, 1), "sell_rule"),
         (iso(df, 2), "end_of_data"),
     ]
+
+
+# ── Intrabar price execution & bar magnifier ─────────────────────────────────
+
+def test_bullish_candle_does_not_falsely_stop_against_pre_high_low(no_fees):
+    """A bullish candle prints its low (99) before its high (110): a -4% trailing stop must hold."""
+    df = buy_then_hold([(100, 100, 100, 100), (100, 110, 99, 109)])
+    out = run_backtest(df, risk_config(no_fees, trailing_stop_pct=4.0))
+    (trade,) = out.result.trades
+    # Low 99 stayed above the pre-rally 96 stop; high 110 moved stop to 105.6; close 109 held above it.
+    assert trade.exit_reason == "end_of_data" and trade.exit_price == 109.0
+    assert out.stop_level[1] == pytest.approx(105.6)
+
+
+def test_bullish_candle_wick_reversal_triggers_trailing_stop_at_exact_price(no_fees):
+    """If price spikes to 110 then pulls back to 104 before closing, -4% trailing stop exits at 105.6."""
+    df = buy_then_hold([(100, 100, 100, 100), (100, 110, 99, 104)])
+    (trade,) = run_backtest(df, risk_config(no_fees, trailing_stop_pct=4.0)).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(105.6), "trailing_stop")
+
+
+def test_close_entry_ignores_prior_wick_on_entry_candle(no_fees):
+    """Entering at candle close (100) must seed highest=100, not the pre-entry wick (120)."""
+    df = buy_then_hold([(100, 120, 99, 100), (100, 102, 98, 101)])
+    (trade,) = run_backtest(df, risk_config(no_fees, trailing_stop_pct=4.0)).result.trades
+    # Stop sits at 96 (from entry 100), NOT 115.2 (from pre-entry wick 120), so candle 1 stays open.
+    assert trade.exit_reason == "end_of_data" and trade.exit_price == 101.0
+
+
+def test_intrabar_entry_activates_trailing_stop_on_same_candle(no_fees):
+    """Entering intrabar via price cross immediately protects with stops on the same candle."""
+    df = frame(
+        [(95, 96, 94, 95), (98, 105, 90, 92)],
+        ema_3=[100, 100],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_above", "ema_3")],
+        sell_rules=[],
+        trailing_stop_pct=4.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Crosses 100 on up-leg to 105 (stop moves to 105 * 0.96 = 100.8), then drops to 90 -> exits at 100.8.
+    assert (trade.entry_price, trade.exit_price, trade.exit_reason) == (100.0, pytest.approx(100.8), "trailing_stop")
+
+
+def test_intrabar_sub_candles_trigger_trailing_stop_mid_day(no_fees):
+    """Sub-bars expose an intraday rally-and-drop hidden inside a bullish daily candle."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=2, freq="1d", tz="UTC"),
+        "open": [100.0, 100.0],
+        "high": [100.0, 108.0],
+        "low": [100.0, 100.0],
+        "close": [100.0, 108.0],
+        "volume": [1.0, 1.0],
+        "rsi_14": [20.0, 50.0],
+    })
+    # Inside day 2 (which looks monotonically up on daily OHLC), 06:00 hits 106 then 10:00 drops to 101 (-4.7%).
+    hourly = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2024-01-02T00:00:00Z",
+            "2024-01-02T06:00:00Z",
+            "2024-01-02T10:00:00Z",
+            "2024-01-02T18:00:00Z",
+        ]),
+        "open": [100.0, 102.0, 105.0, 102.0],
+        "high": [102.0, 106.0, 105.0, 108.0],
+        "low": [100.0, 102.0, 101.0, 102.0],
+        "close": [102.0, 105.0, 102.0, 108.0],
+    })
+    out = run_backtest(daily, risk_config(no_fees, trailing_stop_pct=4.0), intrabar=hourly)
+    (trade,) = out.result.trades
+    # 106 * 0.96 = 101.76 hit during the 10:00 UTC hourly bar (exact sub-bar timestamp recorded).
+    assert trade.exit_reason == "trailing_stop"
+    assert trade.exit_price == pytest.approx(101.76)
+    assert trade.exit_date == "2024-01-02T10:00:00Z"
+
+
+def test_intrabar_sub_candles_catch_same_day_entry_and_stop(no_fees):
+    """An intrabar breakout followed by a mid-day stop-out records both exact sub-bar timestamps."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=2, freq="1d", tz="UTC"),
+        "open": [95.0, 98.0],
+        "high": [96.0, 108.0],
+        "low": [94.0, 96.0],
+        "close": [95.0, 102.0],
+        "volume": [1.0, 1.0],
+        "ema_3": [100.0, 100.0],
+    })
+    hourly = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2024-01-02T03:00:00Z",
+            "2024-01-02T09:00:00Z",
+            "2024-01-02T15:00:00Z",
+        ]),
+        "open": [98.0, 101.0, 107.0],
+        "high": [101.0, 108.0, 107.0],
+        "low": [98.0, 101.0, 96.0],
+        "close": [101.0, 107.0, 102.0],
+    })
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_above", "ema_3")],
+        sell_rules=[],
+        trailing_stop_pct=4.0,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(daily, config, intrabar=hourly).result.trades
+    assert trade.entry_date == "2024-01-02T03:00:00Z" and trade.entry_price == 100.0
+    assert trade.exit_date == "2024-01-02T15:00:00Z" and trade.exit_price == pytest.approx(103.68)
+    assert trade.exit_reason == "trailing_stop"

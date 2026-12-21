@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.database import DatabaseNotConfigured, get_supabase
 from app.models import BacktestRequest, BacktestResultResponse, StrategyConfigInput
 from app.services.backtester import BacktestOutput, run_backtest
-from app.services.data_fetcher import MarketDataError, get_btc_data
+from app.services.data_fetcher import MarketDataError, get_btc_data, get_intrabar_data, timeframe_ms
 from app.services.indicators import compute_indicators
 
 log = logging.getLogger(__name__)
@@ -140,8 +140,25 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters, extra)
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    output = run_backtest(df, config)
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
+    needs_intrabar = bool(
+        config.stop_loss_pct
+        or config.take_profit_pct
+        or config.trailing_stop_pct
+        or config.trailing_stop_atr
+        or config.max_drawdown_pct
+    )
+    intrabar = None
+    if needs_intrabar and len(times_ms) > 0:
+        try:
+            intrabar = get_intrabar_data(
+                config.timeframe,
+                int(times_ms[0]),
+                int(times_ms[-1]) + timeframe_ms(config.timeframe) - 1,
+            )
+        except MarketDataError as exc:
+            log.warning("Intrabar sub-candles unavailable, falling back to strategy OHLC: %s", exc)
+    output = run_backtest(df, config, intrabar=intrabar)
 
     if strategy_id:
         output.result.strategy_id = strategy_id

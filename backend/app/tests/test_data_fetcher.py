@@ -13,7 +13,9 @@ from app.services.data_fetcher import (
     WEEK_ORIGIN_MS,
     MarketDataError,
     base_interval,
+    choose_intrabar_interval,
     get_btc_data,
+    get_intrabar_data,
     parse_timeframe,
     resolve_window,
 )
@@ -251,3 +253,19 @@ def test_failed_fetch_does_not_poison_the_cache(binance):
         get_btc_data("1h", lookback_days=10)
     binance.status = None
     assert len(get_btc_data("1h", lookback_days=10)) == 240
+
+
+def test_choose_intrabar_interval():
+    assert choose_intrabar_interval("1h", NOW_MS - 30 * DAY, NOW_MS) == "5m"
+    assert choose_intrabar_interval("1h", NOW_MS - 180 * DAY, NOW_MS) == "15m"
+    assert choose_intrabar_interval("1d", NOW_MS - 365 * DAY, NOW_MS) == "1h"
+    assert choose_intrabar_interval("1d", NOW_MS - 2190 * DAY, NOW_MS) == "4h"
+    assert choose_intrabar_interval("1w", NOW_MS - 3650 * DAY, NOW_MS) == "4h"
+
+
+def test_get_intrabar_data_fetches_finer_interval(binance):
+    sub = get_intrabar_data("1d", NOW_MS - 5 * DAY, NOW_MS)
+    assert sub is not None
+    assert binance.requests[0]["interval"] == "5m"
+    assert list(sub.columns) == ["timestamp", "open", "high", "low", "close"]
+    assert len(sub) > 1000

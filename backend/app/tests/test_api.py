@@ -328,3 +328,15 @@ def test_cors_preflight_for_vercel_previews(client):
     assert resp.status_code == 200
     assert resp.headers["access-control-allow-origin"] == "https://strategy-website-git-feature-x.vercel.app"
     assert resp.headers["access-control-max-age"] == "86400"
+
+
+def test_intrabar_fetch_failure_falls_back_gracefully(api, monkeypatch):
+    from app.services.data_fetcher import MarketDataError
+
+    def boom(*args, **kwargs):
+        raise MarketDataError("sub-bars unavailable")
+
+    monkeypatch.setattr(backtest_router, "get_intrabar_data", boom)
+    resp = api.post("/backtest/", json={"config": {**RSI_CONFIG, "trailing_stop_pct": 4.0}})
+    assert resp.status_code == 200
+    assert "trailing_stop" in resp.json()

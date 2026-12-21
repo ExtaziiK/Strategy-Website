@@ -15,15 +15,23 @@ export function lineData(times: number[], values: (number | null)[] | undefined)
   return out;
 }
 
-/** Map trade dates onto candle indices. */
+/** Index of the candle that owns `timestamp` (the greatest open time <= timestamp). */
+function owningCandle(times: number[], timestamp: number): number {
+  const n = times.length;
+  if (n === 0) return 0;
+  const idx = lowerBound(times, timestamp);
+  if (idx < n && times[idx] === timestamp) return idx;
+  return Math.max(0, idx - 1);
+}
+
+/** Map trade dates onto owning candle indices (including intrabar sub-candle timestamps). */
 export function tradeSpans(times: number[], trades: TradeRecord[]): TradeSpans {
   const entry = new Int32Array(trades.length);
   const exit = new Int32Array(trades.length);
   const win = new Uint8Array(trades.length);
-  const last = Math.max(0, times.length - 1);
   trades.forEach((trade, i) => {
-    entry[i] = Math.min(last, lowerBound(times, Date.parse(trade.entry_date) / 1000));
-    exit[i] = Math.max(entry[i], Math.min(last, lowerBound(times, Date.parse(trade.exit_date) / 1000)));
+    entry[i] = owningCandle(times, Date.parse(trade.entry_date) / 1000);
+    exit[i] = Math.max(entry[i], owningCandle(times, Date.parse(trade.exit_date) / 1000));
     win[i] = trade.pnl > 0 ? 1 : 0;
   });
   return { entry, exit, win };
