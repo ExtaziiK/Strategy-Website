@@ -92,6 +92,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
         if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS
     }
     payload = {
+        "engine_version": 2,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
             "time": times_ms // 1000,

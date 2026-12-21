@@ -107,6 +107,8 @@ export interface Candles {
 }
 
 export interface BacktestResponse {
+  /** Backend engine schema version (>= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown, OR logic). */
+  engine_version?: number;
   result: BacktestResult;
   candles: Candles;
   /** ema_N, sma_N, rsi_N, bb_upper_N, stoch_k_N, adx_N, macd, fear_greed, …; aligned with candles.time. */

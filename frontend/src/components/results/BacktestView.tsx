@@ -3,7 +3,7 @@ import { useState } from "react";
 import { BacktestChart, EquityChart, type FocusRequest } from "@/components/charts";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
-import { Card, CardHeader } from "@/components/ui/misc";
+import { Alert, Card, CardHeader } from "@/components/ui/misc";
 import { cn, isIntraday } from "@/lib/format";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { MetricsPanel } from "./MetricsPanel";
@@ -20,14 +20,32 @@ interface Props {
   showMetrics?: boolean;
 }
 
+function usesV2Settings(config: StrategyConfig): boolean {
+  return Boolean(
+    config.stop_loss_pct ||
+      config.take_profit_pct ||
+      config.trailing_stop_pct ||
+      config.max_drawdown_pct ||
+      (config.cooldown_candles && config.cooldown_candles > 0) ||
+      config.buy_logic === "or" ||
+      config.sell_logic === "or",
+  );
+}
+
 export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
+  const staleBackend = usesV2Settings(config) && (data.engine_version ?? 1) < 2;
 
   return (
     <div className="space-y-4">
+      {staleBackend && (
+        <Alert tone="error" title="Backend API is running an older version">
+          This backtest ignored the newer risk/logic settings (Stop Loss, Take Profit, Trailing Stop %, Max Drawdown, Cooldown, or OR logic) because the API server hasn&apos;t been updated yet. Pull and rebuild the backend on your VPS to enable them.
+        </Alert>
+      )}
       {showMetrics && <MetricsPanel result={data.result} initialBalance={config.initial_balance} />}
 
       <BacktestChart data={data} config={config} focus={focus} storageKey={storageKey ?? name} />

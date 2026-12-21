@@ -718,3 +718,119 @@ def test_intrabar_sub_candles_catch_same_day_entry_and_stop(no_fees):
     assert trade.entry_date == "2024-01-02T03:00:00Z" and trade.entry_price == 100.0
     assert trade.exit_date == "2024-01-02T15:00:00Z" and trade.exit_price == pytest.approx(103.68)
     assert trade.exit_reason == "trailing_stop"
+
+
+def test_trailing_stop_exit_does_not_phantom_reenter_above_threshold(no_fees):
+    """After a trailing stop exits while price is still above EMA, crosses_above must wait for a real re-cross."""
+    df = frame(
+        [
+            (95, 96, 94, 95),        # 0: below 100
+            (98, 102, 98, 101),      # 1: crosses above 100 -> buy at 100
+            (101, 120, 101, 119),    # 2: rallies to 120 (5% trail = 114)
+            (119, 119, 113, 115),    # 3: hits trailing stop at 114; still well above 100!
+            (115, 118, 114, 117),    # 4: stays above 100 -> MUST NOT buy
+            (117, 117, 95, 96),      # 5: drops below 100 -> resets state to False
+            (96, 103, 96, 102),      # 6: genuinely crosses above 100 again -> buy at 100
+        ],
+        ema_3=[100] * 7,
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_above", "ema_3")],
+        sell_rules=[],
+        trailing_stop_pct=5.0,
+        exchange=no_fees,
+    )
+    trades = run_backtest(df, config).result.trades
+    assert [(t.entry_date, t.entry_price, t.exit_date, t.exit_price, t.exit_reason) for t in trades] == [
+        (iso(df, 1), 100.0, iso(df, 3), 114.0, "trailing_stop"),
+        (iso(df, 6), 100.0, iso(df, 6), 102.0, "end_of_data"),
+    ]
+
+
+def test_entry_below_sell_threshold_does_not_phantom_sell(no_fees):
+    """Entering via RSI while already below EMA must not immediately fire price crosses_below EMA."""
+    df = frame(
+        [(80, 81, 79, 80), (80, 82, 79, 81), (81, 83, 80, 82)],
+        rsi_14=[20, 50, 50],
+        ema_3=[100, 100, 100],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("price", "crosses_below", "ema_3")],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.exit_reason == "end_of_data" and trade.exit_date == iso(df, 2)
+
+
+def test_no_backward_timestamps_after_sub_candle_stop_exit(no_fees):
+    """A sub-candle trailing stop on a bullish day must never re-enter at 00:00 of the same day."""
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=3, freq="1d", tz="UTC"),
+        "open": [100.0, 100.0, 105.0],
+        "high": [100.0, 110.0, 106.0],
+        "low": [100.0, 95.0, 104.0],
+        "close": [100.0, 108.0, 105.0],
+        "volume": [1.0, 1.0, 1.0],
+    })
+    hourly = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2024-01-02T00:00:00Z",
+            "2024-01-02T05:00:00Z",
+            "2024-01-02T12:00:00Z",
+        ]),
+        "open": [100.0, 100.0, 96.0],
+        "high": [100.0, 100.0, 110.0],
+        "low": [99.0, 95.0, 96.0],
+        "close": [100.0, 96.0, 108.0],
+    })
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 0)],
+        sell_rules=[],
+        trailing_stop_pct=4.0,
+        exchange=no_fees,
+    )
+    trades = run_backtest(daily, config, intrabar=hourly).result.trades
+    assert len(trades) == 2
+    assert trades[0].exit_date == "2024-01-02T05:00:00Z" and trades[0].exit_price == 96.0
+    assert trades[1].entry_date == "2024-01-03T00:00:00Z"
+    for k in range(1, len(trades)):
+        assert trades[k].entry_date >= trades[k - 1].exit_date
+
+
+def test_exact_multi_trade_math_with_fees():
+    """Verify exact fees, P&L, ROI, win rate, profit factor, and max drawdown against hand calculation."""
+    # Trade 1: buy 100, sell 120 (+20% gross). Binance fee 0.1% each side.
+    #   cost = 10000, fee1 = 10, qty = 9990 / 100 = 99.9
+    #   gross = 99.9 * 120 = 11988, fee2 = 11.988, proceeds = 11976.012, pnl1 = +1976.012
+    # Trade 2: buy 120, stop_loss -10% -> sell 108.
+    #   cost = 11976.012, fee3 = 11.976012, qty = (11976.012 - 11.976012) / 120 = 99.7003
+    #   gross = 99.7003 * 108 = 10767.6324, fee4 = 10.7676324, proceeds = 10756.8647676, pnl2 = -1219.1472324
+    # Total fees = 44.7316444 -> 44.73, final_balance = 10756.86, ROI = +7.57%, PF = 1976.01 / 1219.15 = 1.62
+    # Peak equity = 11976.012 (at end of candle 1), trough = 10756.8647676 -> max_dd = 10.18%
+    df = frame(
+        [
+            (100, 100, 100, 100),  # 0: buy at 100
+            (120, 120, 120, 120),  # 1: sell at 120 (RSI > 70)
+            (120, 120, 120, 120),  # 2: buy at 120 (RSI < 30)
+            (120, 120, 105, 106),  # 3: stop loss -10% fires intrabar at 108
+        ],
+        rsi_14=[20, 80, 20, 50],
+    )
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        stop_loss_pct=10.0,
+        exchange="binance",
+        initial_balance=10000.0,
+    )
+    r = run_backtest(df, config).result
+    assert r.total_trades == 2
+    assert r.winning_trades == 1 and r.losing_trades == 1 and r.win_rate == 50.0
+    assert r.trades[0].pnl == 1976.01 and r.trades[0].exit_reason == "sell_rule"
+    assert r.trades[1].exit_price == 108.0 and r.trades[1].pnl == -1219.15 and r.trades[1].exit_reason == "stop_loss"
+    assert r.total_fees == 44.73
+    assert r.final_balance == 10756.86
+    assert r.roi_pct == 7.57
+    assert r.profit_factor == 1.62
+    assert r.max_drawdown == 10.18

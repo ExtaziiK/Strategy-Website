@@ -67,6 +67,7 @@ class _Rule:
     hit: list | None = None          # crossing: trigger reached the threshold on this candle
     close_above: list | None = None  # crossing: close-based value >= threshold (state after candle)
     fill: list | None = None         # price crossing: threshold, or the open on a gap
+    threshold: list | None = None    # price crossing: exact threshold level on each candle
 
 
 @dataclass(slots=True)
@@ -138,6 +139,7 @@ def _compile(rule, cols: _Columns) -> _Rule:
                 hit=((trigger >= threshold) if above else (trigger <= threshold)).tolist(),
                 close_above=(state_value >= threshold).tolist(),
                 fill=fill,
+                threshold=threshold.tolist() if is_price else None,
             )
         if rule.comparator == ">":
             ok = lhs > (rhs if delta == 0.0 else rhs * (1 + delta / 100))
@@ -226,13 +228,33 @@ def _fill_price(rules: list[_Rule], i: int, fallback: float, fired_indices: list
     return _fill_info(rules, i, fallback, fired_indices)[0]
 
 
-def _seed_states(rules: list[_Rule]) -> list:
-    """Crossing states right after a trade on the other side.
+def _sync_states(rules: list[_Rule], states: list, i: int) -> list:
+    """Advance crossing states to the true end-of-candle side on candle ``i``."""
+    out = list(states)
+    for j, r in enumerate(rules):
+        if r.kind != _LEVEL and r.valid[i]:
+            out[j] = r.close_above[i]
+    return out
 
-    After a buy the price is above any crosses_below sell level (state True) and needs to dip
-    and come back for a crosses_above sell (state False); symmetrically for buys after a sell.
+
+def _states_at_price(rules: list[_Rule], states: list, i: int, ref_price: float) -> list:
+    """True crossing states right after an intrabar fill at ``ref_price`` on candle ``i``.
+
+    For price-crossing rules, compares the actual fill price against the threshold (never
+    fabricating a false opposite side that would trigger phantom crossings). For indicator
+    rules, keeps their real tracked state.
     """
-    return [True if r.kind == _CROSS_BELOW else False if r.kind == _CROSS_ABOVE else None for r in rules]
+    out = list(states)
+    for j, r in enumerate(rules):
+        if r.kind == _LEVEL or not r.valid[i]:
+            continue
+        if r.threshold is not None:
+            thr = r.threshold[i]
+            if thr == thr:  # not NaN
+                out[j] = ref_price >= thr
+        elif out[j] is None:
+            out[j] = r.close_above[i]
+    return out
 
 
 def _logic(mode: str | None) -> str:
@@ -619,7 +641,7 @@ def run_backtest(
                 if triggered:
                     entry_price, entry_kind = _fill_info(buy, i, price, buy_fired)
                     pos = open_position(c_ms, entry_price)
-                    sell_states = _seed_states(sell)
+                    sell_states = _states_at_price(sell, sell_states, i, entry_price)
 
                     # Intrabar entries immediately activate protective stops/TP on the same candle.
                     prot_fill, prot_reason, prot_ms = (None, "", c_ms)
@@ -629,7 +651,8 @@ def run_backtest(
                     if prot_fill is not None:
                         close_position(pos, i, prot_ms, prot_fill, prot_reason)
                         pos = None
-                        buy_states = _seed_states(buy)
+                        buy_states = _sync_states(buy, buy_states, i)
+                        sell_states = _sync_states(sell, sell_states, i)
                         if prot_reason == "max_drawdown":
                             halted = True
                             halt_date = _iso(prot_ms)
@@ -639,7 +662,14 @@ def run_backtest(
                         if triggered:
                             close_position(pos, i, c_ms, _fill_price(sell, i, price, sell_fired), "sell_rule")
                             pos = None
-                            buy_states = _seed_states(buy)
+                            buy_states = _sync_states(buy, buy_states, i)
+                    else:
+                        sell_states = _sync_states(sell, sell_states, i)
+                else:
+                    sell_states = _sync_states(sell, sell_states, i)
+            else:
+                buy_states = _sync_states(buy, buy_states, i)
+                sell_states = _sync_states(sell, sell_states, i)
         else:
             # 1. Step protective parameters intrabar (before candle-close sell rules).
             prot_fill, prot_reason, prot_ms = (None, "", c_ms)
@@ -675,17 +705,25 @@ def run_backtest(
             if exec_price is not None:
                 close_position(pos, i, exit_ms, exec_price, reason)
                 pos = None
-                buy_states = _seed_states(buy)
                 if reason == "max_drawdown":
                     halted = True
                     halt_date = _iso(exit_ms)
-                # Bullish candle: the low came first, so the high can still trigger a re-entry.
-                if not bearish and filter_ok and can_open(i):
-                    triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
-                    if triggered:
-                        re_price, _ = _fill_info(buy, i, price, buy_fired)
-                        pos = open_position(c_ms, re_price)
-                        sell_states = _seed_states(sell)
+                # Same-candle re-entry on a bullish candle is only valid after a sell_rule exit
+                # (never after a protective stop/TP, which would risk backward timestamps or
+                # phantom re-entries while still above the buy threshold).
+                if reason == "sell_rule" and not bearish and filter_ok and can_open(i):
+                    buy_states = _states_at_price(buy, buy_states, i, exec_price)
+                    re_triggered, buy_states, buy_fired = _evaluate(buy, buy_states, i, buy_logic)
+                    if re_triggered:
+                        re_price, re_kind = _fill_info(buy, i, price, buy_fired)
+                        # Only accept intrabar re-entry if its threshold sits at or above the exit.
+                        if re_kind is None or re_price >= exec_price:
+                            pos = open_position(c_ms, re_price)
+                            sell_states = _sync_states(sell, sell_states, i)
+                else:
+                    buy_states = _sync_states(buy, buy_states, i)
+            else:
+                buy_states = _sync_states(buy, buy_states, i)
 
         # Mark to market after this candle's trades.
         equity[i] = balance + (pos.qty * price if pos else 0.0)
@@ -699,7 +737,7 @@ def run_backtest(
             if pos is not None:
                 close_position(pos, i, c_ms, price, "max_drawdown")
                 pos = None
-                buy_states = _seed_states(buy)
+                buy_states = _sync_states(buy, buy_states, i)
                 equity[i] = balance
                 in_position[i] = False
             halted = True
