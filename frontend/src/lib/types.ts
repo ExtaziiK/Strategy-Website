@@ -1,9 +1,9 @@
 export interface StrategyRule {
-  indicator: string;
-  params: Record<string, number>;
-  comparator: string;
-  value: number | string;
-  delta_pct: number;
+  indicator: string; // price | ema | rsi | atr | macd | macd_signal | macd_hist
+  params: Record<string, number>; // { period } for ema / rsi / atr
+  comparator: string; // > | < | crosses_above | crosses_below
+  value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, ...
+  delta_pct: number; // offset applied to a series value, in %
 }
 
 export interface StrategyConfig {
@@ -21,22 +21,25 @@ export interface StrategyConfig {
   trailing_stop_atr_period: number;
 }
 
-export interface StrategyLastResult {
-  final_balance: number;
-  roi_pct: number;
-  win_rate: number;
-  total_trades: number;
-  max_drawdown: number;
-  total_fees?: number;
+export interface StrategySummary {
+  final_balance: number | null;
+  roi_pct: number | null;
+  win_rate: number | null;
+  total_trades: number | null;
+  max_drawdown: number | null;
+  total_fees: number | null;
+  created_at: string | null;
 }
 
 export interface Strategy {
   id: string;
   name: string;
   config: StrategyConfig;
-  created_at?: string;
-  last_result?: StrategyLastResult;
+  created_at?: string | null;
+  last_result?: StrategySummary | null;
 }
+
+export type ExitReason = "sell_rule" | "trailing_stop" | "end_of_data";
 
 export interface TradeRecord {
   entry_date: string;
@@ -45,75 +48,81 @@ export interface TradeRecord {
   exit_price: number;
   pnl: number;
   pnl_pct: number;
-  exit_reason?: string;
-}
-
-export interface EquityPoint {
-  timestamp: string;
-  equity: number;
+  exit_reason?: ExitReason | string | null;
 }
 
 export interface BacktestResult {
-  id?: string;
-  strategy_id?: string;
+  id?: string | null;
+  strategy_id?: string | null;
   final_balance: number;
   roi_pct: number;
   win_rate: number;
   total_trades: number;
   max_drawdown: number;
   total_fees: number;
+  buy_hold_roi_pct: number;
+  profit_factor: number | null;
+  avg_trade_pct: number;
+  exposure_pct: number;
+  sharpe_ratio: number | null;
+  winning_trades: number;
+  losing_trades: number;
   trades: TradeRecord[];
-  equity_curve: EquityPoint[];
 }
 
-export interface CandleData {
-  timestamp: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
-
-export interface IndicatorData {
-  [key: string]: { timestamp: string; value: number }[];
+/** Columnar candles: every array is aligned with `time` (unix seconds, candle open). */
+export interface Candles {
+  time: number[];
+  open: number[];
+  high: number[];
+  low: number[];
+  close: number[];
+  volume: number[];
 }
 
 export interface BacktestResponse {
   result: BacktestResult;
-  candles: CandleData[];
-  indicators: IndicatorData;
+  candles: Candles;
+  /** ema_N, rsi_N, atr_N, macd, macd_signal, macd_hist; aligned with candles.time. */
+  indicators: Record<string, (number | null)[]>;
+  /** Mark-to-market equity at each candle close. */
+  equity: number[];
+  /** Trailing stop level while in a position (only when the stop is enabled). */
+  trailing_stop?: (number | null)[];
 }
 
-export const INDICATORS = ["price", "ema", "rsi", "atr", "macd", "macd_signal", "macd_hist"] as const;
-export const COMPARATORS = [">", "<", "crosses_above", "crosses_below"] as const;
-export const TIMEFRAME_UNITS = ["h", "d", "w"] as const;
-export const TIMEFRAME_UNIT_LABELS: Record<string, string> = { h: "Hour", d: "Day", w: "Week" };
 export const EXCHANGES = [
-  { value: "binance",     label: "Binance (0.10%)" },
-  { value: "kraken",      label: "Kraken (0.26%)" },
-  { value: "hyperliquid", label: "Hyperliquid (0.035%)" },
+  { value: "binance", label: "Binance", fee: 0.1 },
+  { value: "kraken", label: "Kraken", fee: 0.26 },
+  { value: "hyperliquid", label: "Hyperliquid", fee: 0.035 },
+] as const;
+
+export const TIMEFRAME_UNITS = [
+  { value: "h", label: "Hours" },
+  { value: "d", label: "Days" },
+  { value: "w", label: "Weeks" },
 ] as const;
 
 export const LOOKBACK_OPTIONS = [
-  { label: "6 Months",  days: 182  },
-  { label: "1 Year",    days: 365  },
-  { label: "2 Years",   days: 730  },
-  { label: "3 Years",   days: 1095 },
-  { label: "4 Years",   days: 1460 },
-  { label: "5 Years",   days: 1825 },
-  { label: "6 Years",   days: 2190 },
-  { label: "7 Years",   days: 2555 },
-  { label: "8 Years",   days: 2920 },
+  { days: 30, label: "Last month" },
+  { days: 90, label: "Last 3 months" },
+  { days: 182, label: "Last 6 months" },
+  { days: 365, label: "Last year" },
+  { days: 730, label: "Last 2 years" },
+  { days: 1095, label: "Last 3 years" },
+  { days: 1460, label: "Last 4 years" },
+  { days: 1825, label: "Last 5 years" },
+  { days: 2190, label: "Last 6 years" },
+  { days: 2555, label: "Last 7 years" },
+  { days: 2920, label: "Last 8 years" },
+  { days: 3650, label: "All history (since Aug 2017)" },
 ] as const;
 
-export function emptyRule(): StrategyRule {
-  return { indicator: "rsi", params: { period: 14 }, comparator: "<", value: 30, delta_pct: 0 };
-}
+export const FIRST_CANDLE_DATE = "2017-08-17";
 
-export function emptyConfig(): StrategyConfig {
+export function defaultConfig(): StrategyConfig {
   return {
-    buy_rules: [emptyRule()],
+    buy_rules: [{ indicator: "rsi", params: { period: 14 }, comparator: "<", value: 30, delta_pct: 0 }],
     sell_rules: [{ indicator: "rsi", params: { period: 14 }, comparator: ">", value: 70, delta_pct: 0 }],
     filters: [],
     timeframe: "1h",

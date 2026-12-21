@@ -1,0 +1,179 @@
+"use client";
+import { useMemo, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icons";
+import { Badge } from "@/components/ui/misc";
+import { cn, formatDateUTC, formatDuration, formatPct, formatPrice, formatSignedUsd } from "@/lib/format";
+import type { TradeRecord } from "@/lib/types";
+
+type SortKey = "index" | "duration" | "pnl" | "pnl_pct";
+const PAGE_SIZE = 25;
+
+interface Row extends TradeRecord {
+  index: number;
+  duration: number;
+}
+
+const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" }> = {
+  sell_rule: { label: "Exit rule", tone: "neutral" },
+  trailing_stop: { label: "Trailing stop", tone: "sell" },
+  end_of_data: { label: "End of data", tone: "warn" },
+};
+
+export function downloadTradesCsv(trades: TradeRecord[], filename: string): void {
+  const header = ["trade", "entry_time_utc", "exit_time_utc", "entry_price", "exit_price", "pnl_usd", "pnl_pct", "exit_reason"];
+  const lines = trades.map((t, i) =>
+    [i + 1, t.entry_date, t.exit_date, t.entry_price, t.exit_price, t.pnl, t.pnl_pct, t.exit_reason ?? ""].join(","),
+  );
+  const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function TradeTable({
+  trades,
+  intraday,
+  onSelect,
+}: {
+  trades: TradeRecord[];
+  intraday: boolean;
+  onSelect?: (index: number) => void;
+}) {
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "index", dir: 1 });
+  const [page, setPage] = useState(0);
+  const [source, setSource] = useState(trades);
+  if (source !== trades) {
+    setSource(trades);
+    setPage(0);
+  }
+
+  const rows = useMemo<Row[]>(
+    () => trades.map((t, index) => ({ ...t, index, duration: Date.parse(t.exit_date) - Date.parse(t.entry_date) })),
+    [trades],
+  );
+  const { best, worst } = useMemo(() => {
+    let b = -1;
+    let w = -1;
+    rows.forEach((r, i) => {
+      if (b < 0 || r.pnl_pct > rows[b].pnl_pct) b = i;
+      if (w < 0 || r.pnl_pct < rows[w].pnl_pct) w = i;
+    });
+    return { best: rows.length > 1 && rows[b]?.pnl_pct > 0 ? b : -1, worst: rows.length > 1 && rows[w]?.pnl_pct < 0 ? w : -1 };
+  }, [rows]);
+  const sorted = useMemo(() => {
+    const value = (r: Row) => (sort.key === "index" ? r.index : r[sort.key]);
+    return [...rows].sort((a, b) => (value(a) - value(b)) * sort.dir);
+  }, [rows, sort]);
+
+  if (!trades.length) {
+    return <p className="px-4 pb-5 pt-1 text-sm text-faint">No trades were triggered in this period. Try looser conditions or a longer period.</p>;
+  }
+
+  const pages = Math.ceil(sorted.length / PAGE_SIZE);
+  const current = Math.min(page, pages - 1);
+  const visible = sorted.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
+
+  const header = (key: SortKey, label: string, align: "left" | "right" = "right") => {
+    const active = sort.key === key;
+    return (
+      <th scope="col" className={cn("px-3 py-2 font-medium", align === "right" ? "text-right" : "text-left")} aria-sort={active ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
+        <button
+          type="button"
+          onClick={() => {
+            setSort((s) => ({ key, dir: s.key === key ? (s.dir === 1 ? -1 : 1) : key === "index" ? 1 : -1 }));
+            setPage(0);
+          }}
+          className={cn("inline-flex items-center gap-1 rounded hover:text-fg focus-visible:outline-2 focus-visible:outline-brand", active && "text-fg")}
+        >
+          {label}
+          <Icon name="chevronDown" size={12} className={cn("transition-transform", !active && "opacity-0", active && sort.dir === 1 && "rotate-180")} />
+        </button>
+      </th>
+    );
+  };
+
+  return (
+    <div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[860px] text-[13px] tabular-nums">
+          <thead className="border-y border-line bg-canvas/40 text-xs text-muted">
+            <tr>
+              {header("index", "#", "left")}
+              <th scope="col" className="px-3 py-2 text-left font-medium">Entry (UTC)</th>
+              <th scope="col" className="px-3 py-2 text-left font-medium">Exit (UTC)</th>
+              {header("duration", "Held")}
+              <th scope="col" className="px-3 py-2 text-right font-medium">Entry price</th>
+              <th scope="col" className="px-3 py-2 text-right font-medium">Exit price</th>
+              {header("pnl", "P&L")}
+              {header("pnl_pct", "Return")}
+              <th scope="col" className="px-3 py-2 text-left font-medium">Exit</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((t) => {
+              const reason = REASONS[t.exit_reason ?? ""];
+              const tone = t.pnl > 0 ? "text-up" : t.pnl < 0 ? "text-down" : "text-muted";
+              return (
+                <tr
+                  key={t.index}
+                  onClick={onSelect ? () => onSelect(t.index) : undefined}
+                  className={cn("border-b border-line/60 transition-colors last:border-0", onSelect && "cursor-pointer hover:bg-raised/60")}
+                >
+                  <td className="px-3 py-2">
+                    <span className="inline-flex items-center gap-1.5">
+                      {onSelect ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelect(t.index);
+                          }}
+                          title="Show this trade on the chart"
+                          className="rounded font-medium text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-brand"
+                        >
+                          {t.index + 1}
+                        </button>
+                      ) : (
+                        <span className="text-muted">{t.index + 1}</span>
+                      )}
+                      {t.index === best && <Badge tone="up">Best</Badge>}
+                      {t.index === worst && <Badge tone="down">Worst</Badge>}
+                    </span>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.entry_date, intraday)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.exit_date, intraday)}</td>
+                  <td className="px-3 py-2 text-right text-muted">{formatDuration(t.duration)}</td>
+                  <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.entry_price)}</td>
+                  <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.exit_price)}</td>
+                  <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatSignedUsd(t.pnl)}</td>
+                  <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatPct(t.pnl_pct)}</td>
+                  <td className="px-3 py-2">{reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {pages > 1 && (
+        <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-2.5 text-xs text-muted">
+          <span>
+            {current * PAGE_SIZE + 1}–{Math.min(sorted.length, (current + 1) * PAGE_SIZE)} of {sorted.length} trades
+          </span>
+          <div className="flex items-center gap-1">
+            <Button size="xs" variant="ghost" icon="arrowLeft" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)} />
+            <span className="px-1 tabular-nums">
+              {current + 1} / {pages}
+            </span>
+            <Button size="xs" variant="ghost" icon="arrowRight" aria-label="Next page" disabled={current >= pages - 1} onClick={() => setPage(current + 1)} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

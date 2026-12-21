@@ -1,35 +1,26 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
-import "./globals.css";
+import type { Metadata, Viewport } from "next";
+import { Geist } from "next/font/google";
 import Navbar from "@/components/Navbar";
+import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+const geist = Geist({ variable: "--font-geist-sans", subsets: ["latin"], display: "swap" });
 
 export const metadata: Metadata = {
-  title: "BTC Backtester",
-  description: "Backtest BTC trading strategies with historical Binance data",
+  title: { default: "BTC Backtester", template: "%s · BTC Backtester" },
+  description: "Build rule-based Bitcoin trading strategies and backtest them on years of Binance BTC/USDT data.",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export const viewport: Viewport = {
+  themeColor: "#0a0d12",
+  colorScheme: "dark",
+};
+
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className="dark">
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased bg-gray-950 text-white`}
-      >
+    <html lang="en" className={geist.variable}>
+      <body className="antialiased">
         <Navbar />
-        <main className="mx-auto max-w-[1800px] px-6 py-8">{children}</main>
+        <main className="mx-auto w-full max-w-[1680px] px-4 pb-16 pt-6 sm:px-6 sm:pt-8">{children}</main>
       </body>
     </html>
   );

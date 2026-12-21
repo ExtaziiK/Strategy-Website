@@ -1,0 +1,75 @@
+"use client";
+import { useState } from "react";
+import { BacktestChart, EquityChart, type FocusRequest } from "@/components/charts";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icons";
+import { Card, CardHeader } from "@/components/ui/misc";
+import { cn, isIntraday } from "@/lib/format";
+import type { BacktestResponse, StrategyConfig } from "@/lib/types";
+import { MetricsPanel } from "./MetricsPanel";
+import { TradeTable, downloadTradesCsv } from "./TradeTable";
+
+interface Props {
+  data: BacktestResponse;
+  config: StrategyConfig;
+  name: string;
+  /** Trade history starts collapsed on the builder pages. */
+  tradesOpen?: boolean;
+  showMetrics?: boolean;
+}
+
+export function BacktestView({ data, config, name, tradesOpen = true, showMetrics = true }: Props) {
+  const [focus, setFocus] = useState<FocusRequest | null>(null);
+  const [open, setOpen] = useState(tradesOpen);
+  const intraday = isIntraday(config.timeframe);
+  const trades = data.result.trades;
+
+  return (
+    <div className="space-y-4">
+      {showMetrics && <MetricsPanel result={data.result} initialBalance={config.initial_balance} />}
+
+      <BacktestChart data={data} config={config} focus={focus} />
+
+      <Card>
+        <CardHeader title="Equity" meta="Mark-to-market value at each candle close" />
+        <EquityChart
+          times={data.candles.time}
+          equity={data.equity}
+          closes={data.candles.close}
+          initialBalance={config.initial_balance}
+          intraday={intraday}
+        />
+      </Card>
+
+      <Card>
+        <div className="flex min-h-12 items-center gap-3 px-4 py-2">
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            className="inline-flex items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
+          >
+            <Icon name="chevronRight" size={14} className={cn("text-muted transition-transform", open && "rotate-90")} />
+            Trade history
+            <span className="font-normal text-faint">{trades.length}</span>
+          </button>
+          {open && trades.length > 0 && (
+            <span className="hidden text-xs text-faint sm:inline">Click a trade to show it on the chart</span>
+          )}
+          {trades.length > 0 && (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="download"
+              className="ml-auto"
+              onClick={() => downloadTradesCsv(trades, `${name.trim().replace(/[^\w-]+/g, "-").toLowerCase() || "backtest"}-trades.csv`)}
+            >
+              CSV
+            </Button>
+          )}
+        </div>
+        {open && <TradeTable trades={trades} intraday={intraday} onSelect={(trade) => setFocus({ trade, nonce: Date.now() })} />}
+      </Card>
+    </div>
+  );
+}

@@ -1,26 +1,91 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+@theme {
+  /* Surfaces, darkest to lightest */
+  --color-canvas: #0a0d12;
+  --color-panel: #10141b;
+  --color-raised: #161b24;
+  --color-hover: #1c2230;
+  --color-line: #222935;
+  --color-line-strong: #2f3846;
+
+  /* Text */
+  --color-fg: #e6e9ef;
+  --color-muted: #9aa4b2;
+  --color-faint: #687385;
+
+  /* Brand & meaning */
+  --color-brand: #5b5bd6;
+  --color-brand-hover: #6e6ee0;
+  --color-brand-soft: #a5a8f5;
+  --color-up: #22c55e;
+  --color-down: #f0525a;
+  --color-warn: #f2a93b;
+  --color-buy: #06b6d4;
+  --color-sell: #f97316;
+  --color-series-a: #338ced;
+  --color-series-b: #e76624;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-canvas);
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-canvas);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--color-brand) 45%, transparent);
+  }
+
+  :focus-visible {
+    outline-color: var(--color-brand);
+  }
+
+  /* Thin, quiet scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+
+  /* Date pickers */
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    opacity: 0.55;
+    cursor: pointer;
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@utility select-chevron {
+  padding-right: 1.9rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23687385' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.55rem center;
+  background-size: 0.9rem;
+}
+
+/* Keep the TradingView attribution required by the chart library's license, just quieter. */
+.tv-lightweight-charts a {
+  opacity: 0.45;
+}
+
+/* Fullscreen chart frame */
+.chart-frame:fullscreen {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  background-color: var(--color-panel);
 }
