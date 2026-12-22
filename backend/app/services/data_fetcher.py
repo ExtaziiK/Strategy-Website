@@ -193,10 +193,24 @@ class _IntervalCache:
                     self.data = np.concatenate([head_d, self.data])
                     self.covered_from = start_ms
                 wants_latest = end_ms >= now_ms - 1000
-                fresh_enough = wants_latest and now_ms - self.covered_to <= TAIL_TTL_MS
+                # A 30 s TTL is fine *inside* a candle, but never across its boundary: a poll at
+                # 07:59:47 caches an unclosed bar, and a poll at 08:00:02 would otherwise serve it
+                # as the closed 00:00 8h candle. Crossing a boundary therefore always re-fetches,
+                # and so does the first few seconds of a new candle, while Binance is still
+                # finalising the previous bar's close.
+                step_ms = UNIT_MS[self.interval[-1]] * int(self.interval[:-1])
+                origin_ms = _bucket_origin(self.interval[-1])
+                crossed_boundary = ((now_ms - origin_ms) // step_ms) != \
+                    ((self.covered_to - origin_ms) // step_ms)
+                just_opened = ((now_ms - origin_ms) % step_ms) < 3_000
+                fresh_enough = (wants_latest and not crossed_boundary and not just_opened
+                                and now_ms - self.covered_to <= TAIL_TTL_MS)
                 if end_ms > self.covered_to and not fresh_enough:
-                    # Re-fetch from the last cached candle: it may have still been forming.
-                    tail_from = int(self.times[-1]) if len(self.times) else self.covered_to + 1
+                    # Re-fetch from the *second to last* cached candle: the last one may still have
+                    # been forming, and the one before it only carries Binance's official close
+                    # once the bar is finalised. Still a single HTTP request.
+                    tail_from = int(self.times[-2]) if len(self.times) >= 2 else (
+                        int(self.times[-1]) if len(self.times) else self.covered_to + 1)
                     tail_t, tail_d = _fetch_range(self.interval, tail_from, end_ms)
                     if len(tail_t) or not len(self.times):
                         keep = self.times < tail_from

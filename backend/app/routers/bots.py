@@ -8,6 +8,7 @@ backend — never an address, never a key.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from contextlib import contextmanager
@@ -23,11 +24,13 @@ from app.models_bots import (
     AccountSnapshotResponse,
     BotCreate,
     BotEventResponse,
+    BotMonitorResponse,
     BotOrderResponse,
     BotResponse,
     BotStartRequest,
     BotStatusResponse,
     BotStopRequest,
+    BotSwitchModeRequest,
     BotTickResponse,
     BotUpdate,
     KillAllResponse,
@@ -40,11 +43,14 @@ from app.models_bots import (
 from app.services import bot_crypto
 from app.services.bot_auth import BotAuthDep, OptionalBotAuthDep, auth_required, ensure_live_allowed
 from app.services.bot_crypto import CredentialError, VaultNotConfigured
+from app.services.bot_monitor import build_bot_monitor
 from app.services.bot_runner import (
     BotConfigError,
+    BotConflictError,
     BotNotFound,
     TickOutcome,
     credentials_for,
+    find_conflicting_live_bot,
     get_runner,
 )
 from app.services.bot_store import BotStore, BotStoreError, get_store
@@ -68,6 +74,8 @@ def _mapped_errors():
         raise
     except BotNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+    except BotConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except (BotConfigError, CredentialError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except VaultNotConfigured as exc:
@@ -103,6 +111,9 @@ def _outcome_response(outcome: TickOutcome) -> BotTickResponse:
             reference_price=outcome.decision.reference_price,
             stop_loss_price=outcome.decision.stop_loss_price,
             take_profit_price=outcome.decision.take_profit_price,
+            breakeven_stop_price=outcome.decision.breakeven_stop_price,
+            breakeven_armed=outcome.decision.breakeven_armed,
+            effective_stop_price=outcome.decision.effective_stop_price,
             indicators_snapshot=outcome.decision.indicators_snapshot,
         )
     event = outcome.latest_event
@@ -154,6 +165,22 @@ def _require_wallet(mode: str, store: BotStore) -> None:
         raise HTTPException(
             status_code=400,
             detail=f"No Hyperliquid {mode} API wallet is configured. Save one with PUT /bots/wallet first.",
+        )
+
+
+def _require_no_live_conflict(mode: str | None, store: BotStore,
+                              exclude_bot_id: str | None = None) -> None:
+    """Testnet and mainnet each have exactly one BTC perpetual account: one running bot per network.
+
+    Two running bots on one network would read each other's position as an external change and
+    reconcile over each other's trades. Paper bots are independent and never conflict.
+    """
+    other = find_conflicting_live_bot(store, mode, exclude_bot_id=exclude_bot_id)
+    if other is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Bot '{other.get('name')}' is already running on {mode}. Stop it first: two "
+                    f"bots cannot share one Hyperliquid BTC perpetual account."),
         )
 
 
@@ -289,6 +316,7 @@ async def create_bot(payload: BotCreate, auth: BotAuthDep) -> BotResponse:
         store = _store()
         if payload.auto_start:
             _require_wallet(payload.mode, store)
+            _require_no_live_conflict(payload.mode, store)
         bot = store.create_bot({
             "name": payload.name,
             "strategy_id": strategy_id,
@@ -380,6 +408,7 @@ def start_bot(bot_id: str, auth: BotAuthDep,
         _require_wallet(mode, store)
         if bot.get("status") == "running":
             return _response(bot)
+        _require_no_live_conflict(mode, store, exclude_bot_id=bot_id)
         updated = store.update_bot(
             bot_id, {"status": "running", "consecutive_errors": 0, "last_error": None}) or bot
         store.add_event(bot_id, "started", f"Bot started in {mode} mode",
@@ -410,6 +439,39 @@ async def tick_bot(bot_id: str, auth: BotAuthDep) -> BotTickResponse:
         ensure_live_allowed(auth, bot.get("mode"))
         outcome = await get_runner().tick_bot(bot_id)
     return _outcome_response(outcome)
+
+
+@router.post("/{bot_id}/switch-mode", response_model=BotTickResponse)
+async def switch_bot_mode(bot_id: str, payload: BotSwitchModeRequest,
+                          auth: BotAuthDep) -> BotTickResponse:
+    """One click from testnet to mainnet (or back, or to paper).
+
+    Validates the target network's wallet, flattens any open position on the *old* network, resets
+    the daily P&L and candle bookkeeping, and — unless ``auto_start`` is off — starts the bot and
+    evaluates one candle immediately on the new network.
+    """
+    ensure_live_allowed(auth, payload.target_mode)
+    with _mapped_errors():
+        bot = _bot_or_404(bot_id)
+        # The *old* mode also has to be unlocked: switching away from mainnet still closes a real
+        # position on it.
+        ensure_live_allowed(auth, bot.get("mode"))
+        outcome = await get_runner().switch_bot_mode(
+            bot_id, payload.target_mode,
+            close_position=payload.close_position,
+            auto_start=payload.auto_start,
+        )
+    return _outcome_response(outcome)
+
+
+@router.get("/{bot_id}/monitor", response_model=BotMonitorResponse)
+async def monitor_bot(bot_id: str, auth: BotAuthDep) -> BotMonitorResponse:
+    """Execution health, strategy parity, live rule progress and performance of one bot."""
+    with _mapped_errors():
+        store = _store()
+        bot = _bot_or_404(bot_id, store)
+        ensure_live_allowed(auth, bot.get("mode"))
+        return await asyncio.to_thread(build_bot_monitor, bot, store)
 
 
 @router.post("/{bot_id}/flatten", response_model=BotTickResponse)

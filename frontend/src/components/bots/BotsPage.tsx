@@ -1,12 +1,13 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
+import { Segmented } from "@/components/ui/segmented";
 import { ApiError, api, botApi } from "@/lib/api";
-import type { BotRecord, BotStatusProbe, WalletsResponse } from "@/lib/bot-types";
-import { errorMessage } from "@/lib/format";
+import type { BotMonitorResponse, BotRecord, BotStatusProbe, WalletsResponse } from "@/lib/bot-types";
+import { cn, errorMessage, formatPct, formatPrice, formatSignedUsd, formatUsd } from "@/lib/format";
 import { cachedStrategies } from "@/lib/store";
 import type { Strategy } from "@/lib/types";
 import { BotCard } from "./BotCard";
@@ -14,6 +15,11 @@ import { CreateBotPanel } from "./CreateBotPanel";
 import { WalletPanel } from "./WalletPanel";
 
 const TOKEN_STORAGE_KEY = "btc-backtester.bot-token";
+/** Matches the backend poll interval, so the dashboard never shows a stale candle for long. */
+const REFRESH_MS = 15_000;
+
+type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
+type PanelKey = "deploy" | "wallets";
 
 function readStoredToken(): string {
   if (typeof window === "undefined") return "";
@@ -40,6 +46,29 @@ async function loadBotSnapshot(activeToken: string, signal?: AbortSignal) {
   return { probe, stratList, bots, wallets };
 }
 
+function SummaryCard({
+  title,
+  children,
+  tone = "neutral",
+}: {
+  title: string;
+  children: React.ReactNode;
+  tone?: "neutral" | "up" | "warn" | "down";
+}) {
+  const ring = {
+    neutral: "border-line bg-panel",
+    up: "border-up/25 bg-up/[0.05]",
+    warn: "border-warn/30 bg-warn/[0.06]",
+    down: "border-down/30 bg-down/[0.06]",
+  }[tone];
+  return (
+    <div className={cn("rounded-xl border px-3.5 py-3", ring)}>
+      <p className="text-[11px] uppercase tracking-wide text-faint">{title}</p>
+      <div className="mt-1.5">{children}</div>
+    </div>
+  );
+}
+
 export function BotsPage({ initialStrategyId }: { initialStrategyId: string | null }) {
   const [token, setToken] = useState<string>(() => readStoredToken());
   const [tokenDraft, setTokenDraft] = useState<string>("");
@@ -54,6 +83,16 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const [confirmKillAll, setConfirmKillAll] = useState(false);
   const [killingAll, setKillingAll] = useState(false);
 
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [monitors, setMonitors] = useState<Record<string, BotMonitorResponse | null>>({});
+  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
+  const [openPanel, setOpenPanel] = useState<PanelKey | null>(initialStrategyId ? "deploy" : null);
+  const panelDecided = useRef(Boolean(initialStrategyId));
+
+  const handleMonitor = useCallback((botId: string, monitor: BotMonitorResponse | null) => {
+    setMonitors((prev) => (prev[botId] === monitor ? prev : { ...prev, [botId]: monitor }));
+  }, []);
+
   const applySnapshot = useCallback(
     (snap: { probe: BotStatusProbe; stratList: Strategy[] | null; bots: BotRecord[]; wallets: WalletsResponse | null }) => {
       setStatus(snap.probe);
@@ -62,6 +101,12 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       setWallets(snap.wallets);
       setAuthError(null);
       setError(null);
+      // With no bots yet the deploy panel is the whole point of the page; once bots exist the
+      // running fleet takes center stage instead.
+      if (!panelDecided.current) {
+        panelDecided.current = true;
+        if (snap.bots.length === 0) setOpenPanel("deploy");
+      }
     },
     [],
   );
@@ -72,6 +117,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       try {
         const snap = await loadBotSnapshot(activeToken);
         applySnapshot(snap);
+        setRefreshNonce((n) => n + 1);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthError("Invalid bot access token. Check BOT_API_SECRET on your backend.");
@@ -106,15 +152,15 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     return () => controller.abort();
   }, [token, applySnapshot]);
 
-  // Poll live bot state every 10s while at least one bot is running.
-  const hasRunning = bots.some((b) => b.status === "running");
+  // One 15s wave refreshes the fleet and every card's monitor together.
+  const hasLiveWork = bots.some((b) => b.status === "running" || b.position_side);
   useEffect(() => {
-    if (!hasRunning) return;
+    if (!hasLiveWork) return;
     const id = window.setInterval(() => {
       void refresh(token, true);
-    }, 10_000);
+    }, REFRESH_MS);
     return () => window.clearInterval(id);
-  }, [hasRunning, token, refresh]);
+  }, [hasLiveWork, token, refresh]);
 
   const unlock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,6 +194,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     setToken("");
     setBots([]);
     setWallets(null);
+    setMonitors({});
   };
 
   const handleKillAll = async () => {
@@ -159,6 +206,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       if (res.bots.length > 0) {
         const byId = new Map(res.bots.map((b) => [b.id, b]));
         setBots((prev) => prev.map((b) => byId.get(b.id) ?? b));
+        setRefreshNonce((n) => n + 1);
       } else {
         await refresh(token, true);
       }
@@ -172,6 +220,77 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const unlocked = Boolean(status && (status.authenticated || (!status.auth_required && status.insecure_local_allowed)));
   const canUseLive = Boolean(status?.authenticated);
   const serverUnconfigured = Boolean(status && !status.auth_configured && !status.insecure_local_allowed);
+
+  const counts = useMemo(
+    () => ({
+      all: bots.length,
+      mainnet: bots.filter((b) => b.mode === "mainnet").length,
+      testnet: bots.filter((b) => b.mode === "testnet").length,
+      paper: bots.filter((b) => b.mode === "paper").length,
+    }),
+    [bots],
+  );
+
+  const visibleBots = useMemo(
+    () => (networkFilter === "all" ? bots : bots.filter((b) => b.mode === networkFilter)),
+    [bots, networkFilter],
+  );
+
+  const portfolio = useMemo(() => {
+    let equity = 0;
+    let totalPnl = 0;
+    let unrealized = 0;
+    let longs = 0;
+    let shorts = 0;
+    let flat = 0;
+    let capital = 0;
+    let needAttention = 0;
+    let missedTrades = 0;
+    let reporting = 0;
+    let btcPrice: number | null = null;
+
+    for (const bot of visibleBots) {
+      const monitor = monitors[bot.id] ?? null;
+      capital += bot.capital_usd;
+      if (monitor) {
+        reporting += 1;
+        equity += monitor.performance.current_equity_usd;
+        totalPnl += monitor.performance.total_pnl_usd;
+        unrealized += monitor.performance.unrealized_pnl_usd;
+        missedTrades += monitor.parity.missed_trades.length;
+        if (monitor.health !== "healthy") needAttention += 1;
+        if (btcPrice === null && monitor.progress.btc_price) btcPrice = monitor.progress.btc_price;
+      } else {
+        equity += bot.mode === "paper" ? bot.paper_equity_usd || bot.capital_usd : bot.capital_usd;
+        totalPnl += bot.realized_pnl_usd;
+      }
+      if (bot.position_side === "long") longs += 1;
+      else if (bot.position_side === "short") shorts += 1;
+      else flat += 1;
+    }
+
+    return {
+      equity,
+      totalPnl,
+      unrealized,
+      capital,
+      longs,
+      shorts,
+      flat,
+      needAttention,
+      missedTrades,
+      reporting,
+      btcPrice,
+      roi: capital > 0 ? (totalPnl / capital) * 100 : 0,
+    };
+  }, [visibleBots, monitors]);
+
+  const mainnetReady = Boolean(wallets?.mainnet.configured && canUseLive);
+  const testnetReady = Boolean(wallets?.testnet.configured && canUseLive);
+  const monitorTone = portfolio.needAttention > 0 || portfolio.missedTrades > 0 ? "down" : "up";
+  // A bot can be flagged purely by missed trades, so floor the count at 1 rather than letting the
+  // missed-trade total stand in for a bot count.
+  const attentionCount = Math.max(portfolio.needAttention, 1);
 
   return (
     <div className="space-y-6">
@@ -281,30 +400,134 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
         </Card>
       ) : (
         <div className="space-y-6">
-          <WalletPanel
-            token={token || null}
-            wallets={wallets}
-            canConfigureLive={canUseLive}
-            onUpdated={(w) => setWallets(w)}
-          />
+          {bots.length > 0 && (
+            <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
+              <SummaryCard title="Portfolio Equity · Total P&L">
+                <p className="text-xl font-semibold tabular-nums text-fg">{formatUsd(portfolio.equity)}</p>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                  <span
+                    className={cn(
+                      "font-semibold",
+                      portfolio.totalPnl > 0 ? "text-up" : portfolio.totalPnl < 0 ? "text-down" : "text-muted",
+                    )}
+                  >
+                    {formatSignedUsd(portfolio.totalPnl)}
+                  </span>
+                  <Badge tone={portfolio.roi > 0 ? "up" : portfolio.roi < 0 ? "down" : "neutral"}>
+                    {formatPct(portfolio.roi, { digits: 2 })}
+                  </Badge>
+                  {portfolio.unrealized !== 0 && (
+                    <span className="text-faint">
+                      incl.{" "}
+                      <span className={portfolio.unrealized > 0 ? "text-up" : "text-down"}>
+                        {formatSignedUsd(portfolio.unrealized)}
+                      </span>{" "}
+                      open
+                    </span>
+                  )}
+                </div>
+              </SummaryCard>
 
-          <CreateBotPanel
-            token={token || null}
-            strategies={strategies}
-            initialStrategyId={initialStrategyId}
-            wallets={wallets}
-            canUseLive={canUseLive}
-            onCreated={(created) => setBots((prev) => [created, ...prev])}
-          />
+              <SummaryCard title="BTC Mark · Active Exposure">
+                <p className="text-xl font-semibold tabular-nums text-fg">
+                  {portfolio.btcPrice ? `$${formatPrice(portfolio.btcPrice)}` : "—"}
+                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                  <Badge tone="buy">{portfolio.longs} Long</Badge>
+                  <Badge tone="short">{portfolio.shorts} Short</Badge>
+                  <Badge tone="neutral">{portfolio.flat} Flat</Badge>
+                </div>
+              </SummaryCard>
+
+              <SummaryCard title="Execution Monitor" tone={monitorTone}>
+                <p
+                  className={cn(
+                    "text-[15px] font-semibold",
+                    monitorTone === "up" ? "text-up" : "text-down",
+                  )}
+                >
+                  {monitorTone === "up" ? (
+                    <>
+                      All Bots Synced <Icon name="check" size={13} className="inline" />
+                    </>
+                  ) : (
+                    `${attentionCount} Bot${attentionCount === 1 ? "" : "s"} Need Attention`
+                  )}
+                </p>
+                <p className="mt-1 text-[11px] tabular-nums text-muted">
+                  {portfolio.missedTrades === 0 ? "0 missed trades" : `${portfolio.missedTrades} missed trades`}
+                  <span className="text-faint">
+                    {" "}
+                    · {portfolio.reporting}/{visibleBots.length} reporting
+                  </span>
+                </p>
+              </SummaryCard>
+
+              <SummaryCard title="Network Filter · Deploy">
+                <Segmented
+                  label="Filter bots by network"
+                  value={networkFilter}
+                  onChange={setNetworkFilter}
+                  options={[
+                    { value: "all", label: `All (${counts.all})` },
+                    { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
+                    { value: "testnet", label: `Testnet (${counts.testnet})` },
+                    { value: "paper", label: `Paper (${counts.paper})` },
+                  ]}
+                  className="flex-wrap"
+                />
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant={openPanel === "deploy" ? "primary" : "secondary"}
+                    icon="plus"
+                    onClick={() => setOpenPanel(openPanel === "deploy" ? null : "deploy")}
+                  >
+                    Deploy Bot
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={openPanel === "wallets" ? "primary" : "ghost"}
+                    icon="shield"
+                    onClick={() => setOpenPanel(openPanel === "wallets" ? null : "wallets")}
+                  >
+                    API Wallets
+                  </Button>
+                </div>
+              </SummaryCard>
+            </div>
+          )}
+
+          {(openPanel === "wallets" || bots.length === 0) && (
+            <WalletPanel
+              token={token || null}
+              wallets={wallets}
+              canConfigureLive={canUseLive}
+              onUpdated={(w) => setWallets(w)}
+            />
+          )}
+
+          {(openPanel === "deploy" || bots.length === 0) && (
+            <CreateBotPanel
+              token={token || null}
+              strategies={strategies}
+              initialStrategyId={initialStrategyId}
+              wallets={wallets}
+              canUseLive={canUseLive}
+              onCreated={(created) => {
+                setBots((prev) => [created, ...prev]);
+                setOpenPanel(null);
+              }}
+            />
+          )}
 
           <section className="space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-muted">
-                Active &amp; saved bots ({bots.length})
+                Active &amp; saved bots ({visibleBots.length}
+                {networkFilter !== "all" ? ` of ${bots.length}` : ""})
               </h2>
-              {hasRunning && (
-                <span className="text-xs text-faint">Auto-refreshing every 10s</span>
-              )}
+              {hasLiveWork && <span className="text-xs text-faint">Auto-refreshing every 15s</span>}
             </div>
 
             {bots.length === 0 ? (
@@ -312,17 +535,25 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 No trading bots yet. Pick a strategy above and click <strong>Create &amp; Start Bot</strong> to launch
                 your first Paper or Hyperliquid bot.
               </div>
+            ) : visibleBots.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-faint">
+                No {networkFilter} bots. Clear the filter to see all {bots.length}.
+              </div>
             ) : (
               <div className="grid gap-4 xl:grid-cols-2">
-                {bots.map((bot) => (
+                {visibleBots.map((bot) => (
                   <BotCard
                     key={bot.id}
                     bot={bot}
                     token={token || null}
+                    refreshNonce={refreshNonce}
+                    mainnetReady={mainnetReady}
+                    testnetReady={testnetReady}
                     onChanged={(updated) =>
                       setBots((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
                     }
                     onDeleted={(id) => setBots((prev) => prev.filter((item) => item.id !== id))}
+                    onMonitor={handleMonitor}
                   />
                 ))}
               </div>

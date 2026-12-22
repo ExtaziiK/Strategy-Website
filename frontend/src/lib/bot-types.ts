@@ -128,7 +128,17 @@ export interface SignalSummary {
   reference_price: number;
   stop_loss_price: number | null;
   take_profit_price: number | null;
+  breakeven_stop_price?: number | null;
+  breakeven_armed?: boolean;
+  effective_stop_price?: number | null;
   indicators_snapshot: Record<string, number>;
+}
+
+export interface BotSwitchModePayload {
+  target_mode: BotMode;
+  confirm_mainnet: boolean;
+  close_position: boolean;
+  auto_start: boolean;
 }
 
 export interface BotTickResponse {
@@ -141,4 +151,136 @@ export interface BotTickResponse {
 export interface KillAllResponse {
   stopped: number;
   bots: BotRecord[];
+}
+
+// ── Execution monitor (GET /bots/{id}/monitor) ───────────────────────────────
+// Mirrors backend `BotMonitorResponse` field for field.
+
+export type MonitorHealth = "healthy" | "warning" | "critical";
+export type AlertSeverity = "info" | "warning" | "critical";
+export type RuleSection = "buy" | "sell" | "filter" | "short" | "cover" | "short_filter";
+export type RuleUnit = "price" | "pct" | "number";
+
+export interface MonitorAlert {
+  severity: AlertSeverity;
+  code: string;
+  title: string;
+  detail: string;
+  timestamp: string | null;
+}
+
+export interface ExecutionHealth {
+  runner_alive: boolean;
+  heartbeat_age_sec: number | null;
+  poll_interval_sec: number;
+  last_candle_ms: number | null;
+  latest_closed_candle_ms: number | null;
+  next_candle_close_ms: number | null;
+  candle_lag_count: number;
+  missed_candles_logged: number;
+  error_events_24h: number;
+  warning_events_24h: number;
+  reconciliations_count: number;
+  consecutive_errors: number;
+  native_sl_synced_price: number | null;
+}
+
+export interface MissedTradeRecord {
+  timestamp: string;
+  action: "open" | "close";
+  side: "long" | "short";
+  expected_price: number;
+  reason: string | null;
+}
+
+export interface StrategyParity {
+  window_start_ms: number | null;
+  window_candles: number;
+  expected_side: "long" | "short" | null;
+  expected_entry_price: number | null;
+  actual_side: "long" | "short" | null;
+  actual_entry_price: number | null;
+  expected_trades: number;
+  executed_orders: number;
+  matched_orders: number;
+  missed_trades: MissedTradeRecord[];
+  avg_slippage_bps: number | null;
+  in_sync: boolean;
+  detail: string | null;
+}
+
+export interface RuleProgressItem {
+  section: RuleSection;
+  label: string;
+  lhs_value: number | null;
+  rhs_value: number | null;
+  distance_pct: number | null;
+  unit: RuleUnit;
+  met: boolean;
+}
+
+export interface ProtectionLevels {
+  entry_price: number | null;
+  current_price: number | null;
+  watermark: number | null;
+  stop_loss_price: number | null;
+  take_profit_price: number | null;
+  trailing_stop_price: number | null;
+  liquidation_price: number | null;
+  breakeven_trigger_price: number | null;
+  breakeven_lock_price: number | null;
+  breakeven_armed: boolean;
+  breakeven_progress_pct: number | null;
+  effective_stop_price: number | null;
+  native_sl_synced_price: number | null;
+}
+
+export interface StrategyProgress {
+  btc_price: number | null;
+  position_side: "long" | "short" | null;
+  entry_price: number | null;
+  watermark: number | null;
+  unrealized_pnl_usd: number;
+  unrealized_pnl_pct: number;
+  cooldown_remaining_candles: number;
+  cooldown_total_candles: number;
+  rules: RuleProgressItem[];
+  protection: ProtectionLevels;
+}
+
+export interface MonitorEquityPoint {
+  timestamp: string;
+  equity: number;
+}
+
+export interface BotPerformance {
+  capital_usd: number;
+  current_equity_usd: number;
+  realized_pnl_usd: number;
+  unrealized_pnl_usd: number;
+  total_pnl_usd: number;
+  roi_pct: number;
+  total_orders: number;
+  closed_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  win_rate: number;
+  profit_factor: number | null;
+  total_fees_usd: number;
+  max_drawdown_pct: number;
+  avg_slippage_bps: number | null;
+  equity_curve: MonitorEquityPoint[];
+}
+
+export interface BotMonitorResponse {
+  bot_id: string;
+  mode: string;
+  status: string;
+  checked_at: string;
+  health: MonitorHealth;
+  alerts: MonitorAlert[];
+  execution: ExecutionHealth;
+  parity: StrategyParity;
+  progress: StrategyProgress;
+  performance: BotPerformance;
 }

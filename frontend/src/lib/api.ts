@@ -2,9 +2,11 @@ import type {
   AccountSnapshot,
   BotCreatePayload,
   BotEvent,
+  BotMonitorResponse,
   BotOrder,
   BotRecord,
   BotStatusProbe,
+  BotSwitchModePayload,
   BotTickResponse,
   HyperliquidNetwork,
   KillAllResponse,
@@ -135,8 +137,16 @@ export const botApi = {
     request<BotRecord>(botPath(id, "/start"), { method: "POST", body: { confirm_mainnet: confirmMainnet }, botToken }),
   stopBot: (botToken: string | null, id: string, closePosition = false) =>
     request<BotRecord>(botPath(id, "/stop"), { method: "POST", body: { close_position: closePosition }, botToken }),
+  updateBot: (botToken: string | null, id: string, patch: Record<string, unknown>) =>
+    request<BotRecord>(botPath(id), { method: "PATCH", body: patch, botToken }),
   tickBot: (botToken: string | null, id: string) =>
     request<BotTickResponse>(botPath(id, "/tick"), { method: "POST", botToken, timeoutMs: 60_000 }),
+  /** One click testnet <-> mainnet: flattens, switches, resets daily stats, restarts and syncs. */
+  switchBotMode: (botToken: string | null, id: string, payload: BotSwitchModePayload) =>
+    request<BotTickResponse>(botPath(id, "/switch-mode"), { method: "POST", body: payload, botToken, timeoutMs: 60_000 }),
+  /** Read-only health/parity/progress snapshot — safe to poll from the dashboard. */
+  getBotMonitor: (botToken: string | null, id: string, signal?: AbortSignal) =>
+    request<BotMonitorResponse>(botPath(id, "/monitor"), { botToken, signal, timeoutMs: 45_000 }),
   flattenBot: (botToken: string | null, id: string) =>
     request<BotTickResponse>(botPath(id, "/flatten"), { method: "POST", botToken, timeoutMs: 30_000 }),
   deleteBot: (botToken: string | null, id: string, force = false) =>

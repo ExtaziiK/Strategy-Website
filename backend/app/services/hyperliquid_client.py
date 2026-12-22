@@ -248,6 +248,16 @@ class ExecutionBroker:
     ) -> OrderExecutionResult:
         raise NotImplementedError
 
+    def sync_stop_loss(
+        self, side: Side, size_btc: float, trigger_px: float, tp_price: float | None = None,
+    ) -> list[str]:
+        """Move the venue-side stop loss of an open position to ``trigger_px``.
+
+        A simulated broker has no resting orders to move (the runner re-checks every level on each
+        tick anyway), so the default is a no-op. Returns non-fatal warnings.
+        """
+        return []
+
 
 # ── Paper broker ─────────────────────────────────────────────────────────────
 
@@ -590,6 +600,25 @@ class HyperliquidBroker(ExecutionBroker):
                 warnings.append(f"Could not cancel order {order['oid']}: {self._safe(exc)}")
         return warnings
 
+    def sync_stop_loss(
+        self, side: Side, size_btc: float, trigger_px: float, tp_price: float | None = None,
+    ) -> list[str]:
+        """Ratchet the native reduce-only stop loss of an open position to ``trigger_px``.
+
+        Hyperliquid has no "amend trigger" call, so the resting BTC triggers are cancelled and
+        re-placed. ``tp_price`` is re-placed alongside it, because cancelling clears the take
+        profit too and a tightened stop must never cost the position its native TP.
+        """
+        warnings = self.cancel_btc_triggers()
+        for level, kind in ((trigger_px, "sl"), (tp_price, "tp")):
+            if not level:
+                continue
+            warning = self._place_trigger(side, size_btc, level, kind)
+            if warning:
+                log.warning("Bot SL sync warning (%s): %s", self.network, warning)
+                warnings.append(warning)
+        return warnings
+
     # -- orders -----------------------------------------------------------
     def open_position(
         self,
@@ -631,6 +660,9 @@ class HyperliquidBroker(ExecutionBroker):
 
         warnings: list[str] = []
         if self.sync_native_sl_tp:
+            # Clear anything a previous position left resting first: an orphaned reduce-only
+            # trigger would otherwise sit under the brand new position and could close it.
+            warnings.extend(self.cancel_btc_triggers())
             # Exchange-side protection, so a stop still fires if this process dies. Failures are
             # warnings: the entry is filled and must be recorded either way.
             for level, kind in ((effective_sl, "sl"), (effective_tp, "tp")):

@@ -96,6 +96,25 @@ class BotStopRequest(BaseModel):
     close_position: bool = False
 
 
+class BotSwitchModeRequest(BaseModel):
+    """One-click testnet <-> mainnet (or paper) switch.
+
+    ``confirm_mainnet`` is re-checked here, not only at creation: moving a working testnet bot onto
+    mainnet is the single most expensive click in the product.
+    """
+
+    target_mode: BotMode
+    confirm_mainnet: bool = False
+    close_position: bool = True
+    auto_start: bool = True
+
+    @model_validator(mode="after")
+    def _require_mainnet_confirmation(self):
+        if self.target_mode == "mainnet" and not self.confirm_mainnet:
+            raise ValueError(MAINNET_CONFIRMATION_DETAIL)
+        return self
+
+
 class WalletSaveRequest(BaseModel):
     """An API **agent** wallet (trade-only, cannot withdraw)."""
 
@@ -219,6 +238,9 @@ class SignalResponse(BaseModel):
     reference_price: float
     stop_loss_price: Optional[float] = None
     take_profit_price: Optional[float] = None
+    breakeven_stop_price: Optional[float] = None
+    breakeven_armed: bool = False
+    effective_stop_price: Optional[float] = None
     indicators_snapshot: dict[str, float] = {}
 
 
@@ -246,3 +268,143 @@ class BotStatusResponse(BaseModel):
 class KillAllResponse(BaseModel):
     stopped: int
     bots: list[BotResponse] = []
+
+
+# ── Execution monitor ────────────────────────────────────────────────────────
+#
+# One read-only snapshot answering "is this bot actually doing what the backtest said it would?".
+# Everything is derived from the bot row, its orders/events and a shadow backtest — nothing here
+# writes, so it is safe to poll from a dashboard.
+
+class MonitorAlert(BaseModel):
+    severity: Literal["info", "warning", "critical"]
+    code: str
+    title: str
+    detail: str
+    timestamp: Optional[str] = None
+
+
+class ExecutionHealth(BaseModel):
+    """Is the runner actually running this bot, on time, without errors?"""
+
+    runner_alive: bool = False
+    heartbeat_age_sec: Optional[int] = None
+    poll_interval_sec: int = 15
+    last_candle_ms: Optional[int] = None
+    latest_closed_candle_ms: Optional[int] = None
+    next_candle_close_ms: Optional[int] = None
+    candle_lag_count: int = 0
+    missed_candles_logged: int = 0
+    error_events_24h: int = 0
+    warning_events_24h: int = 0
+    reconciliations_count: int = 0
+    consecutive_errors: int = 0
+    native_sl_synced_price: Optional[float] = None
+
+
+class MissedTradeRecord(BaseModel):
+    """A shadow-backtest entry or exit with no matching executed order."""
+
+    timestamp: str
+    action: Literal["open", "close"]
+    side: Literal["long", "short"]
+    expected_price: float
+    reason: Optional[str] = None
+
+
+class StrategyParity(BaseModel):
+    """The bot's real orders against a shadow backtest of the very same window."""
+
+    window_start_ms: Optional[int] = None
+    window_candles: int = 0
+    expected_side: Optional[Literal["long", "short"]] = None
+    expected_entry_price: Optional[float] = None
+    actual_side: Optional[Literal["long", "short"]] = None
+    actual_entry_price: Optional[float] = None
+    expected_trades: int = 0
+    executed_orders: int = 0
+    matched_orders: int = 0
+    missed_trades: list[MissedTradeRecord] = []
+    avg_slippage_bps: Optional[float] = None
+    in_sync: bool = True
+    detail: Optional[str] = None
+
+
+class RuleProgressItem(BaseModel):
+    """How close one rule is to firing, measured against the live price."""
+
+    section: Literal["buy", "sell", "filter", "short", "cover", "short_filter"]
+    label: str
+    lhs_value: Optional[float] = None
+    rhs_value: Optional[float] = None
+    distance_pct: Optional[float] = None
+    unit: Literal["price", "pct", "number"] = "number"
+    met: bool = False
+
+
+class ProtectionLevels(BaseModel):
+    """Every level that can close the open position, and how near each one is."""
+
+    entry_price: Optional[float] = None
+    current_price: Optional[float] = None
+    watermark: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    take_profit_price: Optional[float] = None
+    trailing_stop_price: Optional[float] = None
+    liquidation_price: Optional[float] = None
+    breakeven_trigger_price: Optional[float] = None
+    breakeven_lock_price: Optional[float] = None
+    breakeven_armed: bool = False
+    breakeven_progress_pct: Optional[float] = None
+    effective_stop_price: Optional[float] = None
+    native_sl_synced_price: Optional[float] = None
+
+
+class StrategyProgress(BaseModel):
+    btc_price: Optional[float] = None
+    position_side: Optional[Literal["long", "short"]] = None
+    entry_price: Optional[float] = None
+    watermark: Optional[float] = None
+    unrealized_pnl_usd: float = 0.0
+    unrealized_pnl_pct: float = 0.0
+    cooldown_remaining_candles: int = 0
+    cooldown_total_candles: int = 0
+    rules: list[RuleProgressItem] = []
+    protection: ProtectionLevels = ProtectionLevels()
+
+
+class MonitorEquityPoint(BaseModel):
+    timestamp: str
+    equity: float
+
+
+class BotPerformance(BaseModel):
+    capital_usd: float = 0.0
+    current_equity_usd: float = 0.0
+    realized_pnl_usd: float = 0.0
+    unrealized_pnl_usd: float = 0.0
+    total_pnl_usd: float = 0.0
+    roi_pct: float = 0.0
+    total_orders: int = 0
+    closed_trades: int = 0
+    winning_trades: int = 0
+    losing_trades: int = 0
+    win_rate: float = 0.0
+    profit_factor: Optional[float] = None
+    total_fees_usd: float = 0.0
+    max_drawdown_pct: float = 0.0
+    avg_slippage_bps: Optional[float] = None
+    equity_curve: list[MonitorEquityPoint] = []
+
+
+class BotMonitorResponse(BaseModel):
+    bot_id: str
+    mode: str
+    status: str
+    checked_at: str
+    health: Literal["healthy", "warning", "critical"] = "healthy"
+    alerts: list[MonitorAlert] = []
+    execution: ExecutionHealth = ExecutionHealth()
+    parity: StrategyParity = StrategyParity()
+    progress: StrategyProgress = StrategyProgress()
+    performance: BotPerformance = BotPerformance()

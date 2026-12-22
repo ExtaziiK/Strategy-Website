@@ -6,6 +6,7 @@ blocks the HTTP clients outright.
 """
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -14,7 +15,14 @@ from fastapi.testclient import TestClient
 from app.config import settings
 from app.main import app
 from app.models import StrategyConfigInput
-from app.services import bot_crypto, bot_runner, bot_store, hyperliquid_client, live_signals
+from app.services import (
+    bot_crypto,
+    bot_monitor,
+    bot_runner,
+    bot_store,
+    hyperliquid_client,
+    live_signals,
+)
 from app.services.backtester import run_backtest
 from app.services.bot_store import BotStore
 from app.services.data_fetcher import MarketDataError
@@ -24,6 +32,7 @@ from app.services.hyperliquid_client import (
     PaperBroker,
     PositionSnapshot,
 )
+from app.services.indicators import compute_indicators
 from app.services.live_signals import WARMUP_BUFFER, WARMUP_MULTIPLIER, evaluate_live_signal
 from app.tests.conftest import FakeSupabase, _patch_db
 
@@ -77,6 +86,21 @@ def config(**overrides) -> StrategyConfigInput:
 def rule(indicator="price", comparator="<", value=100.0, delta_pct=0.0, **params):
     return {"indicator": indicator, "comparator": comparator, "value": value,
             "params": params, "delta_pct": delta_pct}
+
+
+def recent_candles(closes, freq="8h"):
+    """Candle series whose last bar is the one that *just* closed in real wall-clock time.
+
+    The execution monitor compares stored timestamps (``created_at``, order rows) against candle
+    opens, so its tests need candles that live on the same clock the store writes with.
+    """
+    step = pd.Timedelta(freq)
+    last_open = pd.Timestamp.now(tz="UTC").floor(step) - step
+    return candles(closes, start=(last_open - step * (len(closes) - 1)).isoformat(), freq=freq)
+
+
+def iso_ms(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
 
 
 def last_ms(df) -> int:
@@ -465,6 +489,64 @@ def test_watermark_only_advances_with_observed_prices():
     decision = evaluate_live_signal(df, cfg, "long", 100.0, 140.0, last_ms(df),
                                     live_price=130.0, now_ms=last_ms(df) + HOUR_MS)
     assert decision.updated_watermark == pytest.approx(140.0)  # never walks backwards
+
+
+def test_watermark_catches_up_on_post_entry_closed_candles():
+    """A spike the 15 s price poll never saw still arms the profit lock, once it is a closed bar."""
+    df = candles([100.0] * 302)
+    df.loc[299, "high"] = 150.0   # the entry candle's own wick: half of it printed pre-fill
+    df.loc[300, "high"] = 112.0   # a +12% spike while this process was offline
+    cfg = config(buy_rules=[rule(value=1.0)], breakeven_trigger_pct=5.0, breakeven_offset_pct=2.0)
+    now_ms = candle_ms(df, 301) + HOUR_MS          # candles 0..301 are all closed
+    last_closed = candle_ms(df, 301)
+
+    caught_up = evaluate_live_signal(df, cfg, "long", 100.0, 100.0, last_closed, live_price=103.0,
+                                     now_ms=now_ms, entry_time_ms=candle_ms(df, 299))
+    assert caught_up.action == "hold"
+    assert caught_up.updated_watermark == pytest.approx(112.0)   # never 150: that is the entry bar
+    assert caught_up.breakeven_armed is True
+    assert caught_up.breakeven_stop_price == pytest.approx(102.0)
+    assert caught_up.effective_stop_price == pytest.approx(102.0)
+
+    # Without an entry time the bot only knows the prices it actually polled, and stays unarmed.
+    blind = evaluate_live_signal(df, cfg, "long", 100.0, 100.0, last_closed, live_price=103.0,
+                                 now_ms=now_ms)
+    assert blind.updated_watermark == pytest.approx(103.0)
+    assert blind.breakeven_armed is False and blind.breakeven_stop_price is None
+
+    # An entry on the *latest* closed candle has no post-entry candle at all, so the 150 wick of
+    # candle 299 — and every other historical wick — is still never used.
+    fresh = evaluate_live_signal(df, cfg, "long", 100.0, 100.0, last_closed, live_price=103.0,
+                                 now_ms=now_ms, entry_time_ms=last_closed)
+    assert fresh.updated_watermark == pytest.approx(103.0)
+    assert fresh.breakeven_armed is False
+
+
+def test_a_filtered_out_crossing_is_spent_not_left_armed():
+    """``backtester.try_entry`` *syncs* a gated-out side; the live state machine must match.
+
+    SMA(10) crosses above 150 on candle 301, but the entry's own ``price < 300`` rule and the
+    filter both reject that candle. One candle later the price has come back down and everything
+    except the crossing itself agrees — a crossing left armed would fire a trade the backtest
+    never took.
+    """
+    df = candles([100.0] * 300 + [400.0, 400.0, 100.0])
+    cfg = config(
+        buy_rules=[rule("sma", "crosses_above", 150.0, period=10), rule(value=300.0)],
+        filters=[rule(value=120.0)],
+    )
+    snapshot = evaluate_live_signal(df, cfg, None, None, None, None,
+                                    now_ms=candle_ms(df, 301) + HOUR_MS)
+    assert snapshot.action == "hold" and snapshot.reason == "no_signal"
+    assert snapshot.indicators_snapshot["sma_10"] == pytest.approx(160.0)
+
+    later = evaluate_live_signal(df, cfg, None, None, None, None,
+                                 now_ms=candle_ms(df, 302) + HOUR_MS)
+    assert later.action == "hold" and later.reason == "no_signal"
+
+    # The backtester, over exactly the same candles, also takes nothing.
+    warmed = compute_indicators(df.copy(), list(cfg.buy_rules) + list(cfg.filters))
+    assert run_backtest(warmed, cfg).result.total_trades == 0
 
 
 def test_indicator_snapshot_and_warmup():
@@ -1432,6 +1514,62 @@ def test_runner_enforces_cooldown_after_stop_and_reconcile(
     assert store.get_bot(live_id)["position_side"] == "long"
 
 
+def test_a_network_switch_does_not_carry_the_cooldown_into_the_new_network(
+        api, monkeypatch, store, fake_candles):
+    """Flattening a testnet position must not hold mainnet in cooldown on its very first tick.
+
+    Each network keeps its own trade history, so the close that a switch performs on the old one is
+    not an exit mainnet should count from — on an 8H bot with a 6-candle cooldown it would otherwise
+    block entries for the first two days.
+    """
+    info, exchange = FakeInfo(), FakeExchange()
+    info.position = {"szi": "0.02"}
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    for field, value in (("hyperliquid_testnet_account_address", TEST_ACCOUNT),
+                         ("hyperliquid_testnet_api_private_key", TEST_KEY),
+                         ("hyperliquid_account_address", TEST_ACCOUNT),
+                         ("hyperliquid_api_private_key", TEST_KEY)):
+        monkeypatch.setattr(settings, field, value)
+
+    # The fake venue keeps reporting the testnet position until it is actually closed.
+    real_close = exchange.market_close
+
+    def closing(*args, **kwargs):
+        info.position = None
+        return real_close(*args, **kwargs)
+
+    exchange.market_close = closing
+
+    df = candles(COOLDOWN_CLOSES, freq="8h")
+    fake_candles["df"] = df
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "switch-cooldown", "mode": "testnet", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(timeframe="8h", buy_rules=[rule(value=100.0)],
+                                  cooldown_candles=6).model_dump(),
+    }).json()["id"]
+    store.update_bot(bot_id, {"status": "running", "position_side": "long",
+                              "position_size_btc": 0.02, "entry_price": 49_000.0})
+
+    switched = bot_runner.switch_bot_mode_sync(
+        bot_id, target_mode="mainnet", close_position=True, auto_start=True, store=store,
+        now_ms=candle_ms(df, 304) + 8 * HOUR_MS)
+
+    # The testnet position was flattened, and that close *is* stamped with an exit candle...
+    closed = next(e for e in store.list_events(bot_id) if e["kind"] == "position_closed")
+    assert closed["data"]["reason"] == "mode_switch"
+    assert closed["data"]["exit_candle_ms"] is not None
+    # ...but the switch ends the scan, so mainnet sees no exit of its own to count from.
+    assert bot_runner._last_exit_candle_ms(store, bot_id, "8h") is None
+
+    # Mainnet therefore takes the very next signal, instead of sitting out six 8H candles.
+    assert switched.bot["mode"] == "mainnet" and switched.bot["status"] == "running"
+    assert switched.decision is not None, switched.events
+    assert switched.decision.action == "open_long" and switched.decision.reason == "buy_rule"
+    assert store.get_bot(bot_id)["position_side"] == "long"
+
+
 def test_runner_arms_the_profit_lock_then_closes_a_long_on_the_pullback(
         api, store, fake_price, fake_candles):
     """Tick 1 only advances the watermark; the tick that dips to the locked level closes."""
@@ -1523,6 +1661,463 @@ def test_runner_arms_the_profit_lock_then_closes_a_short_on_the_bounce(
     assert reopened.decision.action == "open_short" and reopened.decision.reason == "short_rule"
 
 
+def test_runner_arms_the_profit_lock_from_a_candle_it_never_polled(
+        api, store, fake_price, fake_candles):
+    """A VPS reboot through the spike still arms the lock: the entry time comes from the events.
+
+    Candles 301 and 302 both wick to 96 (+6.7% on a 90 entry) while this process is away. When it
+    comes back, the closed candles that printed *after* the entry candle advance the watermark past
+    the +5% trigger, so the +2% profit lock is armed exactly as the backtest would have it.
+    """
+    # Candle 300 is the one forming right now, so the stored entry event lands inside it and
+    # candles 301 / 302 are genuinely post-entry.
+    base = pd.Timestamp.now(tz="UTC").floor("1h")
+    df = candles([200.0] * 299 + [90.0] * 4,
+                 start=(base - pd.Timedelta(hours=300)).isoformat(), freq="1h")
+    df.loc[301, "high"] = 96.0
+    df.loc[302, "high"] = 96.0
+    fake_candles["df"] = df
+    base_ms = candle_ms(df, 300)
+
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "offline-spike", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=100.0)], breakeven_trigger_pct=5.0,
+                                  breakeven_offset_pct=2.0).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=base_ms + 30_000)
+    assert opened.decision.action == "open_long"
+    assert store.get_bot(bot_id)["entry_price"] == pytest.approx(90.0)
+    assert store.get_bot(bot_id)["watermark"] == pytest.approx(90.0)
+
+    # Three hours of downtime later, the price poll itself never saw anything above 92.
+    fake_price["price"] = 92.0
+    recovered = bot_runner.tick_bot_sync(bot_id, store, now_ms=base_ms + 3 * HOUR_MS)
+    assert recovered.decision.action == "hold"
+    assert recovered.decision.updated_watermark == pytest.approx(96.0)
+    assert recovered.decision.breakeven_armed is True
+    assert recovered.decision.breakeven_stop_price == pytest.approx(91.8)
+    assert store.get_bot(bot_id)["watermark"] == pytest.approx(96.0)
+
+    # ...and the armed level is honoured on the very next poll.
+    fake_price["price"] = 91.5
+    locked = bot_runner.tick_bot_sync(bot_id, store, now_ms=base_ms + 3 * HOUR_MS + 15_000)
+    assert locked.decision.action == "close_long" and locked.decision.reason == "breakeven_stop"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+
+def test_live_profit_lock_ratchets_the_native_stop_exactly_once(
+        api, monkeypatch, store, fake_candles):
+    """The armed +2% lock is mirrored onto Hyperliquid once, then left alone by every later poll."""
+    info, exchange = FakeInfo(), FakeExchange()
+    info.position = {"szi": "0.02"}                  # the venue agrees: long 0.02 BTC @ 50,000
+    info.all_mids = lambda: {"BTC": "51500.0"}       # above the locked level, so nothing exits yet
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    df = candles([100.0] * 320, freq="8h")           # flat: no rule can fire, only the lock acts
+    fake_candles["df"] = df
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "profit-lock-live", "mode": "testnet", "capital_usd": 1000.0, "leverage": 2.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": flagship_config(PROFIT_LOCK_FLAGSHIPS["8h"]).model_dump(),
+    }).json()["id"]
+    # +5% of watermark on a 50,000 entry arms the profit lock at +2% (51,000).
+    store.update_bot(bot_id, {"status": "running", "position_side": "long",
+                              "position_size_btc": 0.02, "entry_price": 50_000.0,
+                              "watermark": 52_500.0})
+
+    now_ms = candle_ms(df, 319) + 8 * HOUR_MS
+    first = bot_runner.tick_bot_sync(bot_id, store, now_ms=now_ms)
+    assert first.decision.action == "hold"
+    assert first.decision.breakeven_armed is True
+    assert first.decision.breakeven_stop_price == pytest.approx(51_000.0)
+    assert first.decision.effective_stop_price == pytest.approx(51_000.0)
+
+    # One native reduce-only SL trigger at the locked level, after clearing the stale ones.
+    assert ("cancel", "BTC", 77) in exchange.calls
+    triggers = [c for c in exchange.calls if c[0] == "order"]
+    assert len(triggers) == 1
+    _, name, is_buy, size, limit_px, order_type, reduce_only = triggers[0]
+    assert (name, is_buy, reduce_only) == ("BTC", False, True)
+    assert size == pytest.approx(0.02)
+    assert limit_px == pytest.approx(51_000.0)
+    assert order_type == {"trigger": {"triggerPx": 51_000.0, "isMarket": True, "tpsl": "sl"}}
+
+    synced = [e for e in store.list_events(bot_id) if e["kind"] == "native_sl_synced"]
+    assert len(synced) == 1 and synced[0]["level"] == "info"
+    assert synced[0]["data"]["stop_loss_price"] == pytest.approx(51_000.0)
+    assert synced[0]["data"]["warnings"] == []
+
+    # 15 s later the stop is already resting where it belongs: no second API call, no second event.
+    second = bot_runner.tick_bot_sync(bot_id, store, now_ms=now_ms + 15_000)
+    assert second.decision.reason == "already_evaluated"
+    assert second.decision.breakeven_stop_price == pytest.approx(51_000.0)
+    assert len([c for c in exchange.calls if c[0] == "order"]) == 1
+    assert len([e for e in store.list_events(bot_id) if e["kind"] == "native_sl_synced"]) == 1
+    assert store.get_bot(bot_id)["position_side"] == "long"
+
+
+def test_a_rejected_native_stop_is_retried_until_it_rests(
+        api, monkeypatch, store, fake_candles):
+    """A placement the venue refuses is never booked as synced, so the next poll tries again."""
+    info, exchange = FakeInfo(), FakeExchange()
+    info.position = {"szi": "0.02"}
+    info.all_mids = lambda: {"BTC": "51500.0"}       # above the locked level, so nothing exits yet
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    # The venue throws on the first trigger placement, then accepts the next one.
+    real_order, attempts = exchange.order, {"n": 0}
+
+    def flaky_order(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("trigger rejected")
+        return real_order(*args, **kwargs)
+
+    exchange.order = flaky_order
+
+    df = candles([100.0] * 320, freq="8h")           # flat: no rule can fire, only the lock acts
+    fake_candles["df"] = df
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "sl-retry", "mode": "testnet", "capital_usd": 1000.0, "leverage": 2.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(timeframe="8h", buy_rules=[rule(value=1.0)],
+                                  breakeven_trigger_pct=5.0,
+                                  breakeven_offset_pct=2.0).model_dump(),
+    }).json()["id"]
+    # +5% of watermark on a 50,000 entry arms the profit lock at +2% (51,000).
+    store.update_bot(bot_id, {"status": "running", "position_side": "long",
+                              "position_size_btc": 0.02, "entry_price": 50_000.0,
+                              "watermark": 52_500.0})
+
+    now_ms = candle_ms(df, 319) + 8 * HOUR_MS
+
+    # -- Tick 1: the placement fails, so nothing claims the stop is resting ---
+    first = bot_runner.tick_bot_sync(bot_id, store, now_ms=now_ms)
+    assert first.decision.action == "hold"
+    assert first.decision.breakeven_armed is True
+    assert first.decision.breakeven_stop_price == pytest.approx(51_000.0)
+    assert attempts["n"] == 1
+    warned = [e for e in store.list_events(bot_id) if e["kind"] == "order_warning"]
+    assert len(warned) == 1 and warned[0]["level"] == "warning"
+    assert "Native SL order failed" in warned[0]["data"]["warnings"][0]
+    assert [e for e in store.list_events(bot_id) if e["kind"] == "native_sl_synced"] == []
+
+    # -- Tick 2: the stop still reads as loose, so the 15 s poll retries ------
+    second = bot_runner.tick_bot_sync(bot_id, store, now_ms=now_ms + 15_000)
+    assert second.decision.breakeven_stop_price == pytest.approx(51_000.0)
+    assert attempts["n"] == 2
+    synced = [e for e in store.list_events(bot_id) if e["kind"] == "native_sl_synced"]
+    assert len(synced) == 1 and synced[0]["level"] == "info"
+    assert synced[0]["data"]["stop_loss_price"] == pytest.approx(51_000.0)
+    assert synced[0]["data"]["warnings"] == []
+    trigger = [c for c in exchange.calls if c[0] == "order"][-1]
+    assert trigger[5] == {"trigger": {"triggerPx": 51_000.0, "isMarket": True, "tpsl": "sl"}}
+
+    # -- Tick 3: it is where it belongs now; no third attempt ----------------
+    bot_runner.tick_bot_sync(bot_id, store, now_ms=now_ms + 30_000)
+    assert attempts["n"] == 2
+    assert len([e for e in store.list_events(bot_id) if e["kind"] == "native_sl_synced"]) == 1
+    assert len([e for e in store.list_events(bot_id) if e["kind"] == "order_warning"]) == 1
+    assert store.get_bot(bot_id)["position_side"] == "long"
+
+
+def test_live_open_clamps_the_margin_to_the_withdrawable_balance(
+        api, monkeypatch, store, fake_candles):
+    """A few cents of fee shortfall must cost a warning, never the trade."""
+    info, exchange = FakeInfo(), FakeExchange()      # withdrawable: $1,000.00
+    exchange.open_response = fill(0.0199, 50_000.0)
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    df = candles(LONG_CLOSES)
+    fake_candles["df"] = df
+    cfg = config(buy_rules=[rule(value=100.0)]).model_dump()
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "all-in", "mode": "testnet", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_position_usd": 5000.0, "max_daily_loss_pct": None, "strategy_config": cfg,
+    }).json()["id"]
+
+    opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=last_ms(df) + HOUR_MS)
+    assert opened.decision.action == "open_long"
+    sent = next(c for c in exchange.calls if c[0] == "market_open")
+    assert sent[3] == pytest.approx(round(995.0 / 50_000, 5))   # 995, not the configured 1,000
+    clamped = next(e for e in store.list_events(bot_id) if e["kind"] == "margin_clamped")
+    assert clamped["level"] == "warning"
+    assert clamped["message"] == ("Clamped margin from $1,000.00 to $995.00 to match "
+                                  "withdrawable balance")
+    assert clamped["data"]["clamped_margin_usd"] == pytest.approx(995.0)
+
+    # A bot well inside the withdrawable balance is never touched.
+    modest = api.post("/bots/", headers=AUTH, json={
+        "name": "modest", "mode": "testnet", "capital_usd": 100.0, "leverage": 1.0,
+        "max_position_usd": 5000.0, "max_daily_loss_pct": None, "strategy_config": cfg,
+    }).json()["id"]
+    bot_runner.tick_bot_sync(modest, store, now_ms=last_ms(df) + HOUR_MS)
+    assert [e for e in store.list_events(modest) if e["kind"] == "margin_clamped"] == []
+
+    # Nor is a reversal: the snapshot it would clamp from still counts the collateral the close
+    # leg is about to release.
+    flipper = api.post("/bots/", headers=AUTH, json={
+        "name": "flipper", "mode": "testnet", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_position_usd": 5000.0, "max_daily_loss_pct": None,
+        "strategy_config": config(direction="both", buy_rules=[rule(value=100.0)],
+                                  short_rules=[rule(value=100.0)]).model_dump(),
+    }).json()["id"]
+    store.update_bot(flipper, {"position_side": "short", "position_size_btc": 0.02,
+                               "entry_price": 50_000.0})
+    info.position = {"szi": "-0.02"}
+    flipped = bot_runner.tick_bot_sync(flipper, store, now_ms=last_ms(df) + HOUR_MS)
+    assert flipped.decision.action == "flip_short_to_long"
+    assert [e for e in store.list_events(flipper) if e["kind"] == "margin_clamped"] == []
+
+
+def test_missed_closed_candles_are_logged(api, store, fake_price, fake_candles):
+    """Candles that closed while nobody was watching are recorded, with an exact count."""
+    df = candles(COOLDOWN_CLOSES)
+    fake_candles["df"] = df
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "gappy", "capital_usd": 1000.0, "max_daily_loss_pct": None,
+        # A buy rule that never fires, so only the candle bookkeeping moves.
+        "strategy_config": config(buy_rules=[rule(value=1.0)]).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert store.get_bot(bot_id)["last_candle_ms"] == candle_ms(df, 299)
+    assert [e for e in store.list_events(bot_id) if e["kind"] == "missed_candle"] == []
+
+    # Back after a reboot: candles 300 and 301 closed without ever being evaluated.
+    bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 303))
+    missed = next(e for e in store.list_events(bot_id) if e["kind"] == "missed_candle")
+    assert missed["level"] == "warning"
+    assert missed["data"] == {
+        "prev_candle_ms": candle_ms(df, 299),
+        "closed_candle_ms": candle_ms(df, 302),
+        "missed_candles": 2,
+    }
+    assert "2 closed 1h candles" in missed["message"]
+
+    # Catching up candle by candle logs nothing more.
+    bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 304))
+    assert len([e for e in store.list_events(bot_id) if e["kind"] == "missed_candle"]) == 1
+
+
+def test_reconcile_books_an_external_close_and_clears_strays(
+        api, monkeypatch, store, fake_candles):
+    """A native Hyperliquid stop that fired between ticks still lands in the ledger."""
+    info, exchange = FakeInfo(), FakeExchange()      # the venue reports flat
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    df = candles(LONG_CLOSES)
+    fake_candles["df"] = df
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "stopped-out", "mode": "testnet", "capital_usd": 1000.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=1.0)]).model_dump(),
+    }).json()["id"]
+    store.update_bot(bot_id, {"status": "running", "position_side": "long",
+                              "position_size_btc": 0.02, "entry_price": 49_000.0})
+
+    outcome = bot_runner.tick_bot_sync(bot_id, store, now_ms=last_ms(df) + HOUR_MS)
+    assert outcome.bot["position_side"] is None
+    # 0.02 BTC from 49,000 to the 50,000 mid, minus Hyperliquid's 0.035% taker fee on the exit.
+    expected = round(0.02 * 1_000.0 - 0.02 * 50_000 * 0.00035, 2)
+    assert outcome.bot["realized_pnl_usd"] == pytest.approx(expected)
+    assert outcome.bot["daily_pnl_usd"] == pytest.approx(expected)
+
+    booked = next(o for o in store.list_orders(bot_id) if o["status"] == "reconciled")
+    assert booked["action"] == "close" and booked["side"] == "long"
+    assert booked["mode"] == "testnet"
+    assert booked["size_btc"] == pytest.approx(0.02)
+    assert booked["price"] == pytest.approx(50_000.0)
+    assert booked["reason"] == "exchange_stop_or_manual"
+    assert booked["realized_pnl_usd"] == pytest.approx(expected)
+
+    # Any trigger the stop left resting behind is cancelled (and the ETH one is left alone).
+    assert ("cancel", "BTC", 77) in exchange.calls
+    assert not any(c[0] == "cancel" and c[2] == 88 for c in exchange.calls)
+
+    event = next(e for e in store.list_events(bot_id) if e["kind"] == "position_reconciled")
+    assert event["level"] == "warning"
+    assert event["data"]["was_side"] == "long"
+    assert event["data"]["was_size_btc"] == pytest.approx(0.02)
+    assert event["data"]["estimated_pnl_usd"] == pytest.approx(expected)
+    assert event["data"]["exit_candle_ms"] is not None
+
+
+def test_only_one_live_bot_may_run_per_network(api, monkeypatch):
+    """Testnet and mainnet each expose exactly one BTC perpetual account."""
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+    cfg = config().model_dump()
+
+    first = api.post("/bots/", headers=AUTH, json={
+        "name": "live-a", "mode": "testnet", "strategy_config": cfg, "auto_start": True})
+    assert first.status_code == 200 and first.json()["status"] == "running"
+
+    clash = api.post("/bots/", headers=AUTH, json={
+        "name": "live-b", "mode": "testnet", "strategy_config": cfg, "auto_start": True})
+    assert clash.status_code == 409, clash.text
+    assert "live-a" in clash.json()["detail"]
+
+    # Creating it stopped is fine; starting it is what conflicts.
+    second = api.post("/bots/", headers=AUTH, json={
+        "name": "live-b", "mode": "testnet", "strategy_config": cfg}).json()["id"]
+    blocked = api.post(f"/bots/{second}/start", headers=AUTH)
+    assert blocked.status_code == 409 and "live-a" in blocked.json()["detail"]
+
+    # Stop the first one and the slot frees up.
+    api.post(f"/bots/{first.json()['id']}/stop", headers=AUTH)
+    assert api.post(f"/bots/{second}/start", headers=AUTH).status_code == 200
+
+    # The other network has its own slot...
+    monkeypatch.setattr(settings, "hyperliquid_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_api_private_key", TEST_KEY)
+    mainnet = api.post("/bots/", headers=AUTH, json={
+        "name": "live-main", "mode": "mainnet", "strategy_config": cfg,
+        "confirm_mainnet": True, "auto_start": True})
+    assert mainnet.status_code == 200 and mainnet.json()["status"] == "running"
+
+    # ...and switching a third bot onto an occupied network is refused the same way.
+    spare = api.post("/bots/", headers=AUTH, json={
+        "name": "spare", "strategy_config": cfg}).json()["id"]
+    switched = api.post(f"/bots/{spare}/switch-mode", headers=AUTH,
+                        json={"target_mode": "testnet"})
+    assert switched.status_code == 409 and "live-b" in switched.json()["detail"]
+    # Switching it over *stopped* is fine: nothing is contended until it polls.
+    parked = api.post(f"/bots/{spare}/switch-mode", headers=AUTH,
+                      json={"target_mode": "testnet", "auto_start": False})
+    assert parked.status_code == 200
+    assert parked.json()["bot"]["mode"] == "testnet"
+    assert parked.json()["bot"]["status"] == "stopped"
+
+    # Paper bots share nothing, so any number of them may run.
+    for name in ("paper-a", "paper-b"):
+        paper = api.post("/bots/", headers=AUTH, json={
+            "name": name, "strategy_config": cfg, "auto_start": True})
+        assert paper.status_code == 200 and paper.json()["status"] == "running"
+
+
+def test_one_click_switch_between_testnet_and_mainnet(api, monkeypatch, store, fake_candles):
+    """Flatten on the old network, switch, start and evaluate on the new one — in one call."""
+    info, exchange = FakeInfo(), FakeExchange()
+    info.position = {"szi": "0.02"}
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    for field, value in (("hyperliquid_testnet_account_address", TEST_ACCOUNT),
+                         ("hyperliquid_testnet_api_private_key", TEST_KEY),
+                         ("hyperliquid_account_address", TEST_ACCOUNT),
+                         ("hyperliquid_api_private_key", TEST_KEY)):
+        monkeypatch.setattr(settings, field, value)
+
+    # The fake venue keeps reporting the position until it is actually closed.
+    real_close = exchange.market_close
+
+    def closing(*args, **kwargs):
+        info.position = None
+        return real_close(*args, **kwargs)
+
+    exchange.market_close = closing
+
+    df = candles(LONG_CLOSES)
+    fake_candles["df"] = df
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "switcher", "mode": "testnet", "capital_usd": 1000.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=1.0)]).model_dump(),
+    }).json()["id"]
+    store.update_bot(bot_id, {"status": "running", "position_side": "long",
+                              "position_size_btc": 0.02, "entry_price": 49_000.0,
+                              "daily_pnl_usd": -12.0, "last_candle_ms": 1234})
+
+    # Mainnet always needs an explicit acknowledgement.
+    unconfirmed = api.post(f"/bots/{bot_id}/switch-mode", headers=AUTH,
+                           json={"target_mode": "mainnet"})
+    assert unconfirmed.status_code == 422 and "confirm_mainnet" in unconfirmed.text
+    assert store.get_bot(bot_id)["mode"] == "testnet"
+
+    switched = api.post(f"/bots/{bot_id}/switch-mode", headers=AUTH,
+                        json={"target_mode": "mainnet", "confirm_mainnet": True})
+    assert switched.status_code == 200, switched.text
+    bot = switched.json()["bot"]
+    assert bot["mode"] == "mainnet" and bot["status"] == "running"
+    assert bot["position_side"] is None
+    assert bot["daily_pnl_usd"] == 0.0
+    # The old testnet position was flattened, on the old network and under the old mode.
+    assert ("market_close", "BTC", None, 0.005) in exchange.calls
+    flattened = next(o for o in store.list_orders(bot_id) if o["reason"] == "mode_switch")
+    assert flattened["mode"] == "testnet" and flattened["action"] == "close"
+
+    event = next(e for e in store.list_events(bot_id) if e["kind"] == "mode_switched")
+    assert event["level"] == "warning"
+    assert event["data"] == {"from_mode": "testnet", "to_mode": "mainnet",
+                             "auto_started": True, "flattened_previous": True}
+    # It evaluated a candle on mainnet straight away, from a clean candle slate.
+    assert switched.json()["signal"] is not None
+    assert store.get_bot(bot_id)["last_candle_ms"] == last_ms(df)
+
+    # Coming back the other way needs no confirmation at all.
+    back = api.post(f"/bots/{bot_id}/switch-mode", headers=AUTH, json={"target_mode": "testnet"})
+    assert back.status_code == 200, back.text
+    assert back.json()["bot"]["mode"] == "testnet"
+    assert back.json()["bot"]["status"] == "running"
+    assert [e["data"]["to_mode"] for e in store.list_events(bot_id)
+            if e["kind"] == "mode_switched"] == ["testnet", "mainnet"]
+
+
+def test_switch_mode_refuses_to_abandon_an_open_position(api, monkeypatch, store, fake_candles):
+    info, exchange = FakeInfo(), FakeExchange()
+    info.position = {"szi": "0.02"}
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "holder", "mode": "testnet", "capital_usd": 1000.0,
+        "strategy_config": config().model_dump()}).json()["id"]
+    store.update_bot(bot_id, {"position_side": "long", "position_size_btc": 0.02,
+                              "entry_price": 49_000.0})
+
+    refused = api.post(f"/bots/{bot_id}/switch-mode", headers=AUTH,
+                       json={"target_mode": "paper", "close_position": False})
+    assert refused.status_code == 409
+    assert "close_position" in refused.json()["detail"]
+    assert store.get_bot(bot_id)["mode"] == "testnet"
+
+
+def test_switch_mode_to_paper_resets_the_simulated_balance(api, store, fake_price, fake_candles):
+    fake_price["price"] = 200.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "to-paper", "capital_usd": 400.0, "max_daily_loss_pct": None,
+        "strategy_config": config().model_dump()}).json()["id"]
+    store.update_bot(bot_id, {"mode": "mainnet", "paper_equity_usd": 0.0})
+
+    switched = api.post(f"/bots/{bot_id}/switch-mode", headers=AUTH,
+                        json={"target_mode": "paper", "auto_start": False})
+    assert switched.status_code == 200, switched.text
+    bot = switched.json()["bot"]
+    assert bot["mode"] == "paper" and bot["status"] == "stopped"
+    assert bot["paper_equity_usd"] == pytest.approx(400.0)
+    assert bot["last_candle_ms"] is None
+
+
 def test_hyperliquid_trigger_price_respects_five_sig_figs(monkeypatch):
     info, exchange = FakeInfo(), FakeExchange()
     monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
@@ -1581,3 +2176,241 @@ def test_flip_persists_close_even_if_open_leg_fails(api, monkeypatch, store, fak
     assert reloaded["position_side"] is None
     assert reloaded["position_size_btc"] == 0.0
     assert reloaded["consecutive_errors"] == 1
+
+
+# ── Execution monitor ────────────────────────────────────────────────────────
+
+@pytest.fixture
+def monitor_market(monkeypatch, fake_candles, fake_price):
+    """Serve the same candles and live price to the monitor as to the runner."""
+    monkeypatch.setattr(
+        bot_monitor, "get_btc_data",
+        lambda timeframe="1h", lookback_days=365, start_date=None, end_date=None:
+            fake_candles["df"],
+    )
+    monkeypatch.setattr(bot_monitor, "get_intrabar_data", lambda *a, **k: None)
+    monkeypatch.setattr(bot_monitor, "get_btc_mid_price",
+                        lambda network="mainnet": fake_price["price"])
+    return fake_candles
+
+
+# Flat for 318 candles, then one bar that clears the trend EMA by more than the 1% entry buffer,
+# so exactly one entry exists and it is on the most recently closed candle.
+FLAGSHIP_BREAKOUT = [100.0] * 318 + [100.0, 112.0]
+
+
+def flagship_bot(api, **overrides) -> str:
+    """An 8H EMA 105/60 + Drawdown(120) + Profit-Lock bot, created through the API."""
+    payload = {
+        "name": "flagship", "capital_usd": 1000.0, "leverage": 2.0,
+        "max_position_usd": 5000.0, "max_daily_loss_pct": None,
+        "strategy_config": flagship_config(PROFIT_LOCK_FLAGSHIPS["8h"]).model_dump(),
+    }
+    payload.update(overrides)
+    created = api.post("/bots/", headers=AUTH, json=payload)
+    assert created.status_code == 200, created.text
+    return created.json()["id"]
+
+
+def test_monitor_reports_a_healthy_in_sync_flagship_bot(api, store, fake_price, monitor_market):
+    """The 8H flagship, live and behaving: every section agrees with the strategy."""
+    df = recent_candles(FLAGSHIP_BREAKOUT, freq="8h")
+    monitor_market["df"] = df
+    fake_price["price"] = 112.0
+
+    bot_id = flagship_bot(api)
+    # It has been live since two candles before the breakout, so the shadow window is meaningful.
+    store.update_bot(bot_id, {"status": "running", "created_at": iso_ms(candle_ms(df, 317))})
+
+    opened = bot_runner.tick_bot_sync(bot_id, store)
+    assert opened.decision.action == "open_long"
+    assert store.get_bot(bot_id)["entry_price"] == pytest.approx(112.0)
+
+    # +5.4%: past the +5% trigger, so the profit lock is armed at +2%.
+    fake_price["price"] = 118.0
+    armed = bot_runner.tick_bot_sync(bot_id, store)
+    assert armed.decision.action == "hold" and armed.decision.breakeven_armed is True
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    assert body["health"] == "healthy", body["alerts"]
+    assert body["alerts"] == []
+    assert body["mode"] == "paper" and body["status"] == "running"
+
+    execution = body["execution"]
+    assert execution["poll_interval_sec"] == 15
+    assert execution["candle_lag_count"] == 0
+    assert execution["missed_candles_logged"] == 0
+    assert execution["error_events_24h"] == 0
+    assert execution["consecutive_errors"] == 0
+    assert execution["last_candle_ms"] == execution["latest_closed_candle_ms"] == last_ms(df)
+    # The next close is always at least one candle past the last one that closed.
+    assert execution["next_candle_close_ms"] >= last_ms(df) + 2 * 8 * HOUR_MS
+    assert execution["heartbeat_age_sec"] is not None and execution["heartbeat_age_sec"] < 60
+
+    parity = body["parity"]
+    assert parity["window_candles"] == 3           # candles 317, 318 and the breakout
+    assert parity["expected_side"] == "long" and parity["actual_side"] == "long"
+    assert parity["expected_entry_price"] == pytest.approx(112.0)
+    assert parity["expected_trades"] == 1
+    assert parity["matched_orders"] == 1
+    assert parity["missed_trades"] == []
+    assert parity["avg_slippage_bps"] == pytest.approx(0.0)
+    assert parity["in_sync"] is True
+
+    rules = {item["label"]: item for item in body["progress"]["rules"]}
+    assert set(rules) == {
+        "Price > EMA(105) (+1%)", "Price < EMA(105) (-1%)",
+        "Price < EMA(60) (-1%)", "Price > EMA(60) (+1%)",
+        "Drawdown(120) > 30%",
+    }
+    entry_rule = rules["Price > EMA(105) (+1%)"]
+    assert entry_rule["section"] == "buy" and entry_rule["unit"] == "price"
+    assert entry_rule["met"] is True                    # measured against the live 118, not 112
+    assert entry_rule["lhs_value"] == pytest.approx(118.0)
+    assert entry_rule["distance_pct"] > 0
+    assert rules["Price < EMA(105) (-1%)"]["met"] is False
+    drawdown = rules["Drawdown(120) > 30%"]
+    assert drawdown["section"] == "short_filter" and drawdown["unit"] == "pct"
+    assert drawdown["rhs_value"] == pytest.approx(30.0) and drawdown["met"] is False
+    assert drawdown["distance_pct"] == pytest.approx(drawdown["lhs_value"] - 30.0)
+
+    progress = body["progress"]
+    assert progress["btc_price"] == pytest.approx(118.0)
+    assert progress["position_side"] == "long"
+    assert progress["cooldown_total_candles"] == 6 and progress["cooldown_remaining_candles"] == 0
+
+    protection = progress["protection"]
+    assert protection["entry_price"] == pytest.approx(112.0)
+    assert protection["watermark"] == pytest.approx(118.0)
+    assert protection["stop_loss_price"] == pytest.approx(round(112.0 * 0.78, 2))
+    assert protection["breakeven_trigger_price"] == pytest.approx(round(112.0 * 1.05, 2))
+    assert protection["breakeven_lock_price"] == pytest.approx(round(112.0 * 1.02, 2))
+    assert protection["breakeven_armed"] is True
+    assert protection["breakeven_progress_pct"] == pytest.approx(100.0)
+    assert protection["effective_stop_price"] == pytest.approx(round(112.0 * 1.02, 2))
+    assert protection["liquidation_price"] == pytest.approx(round(112.0 * (1 - 0.995 / 2), 2))
+    assert protection["take_profit_price"] is None     # the flagship has no take profit
+
+    performance = body["performance"]
+    assert performance["capital_usd"] == pytest.approx(1000.0)
+    assert performance["total_orders"] == 1 and performance["closed_trades"] == 0
+    assert performance["realized_pnl_usd"] == pytest.approx(0.0)
+    assert performance["unrealized_pnl_usd"] > 0
+    assert performance["current_equity_usd"] == pytest.approx(
+        1000.0 + performance["unrealized_pnl_usd"])
+    assert performance["roi_pct"] > 0
+    curve = performance["equity_curve"]
+    assert len(curve) == 2
+    assert curve[0]["equity"] == pytest.approx(1000.0)
+    assert curve[-1]["equity"] == pytest.approx(performance["current_equity_usd"])
+    assert curve[-1]["timestamp"] == body["checked_at"]
+
+
+def test_monitor_flags_a_stale_heartbeat_and_candle_lag(api, store, fake_price, monitor_market):
+    df = recent_candles([100.0] * 320, freq="8h")      # flat: the strategy stays in cash
+    monitor_market["df"] = df
+    fake_price["price"] = 100.0
+    tf_ms = 8 * HOUR_MS
+
+    bot_id = flagship_bot(api, name="stalled", auto_start=True)
+    store.update_bot(bot_id, {
+        "last_heartbeat_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        "last_candle_ms": last_ms(df) - 3 * tf_ms,
+    })
+    store.add_event(bot_id, "missed_candle", "2 closed 8h candles elapsed without being evaluated",
+                    level="warning", data={"missed_candles": 2})
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    codes = {alert["code"] for alert in body["alerts"]}
+    assert {"stale_heartbeat", "candle_lag", "missed_candle"} <= codes
+    assert body["health"] == "critical"
+    assert body["execution"]["candle_lag_count"] == 3
+    assert body["execution"]["missed_candles_logged"] == 1
+    assert body["execution"]["heartbeat_age_sec"] >= 7_000
+    assert body["execution"]["warning_events_24h"] >= 1
+    # The strategy itself has nothing to do on a flat market, so parity is still clean.
+    assert body["parity"]["expected_side"] is None and body["parity"]["in_sync"] is True
+
+
+def test_monitor_detects_position_drift_and_missed_trades(api, store, fake_price, monitor_market):
+    """A bot that slept through its entry reports the drift *and* the order it never placed."""
+    df = recent_candles(FLAGSHIP_BREAKOUT, freq="8h")
+    monitor_market["df"] = df
+    fake_price["price"] = 112.0
+
+    bot_id = flagship_bot(api, name="drifted")
+    store.update_bot(bot_id, {"status": "running", "created_at": iso_ms(candle_ms(df, 317))})
+    # ...and it never ticked, so it sits flat while the strategy is long.
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    parity = body["parity"]
+    assert parity["window_candles"] == 3
+    assert parity["expected_side"] == "long"
+    assert parity["expected_entry_price"] == pytest.approx(112.0)
+    assert parity["actual_side"] is None
+    assert parity["in_sync"] is False
+    assert parity["matched_orders"] == 0
+    assert len(parity["missed_trades"]) == 1
+    missed = parity["missed_trades"][0]
+    assert missed["action"] == "open" and missed["side"] == "long"
+    assert missed["expected_price"] == pytest.approx(112.0)
+    assert missed["reason"] == "buy_rule"
+
+    codes = {alert["code"] for alert in body["alerts"]}
+    assert "position_drift" in codes and "missed_trade" in codes
+    assert body["health"] == "critical"
+    drift = next(a for a in body["alerts"] if a["code"] == "position_drift")
+    assert drift["severity"] == "critical" and "long" in drift["detail"]
+
+
+def test_monitor_works_for_a_brand_new_bot_with_no_orders(api, store, fake_price, monitor_market):
+    """A freshly created bot answers cleanly: no orders, no window, nothing to be out of sync."""
+    monitor_market["df"] = recent_candles([100.0] * 320, freq="8h")
+    fake_price["price"] = 100.0
+    bot_id = flagship_bot(api, name="newborn")
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    assert body["health"] == "healthy" and body["status"] == "stopped"
+    assert body["parity"]["window_candles"] == 0
+    assert body["parity"]["expected_side"] is None
+    assert body["parity"]["in_sync"] is True
+    assert body["parity"]["missed_trades"] == []
+    assert body["progress"]["position_side"] is None
+    assert body["progress"]["protection"]["entry_price"] is None
+    assert body["progress"]["protection"]["breakeven_armed"] is False
+    assert len(body["progress"]["rules"]) == 5
+    assert body["performance"]["total_orders"] == 0
+    assert body["performance"]["current_equity_usd"] == pytest.approx(1000.0)
+    assert body["performance"]["max_drawdown_pct"] == pytest.approx(0.0)
+    assert body["execution"]["candle_lag_count"] == 0
+
+
+def test_monitor_degrades_when_market_data_is_unavailable(
+        api, store, monkeypatch, fake_price, monitor_market):
+    """Binance being down must not blind the whole monitor — it reports and carries on."""
+    monitor_market["df"] = recent_candles([100.0] * 320, freq="8h")
+    bot_id = flagship_bot(api, name="offline")
+
+    def boom(*args, **kwargs):
+        raise MarketDataError("Binance is down")
+
+    monkeypatch.setattr(bot_monitor, "get_btc_data", boom)
+    monkeypatch.setattr(bot_monitor, "get_btc_mid_price", boom)
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    codes = {alert["code"] for alert in body["alerts"]}
+    assert {"market_data_unavailable", "price_unavailable"} <= codes
+    assert body["health"] == "warning"
+    assert body["progress"]["rules"] == []
+    assert body["progress"]["btc_price"] is None
+    assert body["parity"]["detail"] == "No market data available for a shadow comparison"
+    # Everything that needs no market data is still reported.
+    assert body["performance"]["capital_usd"] == pytest.approx(1000.0)
+    assert body["execution"]["poll_interval_sec"] == 15
+
+
+def test_monitor_is_behind_authentication(client, secret, fake_db):
+    bot_id = client.post("/bots/", headers=AUTH, json={
+        "name": "guarded", "strategy_config": config().model_dump()}).json()["id"]
+    assert client.get(f"/bots/{bot_id}/monitor").status_code == 401
+    assert client.get("/bots/does-not-exist/monitor", headers=AUTH).status_code == 404

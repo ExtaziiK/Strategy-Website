@@ -153,7 +153,9 @@ def test_tail_is_refreshed_after_ttl(binance):
     seen = len(binance.requests)
     df = get_btc_data("1h", lookback_days=10)
     (tail,) = binance.new_requests(seen)
-    assert tail["start"] == ms("2024-06-01 12:00")  # re-fetched from the candle that was forming
+    # Re-fetched from the candle *before* the one that was forming, so the bar that closed in the
+    # meantime is refreshed with Binance's finalised OHLCV too.
+    assert tail["start"] == ms("2024-06-01 11:00")
     assert df["timestamp"].iloc[-1] == pd.Timestamp("2024-06-01 14:00", tz="UTC")
     finished = df.set_index("timestamp").loc[pd.Timestamp("2024-06-01 12:00", tz="UTC")]
     assert finished["close"] == finished["open"] + 1.0
@@ -165,6 +167,41 @@ def test_tail_within_ttl_is_not_refetched(binance):
     binance.now_ms = NOW_MS + 20_000
     get_btc_data("1h", lookback_days=10)
     assert len(binance.requests) == 1
+
+
+def test_crossing_a_candle_boundary_invalidates_the_tail_cache(binance):
+    """A 15 s bot poll must never serve the unclosed bar as the candle that just closed."""
+    binance.now_ms = ms("2024-06-01 07:59:47")
+    get_btc_data("8h", lookback_days=5)
+    seen = len(binance.requests)
+
+    # 15 s later: well inside the 30 s TTL, but a new 8h candle has opened in the meantime.
+    binance.now_ms = ms("2024-06-01 08:00:02")
+    df = get_btc_data("8h", lookback_days=5)
+    (tail,) = binance.new_requests(seen)
+    assert tail["start"] == ms("2024-05-31 16:00")  # times[-2]: the 00:00 bar is refreshed too
+    assert df["timestamp"].iloc[-1] == pd.Timestamp("2024-06-01 08:00", tz="UTC")
+    # ...and 00:00 now carries Binance's finalised close, not the value it had while forming.
+    closed = df.set_index("timestamp").loc[pd.Timestamp("2024-06-01 00:00", tz="UTC")]
+    assert closed["close"] == closed["open"] + 1.0
+    assert df["timestamp"].is_unique
+
+    # Inside the same candle the 30 s TTL still applies: no extra request.
+    seen = len(binance.requests)
+    binance.now_ms = ms("2024-06-01 08:00:17")
+    get_btc_data("8h", lookback_days=5)
+    assert binance.new_requests(seen) == []
+
+
+def test_the_first_seconds_of_a_new_candle_are_never_cached(binance):
+    """Binance needs a moment to finalise a bar, so the TTL does not apply right after the open."""
+    binance.now_ms = ms("2024-06-01 08:00:00")
+    get_btc_data("8h", lookback_days=5)
+    seen = len(binance.requests)
+
+    binance.now_ms = ms("2024-06-01 08:00:02")  # same candle, 2 s in — re-fetched anyway
+    get_btc_data("8h", lookback_days=5)
+    assert len(binance.new_requests(seen)) == 1
 
 
 def test_older_history_is_fetched_once(binance):

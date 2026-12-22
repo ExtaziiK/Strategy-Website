@@ -7,14 +7,18 @@ emergency ``POST /flatten`` can never act on the same bot at the same time.
 
 A tick, in order:
 
-1. **Reconcile** — for testnet/mainnet, compare the stored position against ``user_state``. A
-   position closed by hand or by an exchange-side stop is adopted into local state and logged.
-2. **Circuit breaker** — reset ``daily_pnl_usd`` at the UTC day boundary, then flatten and pause
-   the bot if realised + unrealised loss breaches ``max_daily_loss_pct``.
-3. **Evaluate** — fetch candles, run :func:`evaluate_live_signal` (closed candles only).
-4. **Execute** — place the order, record ``bot_orders`` + ``bot_events``, persist the new state
-   (including ``last_candle_ms``, which makes a candle fire at most once even across restarts).
-5. **Back off** — after ``MAX_CONSECUTIVE_ERRORS`` failures in a row the bot goes to ``error`` and
+1. **Roll the day** — reset ``daily_pnl_usd`` at the UTC day boundary, before anything books P&L
+   onto it.
+2. **Reconcile** — for testnet/mainnet, compare the stored position against ``user_state``. A
+   position closed by hand or by an exchange-side stop is booked as the close it was (order row,
+   estimated P&L, stray triggers cancelled) and logged.
+3. **Circuit breaker** — flatten and pause the bot if realised + unrealised loss breaches
+   ``max_daily_loss_pct``.
+4. **Evaluate** — fetch candles, run :func:`evaluate_live_signal` (closed candles only).
+5. **Execute** — place the order, ratchet the native profit-lock stop, record ``bot_orders`` +
+   ``bot_events``, persist the new state (including ``last_candle_ms``, which makes a candle fire
+   at most once even across restarts).
+6. **Back off** — after ``MAX_CONSECUTIVE_ERRORS`` failures in a row the bot goes to ``error`` and
    stops being polled, instead of retrying an order forever.
 
 The per-tick work is blocking (HTTP to the venue, pandas, SQLite), so it runs in a worker thread via
@@ -36,12 +40,13 @@ from app.services.bot_crypto import WalletCredentials, env_wallet, vault_wallet
 from app.services.bot_store import BotStore, get_store, now_iso
 from app.services.data_fetcher import (
     UNIT_MS,
-    WEEK_ORIGIN_MS,
     get_btc_data,
     parse_timeframe,
     timeframe_ms,
 )
 from app.services.hyperliquid_client import (
+    MIN_NOTIONAL_USD,
+    TAKER_FEE_RATE,
     AccountSnapshot,
     ExecutionBroker,
     HyperliquidBroker,
@@ -50,9 +55,11 @@ from app.services.hyperliquid_client import (
     PositionSnapshot,
     capped_leverage,
     liquidation_price,
+    signed_pnl,
 )
 from app.services.live_signals import (
     LiveSignalDecision,
+    candle_open_ms,
     evaluate_live_signal,
     required_warmup_candles,
     stop_loss_price,
@@ -65,6 +72,14 @@ MAX_CONSECUTIVE_ERRORS = 3   # then the bot parks in "error" instead of retrying
 SIZE_EPSILON = 1e-8          # BTC size difference that still counts as "the same position"
 LIVE_MODES = ("testnet", "mainnet")
 ACTIVE_STATUSES = ("running", "paused", "error")
+# How far a resting native stop may sit from the level we want before it is worth re-placing.
+# Hyperliquid rounds trigger prices to 5 significant figures, so an exact match is not reachable.
+SL_SYNC_EPSILON_USD = 0.5
+# Live margin is clamped to this fraction of the withdrawable balance, so a few cents of fees can
+# never turn a valid signal into a rejected order.
+WITHDRAWABLE_MARGIN_FRACTION = 0.995
+# Events scanned when reconstructing position history from the audit trail.
+EVENT_SCAN_LIMIT = 50
 
 
 class BotNotFound(LookupError):
@@ -73,6 +88,10 @@ class BotNotFound(LookupError):
 
 class BotConfigError(RuntimeError):
     """The bot cannot trade as configured (no wallet, unusable strategy config, ...)."""
+
+
+class BotConflictError(RuntimeError):
+    """The request conflicts with the current state (another live bot is running, ...)."""
 
 
 @dataclass
@@ -194,10 +213,7 @@ def _utc_date(now_ms: int | None = None) -> str:
 
 def _candle_open_ms(ts_ms: int, timeframe: str) -> int:
     """Open of the ``timeframe`` candle containing ``ts_ms`` (weeks open on Mondays)."""
-    _amount, unit = parse_timeframe(timeframe)
-    tf_ms = timeframe_ms(timeframe)
-    origin = WEEK_ORIGIN_MS if unit == "w" else 0
-    return origin + ((int(ts_ms) - origin) // tf_ms) * tf_ms
+    return candle_open_ms(ts_ms, timeframe)
 
 
 def _parse_iso_ms(value: str | None) -> int | None:
@@ -222,10 +238,16 @@ def _last_exit_candle_ms(store: BotStore, bot_id: str, timeframe: str) -> int | 
     Newer events record ``exit_candle_ms`` explicitly; older rows (anything written before this
     existed) fall back to the candle their ``created_at`` lands in, which is the same candle for
     every close the runner itself performed.
+
+    A ``mode_switched`` event ends the search: each network keeps its own trade history, so the
+    flattening close that a switch performs on the *old* network must not hold the new one in
+    cooldown for its first ``cooldown_candles``.
     """
     for event in store.list_events(bot_id, limit=30):
         kind = event.get("kind")
         data = event.get("data") or {}
+        if kind == "mode_switched":
+            return None
         is_exit = kind == "position_closed" or (
             kind == "position_reconciled" and data.get("was_side")
         )
@@ -237,6 +259,72 @@ def _last_exit_candle_ms(store: BotStore, bot_id: str, timeframe: str) -> int | 
         ts_ms = _parse_iso_ms(event.get("created_at"))
         if ts_ms is not None:
             return _candle_open_ms(ts_ms, timeframe)
+    return None
+
+
+def _last_entry_time_ms(store: BotStore, bot_id: str) -> int | None:
+    """When this bot's currently open position was entered, from its event trail.
+
+    Only the position actually held counts: scanning newest-first, a close (or an external
+    reconciliation that cleared a position) ends the search, because any entry older than it
+    belongs to a trade that is already finished. A ``mode_switched`` event ends it too: entries
+    older than it were opened on another network.
+    """
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+        kind = event.get("kind")
+        data = event.get("data") or {}
+        if kind == "position_opened" or (kind == "position_reconciled" and data.get("venue_side")):
+            return _parse_iso_ms(event.get("created_at"))
+        if kind in ("position_closed", "mode_switched") or (
+                kind == "position_reconciled" and data.get("was_side")):
+            return None
+    return None
+
+
+def _last_synced_sl_price(store: BotStore, bot_id: str,
+                          entry_time_ms: int | None) -> float | None:
+    """Native stop-loss price already resting on the venue for the current position.
+
+    Read back from the events that record every placement (``position_opened`` for the entry's own
+    stop, ``native_sl_synced`` for each ratchet), so a restart keeps knowing what is armed without
+    an extra column or an extra venue round-trip.
+
+    Scanning newest-first stops at a close or a network switch: nothing placed before either is
+    still resting for the position held now.
+    """
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+        kind = event.get("kind")
+        if kind in ("position_closed", "mode_switched"):
+            return None
+        if kind not in ("native_sl_synced", "position_opened"):
+            continue
+        when = _parse_iso_ms(event.get("created_at"))
+        if entry_time_ms is not None and (when is None or when < entry_time_ms):
+            continue
+        try:
+            price = float((event.get("data") or {}).get("stop_loss_price"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(price) and price > 0:
+            return price
+    return None
+
+
+def find_conflicting_live_bot(store: BotStore, mode: str | None,
+                              exclude_bot_id: str | None = None) -> dict | None:
+    """Another *running* bot on the same live network, or None.
+
+    Testnet and mainnet each expose a single Hyperliquid BTC perpetual account, so two running bots
+    on one network would fight over the same position: one's entry is the other's reconciliation.
+    Paper bots share nothing and are never in conflict.
+    """
+    if mode not in LIVE_MODES:
+        return None
+    for other in store.list_bots():
+        if other.get("id") == exclude_bot_id:
+            continue
+        if other.get("status") == "running" and other.get("mode") == mode:
+            return other
     return None
 
 
@@ -291,6 +379,11 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
     def record_event(kind: str, message: str, level: str = "info", data: dict | None = None) -> None:
         events.append(store.add_event(bot_id, kind, message, level, data))
 
+    def record_order_row(**fields) -> dict:
+        row = store.add_order(bot_id, **fields)
+        orders.append(row)
+        return row
+
     def record_order(result: OrderExecutionResult, reason: str) -> None:
         orders.append(store.add_order(
             bot_id,
@@ -336,9 +429,31 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
 
     def open_now(side: str, decision: LiveSignalDecision) -> OrderExecutionResult:
         leverage = capped_leverage(bot.get("leverage") or 1.0)
+        margin_usd = float(bot.get("capital_usd") or 0.0)
+        # On a reversal the snapshot predates the close leg, so it still counts the old position's
+        # collateral as committed: clamping from it would shrink the new leg for no reason.
+        if bot.get("mode") in LIVE_MODES and not decision.closes_position:
+            # Hyperliquid rejects an order whose margin exceeds the withdrawable balance, and the
+            # entry fee alone can put a fully-allocated bot a few cents over. Clamp instead of
+            # losing the trade — but only while the clamped size still clears the $10 minimum,
+            # since a rejection is more honest than silently trading a token position.
+            withdrawable = float(snapshot.withdrawable_usd or 0.0)
+            if withdrawable > 0 and margin_usd > withdrawable * WITHDRAWABLE_MARGIN_FRACTION:
+                clamped = round(withdrawable * WITHDRAWABLE_MARGIN_FRACTION, 2)
+                if clamped * leverage >= MIN_NOTIONAL_USD:
+                    record_event(
+                        "margin_clamped",
+                        f"Clamped margin from ${margin_usd:,.2f} to ${clamped:,.2f} to match "
+                        f"withdrawable balance",
+                        level="warning",
+                        data={"configured_margin_usd": round(margin_usd, 2),
+                              "clamped_margin_usd": clamped,
+                              "withdrawable_usd": round(withdrawable, 2)},
+                    )
+                    margin_usd = clamped
         result = broker.open_position(
             side,
-            margin_usd=float(bot.get("capital_usd") or 0.0),
+            margin_usd=margin_usd,
             leverage=leverage,
             max_position_usd=float(bot.get("max_position_usd") or 0.0),
             slippage_pct=float(bot.get("slippage_pct") or 0.5),
@@ -379,15 +494,19 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
 
     snapshot: AccountSnapshot = broker.get_account_snapshot()
 
-    # 1. Reconcile the venue's truth into local state before deciding anything.
-    if (bot.get("mode") in LIVE_MODES):
-        _reconcile(bot, snapshot, apply, record_event,
-                   exit_candle_ms=_candle_open_ms(eval_now_ms, config.timeframe))
-
-    # 2. Daily loss circuit breaker (resets at 00:00 UTC).
+    # 1. Roll the UTC day over first, so any P&L the steps below book lands on today's ledger
+    #    instead of being wiped by the reset.
     today = _utc_date(now_ms)
     if bot.get("daily_pnl_date") != today:
         apply(daily_pnl_usd=0.0, daily_pnl_date=today)
+
+    # 2. Reconcile the venue's truth into local state before deciding anything.
+    if (bot.get("mode") in LIVE_MODES):
+        _reconcile(bot, snapshot, apply, record_event,
+                   exit_candle_ms=_candle_open_ms(eval_now_ms, config.timeframe),
+                   broker=broker, record_order_row=record_order_row)
+
+    # 3. Daily loss circuit breaker.
     breached, loss_pct = _daily_loss_breached(bot, snapshot)
     if breached:
         close_now("circuit_breaker",
@@ -404,7 +523,7 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
               last_signal_summary=f"circuit_breaker: daily loss {loss_pct:.2f}%")
         return TickOutcome(bot=store.update_bot(bot_id, patch) or bot, orders=orders, events=events)
 
-    # 3. Evaluate the strategy on closed candles only.
+    # 4. Evaluate the strategy on closed candles only.
     df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
     # Only a flat bot with a cooldown needs to know when it last exited; everything else would be
     # a wasted event query on every poll.
@@ -412,6 +531,9 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         _last_exit_candle_ms(store, bot_id, config.timeframe)
         if config.cooldown_candles > 0 and not bot.get("position_side") else None
     )
+    # Only an open position needs its entry time: it is what lets the watermark catch up on closed
+    # candles the process may have missed, and what scopes the native-stop bookkeeping below.
+    entry_time_ms = _last_entry_time_ms(store, bot_id) if bot.get("position_side") else None
     decision = evaluate_live_signal(
         df,
         config,
@@ -422,15 +544,32 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         live_price=snapshot.btc_mid_price,
         now_ms=now_ms,
         last_exit_candle_ms=last_exit_candle_ms,
+        entry_time_ms=entry_time_ms,
     )
     apply(last_signal_summary=f"{decision.action}: {decision.reason}")
     if decision.updated_watermark is not None and bot.get("position_side"):
         apply(watermark=decision.updated_watermark)
     if decision.reason != "already_evaluated":
+        prev_candle_ms = bot.get("last_candle_ms")
+        if prev_candle_ms and decision.closed_candle_ms > int(prev_candle_ms):
+            # Candles that closed without this bot evaluating them (downtime, a Binance outage, a
+            # paused bot that was resumed). The signal they carried is gone; say so out loud.
+            gap = (decision.closed_candle_ms - int(prev_candle_ms)) // timeframe_ms(config.timeframe) - 1
+            if gap >= 1:
+                record_event(
+                    "missed_candle",
+                    f"{int(gap)} closed {config.timeframe} candle"
+                    f"{'s' if gap != 1 else ''} elapsed without being evaluated",
+                    level="warning",
+                    data={"prev_candle_ms": int(prev_candle_ms),
+                          "closed_candle_ms": decision.closed_candle_ms,
+                          "missed_candles": int(gap)},
+                )
         apply(last_candle_ms=max(int(bot.get("last_candle_ms") or 0), decision.closed_candle_ms))
 
-    # 4. Execute.
+    # 5. Execute.
     if decision.action == "hold":
+        _sync_native_stop(bot, broker, decision, entry_time_ms, store, record_event)
         # One event per *candle*, not per poll: at a 15 s interval an hourly bot would otherwise
         # write 240 identical "nothing happened" rows per candle.
         if decision.reason != "already_evaluated":
@@ -460,8 +599,58 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                        orders=orders, events=events)
 
 
+def _sync_native_stop(bot: dict, broker: ExecutionBroker, decision: LiveSignalDecision,
+                      entry_time_ms: int | None, store: BotStore, record_event) -> None:
+    """Ratchet the venue-side stop loss up to the armed profit-lock level.
+
+    Once the profit lock arms, the locked gain is only real while this process is alive to watch
+    it — unless the level also rests on Hyperliquid as a native reduce-only trigger. Moving it
+    there costs two API calls, so it only happens when the resting stop is genuinely looser than
+    the armed level; the 15 s polls that follow see it is already in place and stay quiet.
+    """
+    side = bot.get("position_side")
+    be_px = decision.breakeven_stop_price
+    if not (bot.get("mode") in LIVE_MODES and side in ("long", "short")
+            and bot.get("sync_native_sl_tp", True)
+            and decision.breakeven_armed and be_px):
+        return
+    size_btc = float(bot.get("position_size_btc") or 0.0)
+    if not size_btc > 0:
+        return
+    last_synced = _last_synced_sl_price(store, bot["id"], entry_time_ms)
+    looser = last_synced is None or (
+        last_synced < be_px - SL_SYNC_EPSILON_USD if side == "long"
+        else last_synced > be_px + SL_SYNC_EPSILON_USD
+    )
+    if not looser:
+        return
+    warnings = broker.sync_stop_loss(
+        side, size_btc, float(be_px), tp_price=decision.take_profit_price,
+    ) or []
+    if any("Native SL" in warning for warning in warnings):
+        # The trigger itself was rejected: recording it as synced would make every later tick
+        # believe the level is resting on the venue. Leave the bookkeeping untouched so the next
+        # 15 s poll sees the stop as still loose and tries again.
+        record_event(
+            "order_warning",
+            f"Could not move the profit-lock stop to {be_px:,.2f} on Hyperliquid; "
+            f"retrying on the next tick",
+            level="warning",
+            data={"stop_loss_price": float(be_px), "warnings": warnings},
+        )
+        return
+    record_event(
+        "native_sl_synced",
+        f"Profit-lock stop moved to {be_px:,.2f} on Hyperliquid, so the locked profit is "
+        f"protected even if this process goes offline",
+        level="warning" if warnings else "info",
+        data={"stop_loss_price": float(be_px), "warnings": warnings},
+    )
+
+
 def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
-               exit_candle_ms: int | None = None) -> None:
+               exit_candle_ms: int | None = None,
+               broker: ExecutionBroker | None = None, record_order_row=None) -> None:
     """Adopt the venue's position into local state (it is always the authority).
 
     ``exit_candle_ms`` stamps the candle an externally closed position (a native Hyperliquid stop,
@@ -472,14 +661,53 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
     venue = snapshot.position
     if venue is None:
         if stored_side:
+            # An exchange-side stop or a manual close happened between two ticks. Book it like the
+            # close it was, or the P&L ledger and the orders table would silently lose the trade.
+            entry_price = float(bot.get("entry_price") or 0.0)
+            exit_price = float(snapshot.btc_mid_price or 0.0)
+            warnings: list[str] = []
+            if broker is not None and hasattr(broker, "cancel_btc_triggers"):
+                try:
+                    warnings = list(broker.cancel_btc_triggers() or [])
+                except Exception as exc:  # noqa: BLE001 - clearing strays must never break a tick
+                    warnings = [f"Could not cancel resting BTC triggers: {exc}"]
+            estimated = 0.0
+            if entry_price > 0 and exit_price > 0 and stored_size > 0:
+                # A taker close is the only way an exchange stop fills, so the fee is known even
+                # though the fill price is not: the mid is the best estimate available.
+                estimated = round(
+                    signed_pnl(stored_side, entry_price, exit_price, stored_size)
+                    - stored_size * exit_price * TAKER_FEE_RATE, 2,
+                )
             apply(**_flat_position_patch())
+            if estimated:
+                apply(
+                    realized_pnl_usd=round(
+                        float(bot.get("realized_pnl_usd") or 0.0) + estimated, 2),
+                    daily_pnl_usd=round(float(bot.get("daily_pnl_usd") or 0.0) + estimated, 2),
+                )
+            if record_order_row is not None and stored_size > 0 and exit_price > 0:
+                record_order_row(
+                    mode=bot.get("mode") or "paper",
+                    action="close",
+                    side=stored_side,
+                    size_btc=stored_size,
+                    price=exit_price,
+                    notional_usd=round(stored_size * exit_price, 2),
+                    fee_usd=round(stored_size * exit_price * TAKER_FEE_RATE, 4),
+                    realized_pnl_usd=estimated,
+                    reason="exchange_stop_or_manual",
+                    status="reconciled",
+                    detail="; ".join(warnings) or None,
+                )
             record_event(
                 "position_reconciled",
                 "The exchange reports no BTC position: it was closed manually or by an "
                 "exchange-side stop. Local state has been cleared.",
                 level="warning",
                 data={"was_side": stored_side, "was_size_btc": stored_size,
-                      "exit_candle_ms": exit_candle_ms},
+                      "exit_candle_ms": exit_candle_ms, "estimated_pnl_usd": estimated,
+                      "warnings": warnings},
             )
         return
     if stored_side != venue.side or abs(stored_size - venue.size_btc) > SIZE_EPSILON:
@@ -511,6 +739,147 @@ def _daily_loss_breached(bot: dict, snapshot: AccountSnapshot) -> tuple[bool, fl
     total = float(bot.get("daily_pnl_usd") or 0.0) + unrealized
     loss_pct = -total / capital * 100.0
     return loss_pct >= float(limit), loss_pct
+
+
+# ── One-click network switch ─────────────────────────────────────────────────
+
+def switch_bot_mode_sync(bot_id: str, target_mode: str, close_position: bool = True,
+                         auto_start: bool = True, store: BotStore | None = None,
+                         now_ms: int | None = None) -> TickOutcome:
+    """Move one bot between paper / testnet / mainnet in a single operation. Blocking.
+
+    The switch is persisted *before* the first tick on the new network, so a transient network
+    glitch on that tick leaves the bot correctly configured and simply retried by the poll loop,
+    rather than half-switched.
+    """
+    store = store or get_store()
+    bot = store.get_bot(bot_id)
+    if bot is None:
+        raise BotNotFound(f"Bot {bot_id} not found")
+    bot = dict(bot)
+    old_mode = bot.get("mode") or "paper"
+    eval_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    orders: list[dict] = []
+    events: list[dict] = []
+
+    def require_wallet() -> None:
+        if target_mode in LIVE_MODES and credentials_for(target_mode, store) is None:
+            raise BotConfigError(
+                f"No Hyperliquid {target_mode} API wallet is configured. Save one under "
+                f"/bots/wallet before switching this bot to {target_mode}."
+            )
+
+    def require_no_conflict() -> None:
+        other = find_conflicting_live_bot(store, target_mode, exclude_bot_id=bot_id)
+        if other is not None:
+            raise BotConflictError(
+                f"Bot '{other.get('name')}' is already running on {target_mode}. Stop it first: "
+                f"two bots cannot share one Hyperliquid BTC perpetual account."
+            )
+
+    def first_tick(current: dict) -> TickOutcome:
+        """Tick once on the new network, never undoing the switch if that tick fails."""
+        try:
+            tick = _tick(store, dict(current), now_ms)
+        except Exception as exc:  # noqa: BLE001 - the switch itself is already persisted
+            log.warning("First tick after switching %s to %s failed: %s", bot_id, target_mode, exc)
+            events.append(store.add_event(
+                bot_id, "error",
+                f"The first tick after switching to {target_mode} failed ({exc}); the runner will "
+                f"retry on the next poll"[:500],
+                level="warning",
+            ))
+            return TickOutcome(bot=store.get_bot(bot_id) or current, orders=orders, events=events)
+        return TickOutcome(bot=tick.bot, decision=tick.decision,
+                           orders=orders + tick.orders, events=events + tick.events)
+
+    if old_mode == target_mode:
+        # Nothing to switch. Honour ``auto_start`` anyway so one call always leaves the bot in the
+        # state the caller asked for.
+        if auto_start and bot.get("status") != "running":
+            require_wallet()
+            require_no_conflict()
+            started = store.update_bot(bot_id, {
+                "status": "running", "consecutive_errors": 0, "last_error": None,
+            }) or bot
+            events.append(store.add_event(
+                bot_id, "started", f"Bot started in {target_mode} mode",
+                level="warning" if target_mode == "mainnet" else "info",
+            ))
+            return first_tick(started)
+        return TickOutcome(bot=bot, orders=orders, events=events)
+
+    require_wallet()
+    if auto_start:
+        require_no_conflict()
+
+    patch: dict = {"last_heartbeat_at": now_iso()}
+    had_position = bool(bot.get("position_side"))
+    if had_position:
+        if not close_position:
+            raise BotConflictError(
+                "Close the open position before switching networks, or set close_position=true"
+            )
+        position = bot_position(bot)
+        if position is not None:
+            # Closed on the *old* network's broker, and booked under the old mode: the trade
+            # happened there, and the new network's ledger must not inherit it.
+            result = build_broker(bot, store).close_position(
+                float(bot.get("slippage_pct") or 0.5), position)
+            orders.append(store.add_order(
+                bot_id, mode=old_mode, action=result.action, side=result.side,
+                size_btc=result.size_btc, price=result.avg_price,
+                notional_usd=result.notional_usd, fee_usd=result.fee_usd,
+                realized_pnl_usd=result.realized_pnl_usd, reason="mode_switch",
+                order_ref=result.order_ref, status=result.status,
+                detail="; ".join(result.warnings) or None,
+            ))
+            patch.update(
+                realized_pnl_usd=round(
+                    float(bot.get("realized_pnl_usd") or 0.0) + result.realized_pnl_usd, 2),
+                **_flat_position_patch(),
+            )
+            if result.cash_usd is not None:
+                patch["paper_equity_usd"] = result.cash_usd
+            exit_candle_ms = None
+            try:
+                exit_candle_ms = _candle_open_ms(eval_now_ms, bot_config(bot).timeframe)
+            except (BotConfigError, ValueError):
+                pass
+            events.append(store.add_event(
+                bot_id, "position_closed",
+                f"Closed {position.side} {position.size_btc:g} BTC at {result.avg_price:,.2f} "
+                f"(mode_switch); realised ${result.realized_pnl_usd:,.2f}",
+                data={"reason": "mode_switch", "realized_pnl_usd": result.realized_pnl_usd,
+                      "exit_candle_ms": exit_candle_ms},
+            ))
+
+    patch.update(
+        mode=target_mode,
+        status="running" if auto_start else "stopped",
+        # A fresh network starts with a fresh day: the old network's P&L must not trip the new
+        # one's circuit breaker, and no candle has been evaluated here yet.
+        daily_pnl_usd=0.0,
+        daily_pnl_date=_utc_date(now_ms),
+        consecutive_errors=0,
+        last_error=None,
+        last_candle_ms=None,
+        last_signal_summary=f"switched to {target_mode}",
+    )
+    if target_mode == "paper":
+        patch["paper_equity_usd"] = float(bot.get("capital_usd") or 0.0)
+    updated = store.update_bot(bot_id, patch) or bot
+    events.append(store.add_event(
+        bot_id, "mode_switched",
+        f"Switched from {old_mode} to {target_mode}"
+        + (" and started it" if auto_start else " (stopped)"),
+        level="warning" if target_mode == "mainnet" else "info",
+        data={"from_mode": old_mode, "to_mode": target_mode, "auto_started": auto_start,
+              "flattened_previous": had_position},
+    ))
+    if auto_start:
+        return first_tick(updated)
+    return TickOutcome(bot=updated, orders=orders, events=events)
 
 
 # ── Emergency controls ───────────────────────────────────────────────────────
@@ -638,6 +1007,14 @@ class BotRunner:
     async def flatten_bot(self, bot_id: str) -> TickOutcome:
         async with self.lock_for(bot_id):
             return await asyncio.to_thread(flatten_bot_sync, bot_id)
+
+    async def switch_bot_mode(self, bot_id: str, target_mode: str,
+                              close_position: bool = True,
+                              auto_start: bool = True) -> TickOutcome:
+        async with self.lock_for(bot_id):
+            return await asyncio.to_thread(
+                switch_bot_mode_sync, bot_id, target_mode, close_position, auto_start,
+            )
 
     async def kill_all(self) -> list[TickOutcome]:
         bots = await asyncio.to_thread(lambda: get_store().list_bots())

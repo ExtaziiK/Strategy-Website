@@ -48,7 +48,7 @@ from app.services.backtester import (
     _Signals,
     _trailing_level,
 )
-from app.services.data_fetcher import timeframe_ms
+from app.services.data_fetcher import WEEK_ORIGIN_MS, parse_timeframe, timeframe_ms
 from app.services.indicators import compute_indicators
 
 LiveAction = Literal[
@@ -86,6 +86,12 @@ class LiveSignalDecision:
     stop_loss_price: float | None = None
     take_profit_price: float | None = None
     updated_watermark: float | None = None
+    # Profit-lock telemetry for an open position: the armed level, whether it is armed at all, and
+    # the nearest adverse exit overall. The runner mirrors ``breakeven_stop_price`` onto Hyperliquid
+    # as a native reduce-only trigger, so the locked profit survives this process dying.
+    breakeven_stop_price: float | None = None
+    breakeven_armed: bool = False
+    effective_stop_price: float | None = None
     indicators_snapshot: dict[str, float] = field(default_factory=dict)
 
     @property
@@ -130,6 +136,14 @@ def required_warmup_candles(config: StrategyConfig) -> int:
     true value instead of reaching it, and only ~3x its period drives the seeding error below 0.3%.
     """
     return max(MIN_WARMUP_CANDLES, max_indicator_period(config) * WARMUP_MULTIPLIER + WARMUP_BUFFER)
+
+
+def candle_open_ms(ts_ms: int, timeframe: str) -> int:
+    """Open of the ``timeframe`` candle containing ``ts_ms`` (weeks open on Mondays)."""
+    _amount, unit = parse_timeframe(timeframe)
+    tf_ms = timeframe_ms(timeframe)
+    origin = WEEK_ORIGIN_MS if unit == "w" else 0
+    return origin + ((int(ts_ms) - origin) // tf_ms) * tf_ms
 
 
 def closed_candles(df: pd.DataFrame, timeframe: str, now_ms: int) -> tuple[pd.DataFrame, np.ndarray]:
@@ -292,7 +306,14 @@ def _run_state_machine(
     for i in range(len(df)):
         for side in ("long", "short"):
             gate_ok[side] = gates[side].evaluate(i)[0] if gates[side].rules else True
-            entry_fired[side] = entries[side].evaluate(i)[0]
+            if gate_ok[side]:
+                entry_fired[side] = entries[side].evaluate(i)[0]
+            else:
+                # ``backtester.try_entry`` *syncs* a blocked side instead of evaluating it, so the
+                # crossing is spent at this candle's close rather than left falsely armed for a
+                # later candle the gate happens to allow.
+                entries[side].sync(i)
+                entry_fired[side] = False
             exit_fired[side] = exits[side].evaluate(i)[0]
     return _CandleVerdict(
         entry=entry_fired,
@@ -330,6 +351,7 @@ def evaluate_live_signal(
     live_price: float | None = None,
     now_ms: int | None = None,
     last_exit_candle_ms: int | None = None,
+    entry_time_ms: int | None = None,
 ) -> LiveSignalDecision:
     """Decide what an open bot should do, from raw OHLCV candles.
 
@@ -340,6 +362,11 @@ def evaluate_live_signal(
     ``last_exit_candle_ms`` is the open of the candle the last position exited on. It reproduces
     the backtester's ``cooldown_candles`` gate (``can_open``): entries stay blocked until strictly
     more than ``cooldown`` candles have passed since that exit.
+
+    ``entry_time_ms`` is when the open position was entered. It lets the watermark catch up on
+    closed candles that printed *strictly after* the entry candle, so a poll the process missed
+    (a VPS reboot during a spike) can never lose an armed profit-lock stop. The entry candle's own
+    wick is never used: half of it printed before the fill, so it would be lookahead.
     """
     if len(df) == 0:
         raise ValueError("No candles to evaluate")
@@ -347,9 +374,10 @@ def evaluate_live_signal(
     cooldown = max(int(config.cooldown_candles or 0), 0)
     tf_ms = timeframe_ms(config.timeframe)
 
-    closed_df, _ = closed_candles(df, config.timeframe, now_ms)
+    closed_df, closed_times = closed_candles(df, config.timeframe, now_ms)
     if len(closed_df) == 0:
         raise ValueError("No closed candles yet for this timeframe")
+    closed_times = np.asarray(closed_times[:len(closed_df)])
 
     rules = list(config.buy_rules) + list(config.sell_rules) + list(config.filters) \
         + list(config.short_rules) + list(config.cover_rules) + list(config.short_filters)
@@ -373,7 +401,18 @@ def evaluate_live_signal(
     entry_price = float(current_entry_price) if current_entry_price else None
     watermark = float(current_watermark) if current_watermark else entry_price
     if current_side is not None and watermark is not None:
-        # The watermark only tracks prices this process has seen.
+        if entry_time_ms is not None:
+            # Catch up on the extremes of candles that *fully* printed after the entry candle, so
+            # an offline stretch cannot swallow the high that should have armed the profit lock.
+            # Strictly after: ``>= entry candle open + tf_ms`` never includes the entry candle.
+            first_post_ms = candle_open_ms(entry_time_ms, config.timeframe) + tf_ms
+            post = closed_times >= first_post_ms
+            if post.any():
+                if current_side == "long":
+                    watermark = max(watermark, float(closed_df["high"].to_numpy()[post].max()))
+                else:
+                    watermark = min(watermark, float(closed_df["low"].to_numpy()[post].min()))
+        # The watermark otherwise only tracks prices this process has seen.
         watermark = max(watermark, reference_price) if current_side == "long" \
             else min(watermark, reference_price)
 
@@ -388,6 +427,18 @@ def evaluate_live_signal(
         anchor = reference_price if action in (
             "open_long", "open_short", "flip_long_to_short", "flip_short_to_long",
         ) else entry_price
+        # Profit-lock telemetry only describes a position that stays open on this tick: a close or
+        # a flip has no level left to protect, and an entry has not filled yet.
+        be_px = adv_px = None
+        if action == "hold" and current_side is not None and entry_price:
+            be_px = _breakeven_level(
+                entry_price, watermark or entry_price, config.breakeven_trigger_pct or 0.0,
+                float(config.breakeven_offset_pct or 0.0), current_side,
+            )
+            adv_px, _reason = _adverse_level(
+                config, current_side, entry_price, watermark or entry_price, atr_now,
+                _leverage(config.leverage),
+            )
         return LiveSignalDecision(
             action=action,
             reason=reason,
@@ -396,6 +447,9 @@ def evaluate_live_signal(
             stop_loss_price=stop_loss_price(config, side, anchor) if side and anchor else None,
             take_profit_price=take_profit_price(config, side, anchor) if side and anchor else None,
             updated_watermark=watermark,
+            breakeven_stop_price=round(be_px, 2) if be_px is not None else None,
+            breakeven_armed=be_px is not None,
+            effective_stop_price=round(adv_px, 2) if adv_px is not None else None,
             indicators_snapshot=_snapshot(closed_df, last),
         )
 
