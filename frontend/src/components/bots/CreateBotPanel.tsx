@@ -85,10 +85,21 @@ export function CreateBotPanel({
   // Leverage multiplies what a stop costs the isolated margin: a 3% stop at 2× is 6% of margin.
   // The daily cap has to sit clear of that, or it closes and pauses the bot before the strategy's
   // own stop ever gets to do its job — so it defaults to twice one stop, clamped to 5-25%.
+  // A strategy with no stop loss of its own exits on candle closes, so the cap only has to clear
+  // the swing a position takes between them — which scales with leverage: 6% at 1×, 12% at 2×.
   const stopLossMarginPct = cfg?.stop_loss_pct ? Number((cfg.stop_loss_pct * leverage).toFixed(2)) : 0;
   const defaultDailyLossPct =
-    stopLossMarginPct > 0 ? Math.min(25, Math.max(5, Math.ceil(stopLossMarginPct * 2))) : 5;
+    stopLossMarginPct > 0
+      ? Math.min(25, Math.max(5, Math.ceil(stopLossMarginPct * 2)))
+      : Math.min(25, Math.max(5, Math.ceil(leverage * 6)));
   const dailyLossPct = dailyLossOverride ?? defaultDailyLossPct;
+
+  // A cap under one stop only bites when the stop itself fits under the 25% ceiling. At or past it
+  // the stop is a catastrophic floor the trend exits are meant to beat — and the cap can never clear
+  // it anyway — so the cap is judged on whether it leaves room for a normal swing instead.
+  const tightStopConflict =
+    dailyLossEnabled && stopLossMarginPct > 0 && stopLossMarginPct < 25 && dailyLossPct <= stopLossMarginPct;
+  const wideStopTooTight = dailyLossEnabled && stopLossMarginPct >= 25 && dailyLossPct < 20;
 
   const missingWallet =
     (mode === "testnet" && !wallets?.testnet.configured) || (mode === "mainnet" && !wallets?.mainnet.configured);
@@ -319,12 +330,20 @@ export function CreateBotPanel({
           </div>
         </div>
 
-        {dailyLossEnabled && stopLossMarginPct > 0 && dailyLossPct <= stopLossMarginPct && (
+        {tightStopConflict && (
           <Alert tone="warn" title="Daily loss cap is tighter than one stop loss">
             At {leverage}× leverage this strategy&apos;s {cfg?.stop_loss_pct}% stop loss costs{" "}
             <strong>{stopLossMarginPct}% of margin</strong>, so a {dailyLossPct}% daily loss limit closes the position
             and pauses the bot before the stop ever triggers. Raise the cap above {stopLossMarginPct}% to let the
             strategy manage its own risk.
+          </Alert>
+        )}
+
+        {wideStopTooTight && (
+          <Alert tone="warn" title="Daily loss cap may interrupt normal trend swings">
+            At {leverage}× leverage with a wide {cfg?.stop_loss_pct}% emergency stop, a {dailyLossPct}% daily cap can
+            pause the bot during routine BTC intraday moves before its candle-close exits get to run. Leave the cap at{" "}
+            <strong>20–25%</strong> so only a genuinely abnormal day halts trading.
           </Alert>
         )}
 

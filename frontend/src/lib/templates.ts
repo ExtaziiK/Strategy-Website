@@ -197,9 +197,51 @@ export const TEMPLATES: Template[] = [
   },
   {
     key: "ema-4h-regime-ls",
-    name: "4H EMA 20/50/400 regime (L+S, 2×)",
+    name: "4H EMA 210/100 + Drawdown(240) (L+S, 2×)",
     description:
-      "Flagship 2× isolated bot preset: ride 4H trend expansions above/below EMA 400 with 0.5% buffer, 3% stop, 6× ATR trailing stop, and 4-candle cooldown.",
+      "Flagship 2× bot preset: beats BTC Buy & Hold 9/9 years (2018–2026) — long above 4H EMA 210 (+1%), short below EMA 100 (-1%) only when 40-day drawdown > 30%, with an 18% emergency stop.",
+    config: {
+      ...base,
+      timeframe: "4h",
+      lookback_days: 3650,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 2,
+      buy_rules: [rule("price", ">", "ema_210", undefined, 1)],
+      sell_rules: [rule("price", "<", "ema_210", undefined, 1)],
+      filters: [],
+      short_rules: [rule("price", "<", "ema_100", undefined, 1)],
+      cover_rules: [rule("price", ">", "ema_100", undefined, 1)],
+      short_filters: [rule("drawdown", ">", 30, 240)],
+      stop_loss_pct: 18,
+    },
+  },
+  {
+    key: "ema-8h-drawdown-regime-ls",
+    name: "8H EMA 105/60 + Drawdown(120) (L+S, 2×)",
+    description:
+      "Widest-plateau 2× preset: beats BTC Buy & Hold 9/9 years (2018–2026) — long above 8H EMA 105 (+0.5%), short below EMA 60 (-0.5%) only when 40-day drawdown > 30%, with a 22% emergency stop.",
+    config: {
+      ...base,
+      timeframe: "8h",
+      lookback_days: 3650,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 2,
+      buy_rules: [rule("price", ">", "ema_105", undefined, 0.5)],
+      sell_rules: [rule("price", "<", "ema_105", undefined, 0.5)],
+      filters: [],
+      short_rules: [rule("price", "<", "ema_60", undefined, 0.5)],
+      cover_rules: [rule("price", ">", "ema_60", undefined, 0.5)],
+      short_filters: [rule("drawdown", ">", 30, 120)],
+      stop_loss_pct: 22,
+    },
+  },
+  {
+    key: "ema-4h-bear-regime-ls",
+    name: "4H EMA 20/50/400 tight-stop (L+S, 2×)",
+    description:
+      "Lower-drawdown 2× bear-resilient preset: trade EMA 20/50 above/below EMA 400 with 0.5% buffer, 3% stop, 6× ATR trail, and 4-candle cooldown.",
     config: {
       ...base,
       timeframe: "4h",

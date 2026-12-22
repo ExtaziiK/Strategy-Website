@@ -24,7 +24,7 @@ from app.services.hyperliquid_client import (
     PaperBroker,
     PositionSnapshot,
 )
-from app.services.live_signals import evaluate_live_signal
+from app.services.live_signals import WARMUP_BUFFER, WARMUP_MULTIPLIER, evaluate_live_signal
 from app.tests.conftest import FakeSupabase, _patch_db
 
 SECRET = "super-secret-bot-token"
@@ -74,8 +74,9 @@ def config(**overrides) -> StrategyConfigInput:
     return StrategyConfigInput.model_validate(base)
 
 
-def rule(indicator="price", comparator="<", value=100.0, **params):
-    return {"indicator": indicator, "comparator": comparator, "value": value, "params": params}
+def rule(indicator="price", comparator="<", value=100.0, delta_pct=0.0, **params):
+    return {"indicator": indicator, "comparator": comparator, "value": value,
+            "params": params, "delta_pct": delta_pct}
 
 
 def last_ms(df) -> int:
@@ -484,6 +485,66 @@ def test_evaluation_requires_a_closed_candle():
     df = candles([100.0, 101.0])
     with pytest.raises(ValueError):
         evaluate_live_signal(df, config(), None, None, None, None, now_ms=0)
+
+
+def test_drawdown_regime_flagship_warmup_and_live_signals():
+    """The flagship 4H EMA 210/100 + Drawdown(240) preset, end to end on synthetic candles.
+
+    The drawdown gate is what makes this preset a long-biased strategy rather than a trend
+    flipper: a long exits on any break of EMA 210, but a short only opens once price is also
+    more than 30% below the 240-candle (40-day) high, so ordinary pullbacks sit in cash.
+    """
+    cfg = config(
+        timeframe="4h",
+        direction="both",
+        leverage=2.0,
+        buy_rules=[rule("price", ">", "ema_210", delta_pct=1.0)],
+        sell_rules=[rule("price", "<", "ema_210", delta_pct=1.0)],
+        short_rules=[rule("price", "<", "ema_100", delta_pct=1.0)],
+        cover_rules=[rule("price", ">", "ema_100", delta_pct=1.0)],
+        short_filters=[rule("drawdown", ">", 30.0, period=240)],
+        stop_loss_pct=18.0,
+    )
+    # The 240-candle drawdown window is the slowest indicator, so warm-up is driven by it.
+    assert live_signals.required_warmup_candles(cfg) == 240 * WARMUP_MULTIPLIER + WARMUP_BUFFER == 770
+    # 770 4H candles is 128.3 days of history; the fetch window has to cover at least that.
+    assert bot_runner.lookback_days(cfg) >= 129
+
+    def ramp(start, end, n):
+        return [start + (end - start) * (i + 1) / n for i in range(n)]
+
+    # 200 flat candles seed EMA 210 at ~100, then a rally, a mild dip, and a deep bear leg.
+    df = candles(
+        [100.0] * 200 + ramp(100.0, 112.0, 20) + ramp(112.0, 95.2, 20) + ramp(95.2, 69.4, 60),
+        freq="4h",
+    )
+    four_hours = 4 * HOUR_MS
+
+    def at(index: int, side=None, entry=None):
+        """Evaluate as of the close of candle ``index`` (everything after it is still unseen)."""
+        return evaluate_live_signal(df, cfg, side, entry, entry, None,
+                                    now_ms=candle_ms(df, index) + four_hours)
+
+    # 1. Rally: price clears EMA 210 by more than the 1% buffer, so the long opens.
+    opened = at(219)
+    assert opened.action == "open_long" and opened.reason == "buy_rule"
+    assert opened.reference_price == pytest.approx(112.0)
+    assert opened.stop_loss_price == pytest.approx(112.0 * 0.82)      # 18% below the fill
+
+    # 2. Mild dip: the long exits on the EMA 210 break but does *not* flip, because the 40-day
+    #    drawdown is only ~15% and the short's gate needs more than 30%.
+    dipped = at(239, side="long", entry=112.0)
+    assert dipped.action == "close_long" and dipped.reason == "sell_rule"
+    assert dipped.indicators_snapshot["drawdown_240"] < 30.0
+
+    # 3. Bear leg: more than 35% off the 240-candle high opens the short at an 18% inverted stop.
+    shorted = at(299)
+    assert shorted.action == "open_short" and shorted.reason == "short_rule"
+    assert shorted.reference_price == pytest.approx(69.4)
+    assert shorted.stop_loss_price == pytest.approx(69.4 * 1.18)      # 18% above the fill
+    snapshot = shorted.indicators_snapshot
+    assert snapshot["drawdown_240"] > 35.0
+    assert snapshot["ema_100"] > 69.4 and snapshot["ema_210"] > 69.4
 
 
 # ── Cooldown parity with the backtester ──────────────────────────────────────
