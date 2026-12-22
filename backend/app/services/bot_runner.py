@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -33,7 +34,13 @@ from app.config import settings
 from app.models import StrategyConfigInput
 from app.services.bot_crypto import WalletCredentials, env_wallet, vault_wallet
 from app.services.bot_store import BotStore, get_store, now_iso
-from app.services.data_fetcher import UNIT_MS, get_btc_data, parse_timeframe
+from app.services.data_fetcher import (
+    UNIT_MS,
+    WEEK_ORIGIN_MS,
+    get_btc_data,
+    parse_timeframe,
+    timeframe_ms,
+)
 from app.services.hyperliquid_client import (
     AccountSnapshot,
     ExecutionBroker,
@@ -44,7 +51,13 @@ from app.services.hyperliquid_client import (
     capped_leverage,
     liquidation_price,
 )
-from app.services.live_signals import LiveSignalDecision, evaluate_live_signal, required_warmup_candles
+from app.services.live_signals import (
+    LiveSignalDecision,
+    evaluate_live_signal,
+    required_warmup_candles,
+    stop_loss_price,
+    take_profit_price,
+)
 
 log = logging.getLogger(__name__)
 
@@ -87,13 +100,22 @@ def credentials_for(network: str, store: BotStore | None = None) -> WalletCreden
 
 
 def bot_config(bot: dict) -> StrategyConfigInput:
-    """Validated strategy config of a stored bot."""
+    """Validated strategy config of a stored bot, with the bot's own leverage folded in.
+
+    The bot record — not the saved strategy — owns the leverage a live position actually runs at,
+    so every leverage-sensitive calculation downstream (the isolated liquidation level and the
+    drawdown cap in :func:`~app.services.live_signals.protective_exit_reason`) has to read the
+    bot's value or it would protect a position that does not exist.
+    """
     try:
-        return StrategyConfigInput.model_validate(bot.get("config") or {})
+        cfg = StrategyConfigInput.model_validate(bot.get("config") or {})
     except Exception as exc:  # noqa: BLE001 - pydantic ValidationError and friends
         raise BotConfigError(
             f"This bot's strategy settings are no longer valid ({exc}). Recreate the bot."
         ) from None
+    if bot.get("leverage") is not None:
+        cfg.leverage = capped_leverage(bot["leverage"])
+    return cfg
 
 
 def bot_position(bot: dict) -> PositionSnapshot | None:
@@ -163,6 +185,61 @@ def _utc_date(now_ms: int | None = None) -> str:
     return when.date().isoformat()
 
 
+# ── Cooldown bookkeeping ─────────────────────────────────────────────────────
+#
+# The backtester's ``cooldown_candles`` counts *candles* since the exit, so a live bot has to know
+# which candle its last position left on. Rather than add a column (and a migration for both
+# SQLite and Supabase), the exit candle is written into the event that already records every
+# close, and read back from the bot's recent event history.
+
+def _candle_open_ms(ts_ms: int, timeframe: str) -> int:
+    """Open of the ``timeframe`` candle containing ``ts_ms`` (weeks open on Mondays)."""
+    _amount, unit = parse_timeframe(timeframe)
+    tf_ms = timeframe_ms(timeframe)
+    origin = WEEK_ORIGIN_MS if unit == "w" else 0
+    return origin + ((int(ts_ms) - origin) // tf_ms) * tf_ms
+
+
+def _parse_iso_ms(value: str | None) -> int | None:
+    """Epoch ms of a stored ISO-8601 UTC timestamp, or None when it cannot be read."""
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        when = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return int(when.timestamp() * 1000)
+
+
+def _last_exit_candle_ms(store: BotStore, bot_id: str, timeframe: str) -> int | None:
+    """Candle open of this bot's most recent exit, or None when it has never closed a position.
+
+    Newer events record ``exit_candle_ms`` explicitly; older rows (anything written before this
+    existed) fall back to the candle their ``created_at`` lands in, which is the same candle for
+    every close the runner itself performed.
+    """
+    for event in store.list_events(bot_id, limit=30):
+        kind = event.get("kind")
+        data = event.get("data") or {}
+        is_exit = kind == "position_closed" or (
+            kind == "position_reconciled" and data.get("was_side")
+        )
+        if not is_exit:
+            continue
+        recorded = data.get("exit_candle_ms")
+        if isinstance(recorded, int) and not isinstance(recorded, bool):
+            return int(recorded)
+        ts_ms = _parse_iso_ms(event.get("created_at"))
+        if ts_ms is not None:
+            return _candle_open_ms(ts_ms, timeframe)
+    return None
+
+
 # ── One tick ─────────────────────────────────────────────────────────────────
 
 def tick_bot_sync(bot_id: str, store: BotStore | None = None,
@@ -201,6 +278,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
     bot_id = bot["id"]
     config = bot_config(bot)
     broker = build_broker(bot, store)
+    # One clock for the whole tick, so every candle the tick stamps agrees with every other.
+    eval_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     patch: dict = {"last_heartbeat_at": now_iso()}
     orders: list[dict] = []
     events: list[dict] = []
@@ -231,7 +310,7 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         for warning in result.warnings:
             record_event("order_warning", warning, level="warning")
 
-    def close_now(reason: str) -> OrderExecutionResult | None:
+    def close_now(reason: str, exit_candle_ms: int | None = None) -> OrderExecutionResult | None:
         """Close the open position and fold the realised P&L into the bot's running totals."""
         position = bot_position(bot)
         if position is None:
@@ -250,7 +329,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             "position_closed",
             f"Closed {position.side} {position.size_btc:g} BTC at {result.avg_price:,.2f} "
             f"({reason}); realised ${realized:,.2f}",
-            data={"reason": reason, "realized_pnl_usd": realized},
+            data={"reason": reason, "realized_pnl_usd": realized,
+                  "exit_candle_ms": exit_candle_ms},
         )
         return result
 
@@ -264,6 +344,10 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             slippage_pct=float(bot.get("slippage_pct") or 0.5),
             sl_price=decision.stop_loss_price,
             tp_price=decision.take_profit_price,
+            # The decision's levels are priced off the mid; the broker re-anchors them to its real
+            # average fill so the native stop risks exactly the configured percentage.
+            sl_pct=config.stop_loss_pct,
+            tp_pct=config.take_profit_pct,
         )
         opened = broker.position  # paper brokers know their exact margin; live ones do not
         margin = opened.margin_usd if opened is not None else result.notional_usd / leverage
@@ -280,12 +364,16 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         if result.cash_usd is not None:
             apply(paper_equity_usd=result.cash_usd)
         record_order(result, decision.reason)
+        # Log the levels that are actually armed on the venue: they hang off the fill, not off the
+        # mid price the decision was priced from.
+        filled_sl = stop_loss_price(config, side, result.avg_price)
+        filled_tp = take_profit_price(config, side, result.avg_price)
         record_event(
             "position_opened",
             f"Opened {side} {result.size_btc:g} BTC at {result.avg_price:,.2f} ({decision.reason})",
             data={"reason": decision.reason, "notional_usd": result.notional_usd,
-                  "stop_loss_price": decision.stop_loss_price,
-                  "take_profit_price": decision.take_profit_price},
+                  "stop_loss_price": filled_sl,
+                  "take_profit_price": filled_tp},
         )
         return result
 
@@ -293,7 +381,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
 
     # 1. Reconcile the venue's truth into local state before deciding anything.
     if (bot.get("mode") in LIVE_MODES):
-        _reconcile(bot, snapshot, apply, record_event)
+        _reconcile(bot, snapshot, apply, record_event,
+                   exit_candle_ms=_candle_open_ms(eval_now_ms, config.timeframe))
 
     # 2. Daily loss circuit breaker (resets at 00:00 UTC).
     today = _utc_date(now_ms)
@@ -301,7 +390,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         apply(daily_pnl_usd=0.0, daily_pnl_date=today)
     breached, loss_pct = _daily_loss_breached(bot, snapshot)
     if breached:
-        close_now("circuit_breaker")
+        close_now("circuit_breaker",
+                  exit_candle_ms=_candle_open_ms(eval_now_ms, config.timeframe))
         apply(status="paused")
         record_event(
             "circuit_breaker",
@@ -316,6 +406,12 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
 
     # 3. Evaluate the strategy on closed candles only.
     df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+    # Only a flat bot with a cooldown needs to know when it last exited; everything else would be
+    # a wasted event query on every poll.
+    last_exit_candle_ms = (
+        _last_exit_candle_ms(store, bot_id, config.timeframe)
+        if config.cooldown_candles > 0 and not bot.get("position_side") else None
+    )
     decision = evaluate_live_signal(
         df,
         config,
@@ -325,6 +421,7 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         bot.get("last_candle_ms"),
         live_price=snapshot.btc_mid_price,
         now_ms=now_ms,
+        last_exit_candle_ms=last_exit_candle_ms,
     )
     apply(last_signal_summary=f"{decision.action}: {decision.reason}")
     if decision.updated_watermark is not None and bot.get("position_side"):
@@ -342,7 +439,14 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                                "indicators": decision.indicators_snapshot})
     else:
         if decision.closes_position:
-            close_now(decision.reason)
+            # A rule exit belongs to the candle whose rules fired; a protective stop fires on the
+            # live price, so it belongs to the candle that is forming right now.
+            rule_exit = decision.reason in ("sell_rule", "cover_rule", "buy_rule", "short_rule")
+            close_exit_candle_ms = (
+                decision.closed_candle_ms if rule_exit
+                else _candle_open_ms(eval_now_ms, config.timeframe)
+            )
+            close_now(decision.reason, exit_candle_ms=close_exit_candle_ms)
             if decision.opens_position:
                 # Flush the close before submitting the reversal leg so a failure on the open
                 # never leaves the DB claiming the closed position is still open.
@@ -356,8 +460,13 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                        orders=orders, events=events)
 
 
-def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event) -> None:
-    """Adopt the venue's position into local state (it is always the authority)."""
+def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
+               exit_candle_ms: int | None = None) -> None:
+    """Adopt the venue's position into local state (it is always the authority).
+
+    ``exit_candle_ms`` stamps the candle an externally closed position (a native Hyperliquid stop,
+    a manual close) left on, so the strategy's cooldown counts from it just like a local exit.
+    """
     stored_side = bot.get("position_side")
     stored_size = float(bot.get("position_size_btc") or 0.0)
     venue = snapshot.position
@@ -369,7 +478,8 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event) -> Non
                 "The exchange reports no BTC position: it was closed manually or by an "
                 "exchange-side stop. Local state has been cleared.",
                 level="warning",
-                data={"was_side": stored_side, "was_size_btc": stored_size},
+                data={"was_side": stored_side, "was_size_btc": stored_size,
+                      "exit_candle_ms": exit_candle_ms},
             )
         return
     if stored_side != venue.side or abs(stored_size - venue.size_btc) > SIZE_EPSILON:

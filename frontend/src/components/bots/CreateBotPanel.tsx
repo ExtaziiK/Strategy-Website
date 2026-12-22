@@ -43,7 +43,7 @@ export function CreateBotPanel({
       return `saved:${initialStrategyId}`;
     }
     if (strategies.length > 0) return `saved:${strategies[0].id}`;
-    return `template:${TEMPLATES.find((t) => t.key === "ema-regime-ls")?.key ?? TEMPLATES[0].key}`;
+    return `template:${TEMPLATES.find((t) => t.key === "ema-4h-regime-ls")?.key ?? TEMPLATES[0].key}`;
   }, [initialStrategyId, strategies]);
 
   const [manualSource, setManualSource] = useState<string | null>(null);
@@ -70,7 +70,7 @@ export function CreateBotPanel({
   const [leverageOverride, setLeverageOverride] = useState<number | null>(null);
   const [maxPositionOverride, setMaxPositionOverride] = useState<number | null>(null);
   const [dailyLossEnabled, setDailyLossEnabled] = useState(true);
-  const [dailyLossPct, setDailyLossPct] = useState<number>(5);
+  const [dailyLossOverride, setDailyLossOverride] = useState<number | null>(null);
   const [slippagePct, setSlippagePct] = useState<number>(0.5);
   const [syncNativeSlTp, setSyncNativeSlTp] = useState(true);
   const [confirmMainnet, setConfirmMainnet] = useState(false);
@@ -80,6 +80,15 @@ export function CreateBotPanel({
   const name = nameOverride ?? (selected ? `${selected.name} Bot` : "");
   const leverage = leverageOverride ?? (selected ? leverageOf(selected.config) : 1);
   const maxPositionUsd = maxPositionOverride ?? Math.max(10, Math.round(capitalUsd * leverage));
+
+  const cfg = selected?.config;
+  // Leverage multiplies what a stop costs the isolated margin: a 3% stop at 2× is 6% of margin.
+  // The daily cap has to sit clear of that, or it closes and pauses the bot before the strategy's
+  // own stop ever gets to do its job — so it defaults to twice one stop, clamped to 5-25%.
+  const stopLossMarginPct = cfg?.stop_loss_pct ? Number((cfg.stop_loss_pct * leverage).toFixed(2)) : 0;
+  const defaultDailyLossPct =
+    stopLossMarginPct > 0 ? Math.min(25, Math.max(5, Math.ceil(stopLossMarginPct * 2))) : 5;
+  const dailyLossPct = dailyLossOverride ?? defaultDailyLossPct;
 
   const missingWallet =
     (mode === "testnet" && !wallets?.testnet.configured) || (mode === "mainnet" && !wallets?.mainnet.configured);
@@ -123,7 +132,6 @@ export function CreateBotPanel({
     }
   };
 
-  const cfg = selected?.config;
   const dir = cfg ? directionOf(cfg) : "long";
   const sideBadge = cfg ? directionBadge(cfg) : null;
   const risks = cfg ? riskBadges(cfg) : [];
@@ -150,6 +158,7 @@ export function CreateBotPanel({
                 setNameOverride(null);
                 setLeverageOverride(null);
                 setMaxPositionOverride(null);
+                setDailyLossOverride(null);
               }}
             >
               {strategies.length > 0 && (
@@ -287,7 +296,7 @@ export function CreateBotPanel({
               <div className="mt-2 max-w-[140px]">
                 <NumberInput
                   value={dailyLossPct}
-                  onChange={(v) => setDailyLossPct(v ?? 5)}
+                  onChange={(v) => setDailyLossOverride(v ?? defaultDailyLossPct)}
                   min={0.5}
                   max={100}
                   step={0.5}
@@ -309,6 +318,15 @@ export function CreateBotPanel({
             </div>
           </div>
         </div>
+
+        {dailyLossEnabled && stopLossMarginPct > 0 && dailyLossPct <= stopLossMarginPct && (
+          <Alert tone="warn" title="Daily loss cap is tighter than one stop loss">
+            At {leverage}× leverage this strategy&apos;s {cfg?.stop_loss_pct}% stop loss costs{" "}
+            <strong>{stopLossMarginPct}% of margin</strong>, so a {dailyLossPct}% daily loss limit closes the position
+            and pauses the bot before the stop ever triggers. Raise the cap above {stopLossMarginPct}% to let the
+            strategy manage its own risk.
+          </Alert>
+        )}
 
         {liveBlocked && (
           <Alert tone="warn" title="Live trading is locked">

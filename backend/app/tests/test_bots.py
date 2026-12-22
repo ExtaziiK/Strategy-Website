@@ -82,10 +82,17 @@ def last_ms(df) -> int:
     return int(df["timestamp"].iloc[-1].value // 1_000_000)
 
 
+def candle_ms(df, i: int) -> int:
+    """Open of candle ``i`` in epoch ms."""
+    return int(df["timestamp"].iloc[i].value // 1_000_000)
+
+
 # Only the final candle dips below 100, so exactly one buy signal exists.
 LONG_CLOSES = [200.0] * 299 + [90.0]
 # Only the final candle rises above 150.
 SHORT_CLOSES = [100.0] * 299 + [200.0]
+# Candles 299..304 all sit below 100, so the buy rule can fire again after a cooldown.
+COOLDOWN_CLOSES = [200.0] * 299 + [90.0] * 6
 
 
 @pytest.fixture
@@ -467,15 +474,78 @@ def test_indicator_snapshot_and_warmup():
     assert decision.indicators_snapshot["rsi_14"] > 50
     assert "ema_200" in decision.indicators_snapshot
     assert decision.indicators_snapshot["price"] == pytest.approx(499.0)
-    # EMA 200 needs far more than the 300-candle floor.
-    assert live_signals.required_warmup_candles(cfg) == 250 or \
-        live_signals.required_warmup_candles(cfg) == 300
+    # An EMA only converges on its true value, so warm-up is 3x the slowest period plus a buffer.
+    assert live_signals.required_warmup_candles(cfg) == 650
+    assert live_signals.required_warmup_candles(
+        config(filters=[rule("ema", ">", 10.0, period=400)])) == 1250
 
 
 def test_evaluation_requires_a_closed_candle():
     df = candles([100.0, 101.0])
     with pytest.raises(ValueError):
         evaluate_live_signal(df, config(), None, None, None, None, now_ms=0)
+
+
+# ── Cooldown parity with the backtester ──────────────────────────────────────
+
+def test_live_cooldown_blocks_reentry_and_unlocks_on_exact_candle():
+    """``backtester.can_open``: ``i - last_exit_index > cooldown``, not ``>=``."""
+    df = candles(LONG_CLOSES)
+    cfg = config(buy_rules=[rule(value=100.0)], cooldown_candles=3)
+    now_ms = last_ms(df) + HOUR_MS
+    exit_candle = last_ms(df)
+
+    # Nothing has ever exited, so there is nothing to wait for.
+    assert evaluate_live_signal(df, cfg, None, None, None, None,
+                                now_ms=now_ms).action == "open_long"
+
+    for elapsed in range(4):                     # elapsed <= cooldown stays blocked
+        remaining = 3 - elapsed + 1
+        decision = evaluate_live_signal(
+            df, cfg, None, None, None, None, now_ms=now_ms,
+            last_exit_candle_ms=exit_candle - elapsed * HOUR_MS,
+        )
+        assert decision.action == "hold", elapsed
+        assert decision.reason == (
+            f"cooldown ({remaining} candle{'s' if remaining != 1 else ''} left)"
+        ), elapsed
+
+    unlocked = evaluate_live_signal(
+        df, cfg, None, None, None, None, now_ms=now_ms,
+        last_exit_candle_ms=exit_candle - 4 * HOUR_MS,
+    )
+    assert unlocked.action == "open_long" and unlocked.reason == "buy_rule"
+
+    # A cooldown of 0 never blocks, whatever the recorded exit candle is.
+    free = config(buy_rules=[rule(value=100.0)], cooldown_candles=0)
+    assert evaluate_live_signal(df, free, None, None, None, None, now_ms=now_ms,
+                                last_exit_candle_ms=exit_candle).action == "open_long"
+
+
+def test_live_cooldown_prevents_same_candle_flip():
+    """``close_position`` sets ``last_exit_index = i``, so a cooldown kills the same-candle flip."""
+    df = candles(SHORT_CLOSES)
+    now_ms = last_ms(df) + HOUR_MS
+    with_exit = dict(direction="both", buy_rules=[rule(value=1.0)],
+                     sell_rules=[rule(comparator=">", value=150.0)],
+                     short_rules=[rule(comparator=">", value=150.0)])
+
+    flipped = evaluate_live_signal(df, config(**with_exit), "long", 100.0, 100.0, None,
+                                   now_ms=now_ms)
+    assert flipped.action == "flip_long_to_short" and flipped.reason == "sell_rule"
+
+    cooled = evaluate_live_signal(df, config(**with_exit, cooldown_candles=1), "long", 100.0,
+                                  100.0, None, now_ms=now_ms)
+    assert cooled.action == "close_long" and cooled.reason == "sell_rule"
+
+    # Same for the reversal that *is* the exit, with no sell rules of its own.
+    no_exit = dict(direction="both", buy_rules=[rule(value=1.0)],
+                   short_rules=[rule(comparator=">", value=150.0)])
+    assert evaluate_live_signal(df, config(**no_exit), "long", 100.0, 100.0, None,
+                                now_ms=now_ms).action == "flip_long_to_short"
+    gated = evaluate_live_signal(df, config(**no_exit, cooldown_candles=1), "long", 100.0, 100.0,
+                                 None, now_ms=now_ms)
+    assert gated.action == "close_long" and gated.reason == "short_rule"
 
 
 # ── Paper broker ─────────────────────────────────────────────────────────────
@@ -643,6 +713,27 @@ def test_hyperliquid_places_native_sl_and_tp(hl):
         assert name == "BTC" and is_buy is False and reduce_only is True
         assert limit_px == pytest.approx(price)
         assert order_type == {"trigger": {"triggerPx": price, "isMarket": True, "tpsl": kind}}
+
+
+def test_hyperliquid_native_sl_tp_anchors_to_actual_fill_price(hl):
+    """The trigger hangs off the real average fill, never the stale mid the decision used."""
+    broker, _, exchange = hl
+    exchange.open_response = fill(0.02469, 49_000.0)    # filled $1,000 below the 50,000 mid
+    broker.open_position("long", 1000.0, 1.0, 1e9, 0.5,
+                         sl_price=48_500.0, tp_price=53_000.0, sl_pct=3.0, tp_pct=6.0)
+    sl, tp = (c for c in exchange.calls if c[0] == "order")
+    assert sl[4] == pytest.approx(49_000.0 * 0.97)      # not 50_000 * 0.97 == the sl_price given
+    assert sl[4] != pytest.approx(48_500.0)
+    assert tp[4] == pytest.approx(49_000.0 * 1.06)
+
+    # A short's stop sits above its fill, and the explicit prices stay the fallback.
+    exchange.calls.clear()
+    broker.open_position("short", 1000.0, 1.0, 1e9, 0.5, sl_price=48_500.0, sl_pct=3.0)
+    assert next(c for c in exchange.calls if c[0] == "order")[4] == pytest.approx(49_000.0 * 1.03)
+
+    exchange.calls.clear()
+    broker.open_position("long", 1000.0, 1.0, 1e9, 0.5, sl_price=48_500.0)
+    assert next(c for c in exchange.calls if c[0] == "order")[4] == pytest.approx(48_500.0)
 
 
 def test_hyperliquid_short_triggers_buy_back(hl):
@@ -1160,6 +1251,86 @@ def test_lookback_covers_the_warmup_window():
     assert bot_runner.lookback_days(config(timeframe="1h")) >= 300 / 24
     assert bot_runner.lookback_days(config(timeframe="1d")) >= 300
     assert bot_runner.lookback_days(config(timeframe="1w")) <= 3650
+
+
+def test_bot_config_syncs_bot_leverage():
+    """The bot record owns the leverage a live position runs at, not the saved strategy."""
+    base_cfg = config().model_dump()
+    assert base_cfg["leverage"] == pytest.approx(1.0)
+
+    assert bot_runner.bot_config({"config": base_cfg}).leverage == pytest.approx(1.0)
+    assert bot_runner.bot_config({"config": base_cfg, "leverage": 2.0}).leverage == pytest.approx(2.0)
+    # ...clamped to the same hard cap the broker enforces.
+    assert bot_runner.bot_config({"config": base_cfg, "leverage": 99.0}).leverage == pytest.approx(20.0)
+    assert bot_runner.bot_config(
+        {"config": config(leverage=5.0).model_dump(), "leverage": 3.0},
+    ).leverage == pytest.approx(3.0)
+
+
+def test_runner_enforces_cooldown_after_stop_and_reconcile(
+        api, monkeypatch, store, fake_price, fake_candles):
+    """A cooldown counts candles from the real exit, whether this process or the venue closed it."""
+    df = candles(COOLDOWN_CLOSES)
+    fake_candles["df"] = df
+
+    # -- 1. A local protective stop closed the position -----------------------
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "cooldown", "capital_usd": 1000.0, "leverage": 1.0, "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=100.0)], stop_loss_pct=5.0,
+                                  cooldown_candles=2).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert opened.decision.action == "open_long"
+
+    fake_price["price"] = 80.0                              # through the 5% stop at 85.50
+    stopped = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 60_000)
+    assert stopped.decision.action == "close_long" and stopped.decision.reason == "stop_loss"
+    closed_event = next(e for e in store.list_events(bot_id) if e["kind"] == "position_closed")
+    assert closed_event["data"]["exit_candle_ms"] == candle_ms(df, 300)
+
+    # The exit landed on candle 300, so candles 300, 301 and 302 are all still inside the cooldown.
+    fake_price["price"] = 90.0
+    for index, remaining in ((301, 3), (302, 2), (303, 1)):
+        held = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, index))
+        assert held.decision.action == "hold", index
+        assert held.decision.reason == (
+            f"cooldown ({remaining} candle{'s' if remaining != 1 else ''} left)"
+        ), index
+        assert store.get_bot(bot_id)["position_side"] is None
+
+    reopened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 304))
+    assert reopened.decision.action == "open_long" and reopened.decision.reason == "buy_rule"
+
+    # -- 2. The exchange closed it (a native Hyperliquid stop) ----------------
+    info, exchange = FakeInfo(), FakeExchange()
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: exchange)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_account_address", TEST_ACCOUNT)
+    monkeypatch.setattr(settings, "hyperliquid_testnet_api_private_key", TEST_KEY)
+
+    live_id = api.post("/bots/", headers=AUTH, json={
+        "name": "cooldown-live", "mode": "testnet", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=100.0)], cooldown_candles=2).model_dump(),
+    }).json()["id"]
+    store.update_bot(live_id, {"position_side": "long", "position_size_btc": 0.02,
+                               "entry_price": 49_000.0})
+
+    adopted = bot_runner.tick_bot_sync(live_id, store, now_ms=candle_ms(df, 301))
+    assert adopted.bot["position_side"] is None             # the venue reports flat
+    reconciled = next(e for e in store.list_events(live_id) if e["kind"] == "position_reconciled")
+    assert reconciled["data"]["exit_candle_ms"] == candle_ms(df, 301)
+    assert adopted.decision.action == "hold" and adopted.decision.reason.startswith("cooldown")
+
+    blocked = bot_runner.tick_bot_sync(live_id, store, now_ms=candle_ms(df, 304))
+    assert blocked.decision.reason == "cooldown (1 candle left)"
+
+    live_open = bot_runner.tick_bot_sync(live_id, store, now_ms=candle_ms(df, 304) + HOUR_MS)
+    assert live_open.decision.action == "open_long"
+    assert store.get_bot(live_id)["position_side"] == "long"
 
 
 def test_hyperliquid_trigger_price_respects_five_sig_figs(monkeypatch):

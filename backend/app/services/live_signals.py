@@ -61,6 +61,11 @@ LiveAction = Literal[
 # Donchian channel equals the backtested one instead of still converging.
 WARMUP_BUFFER = 50
 MIN_WARMUP_CANDLES = 300
+# An EMA seeded from a short window never forgets its seed exactly, it only decays towards the
+# true value: after ``k`` periods the seed's weight is ``(1 - 2/(p+1))**(k*p) ≈ e**(-2k)``. One
+# period still carries ~13.5% of the seed, two ~1.8%, three ~0.25% — so 3x the slowest period
+# brings the live EMA within 0.3% of the backtested one, which no rule can resolve.
+WARMUP_MULTIPLIER = 3
 
 # Raw OHLCV columns, excluded from the indicator snapshot sent to the UI.
 _OHLCV = ("timestamp", "open", "high", "low", "close", "volume")
@@ -118,8 +123,12 @@ def max_indicator_period(config: StrategyConfig) -> int:
 
 
 def required_warmup_candles(config: StrategyConfig) -> int:
-    """Closed candles to fetch before a live evaluation matches the backtester."""
-    return max(MIN_WARMUP_CANDLES, max_indicator_period(config) + WARMUP_BUFFER)
+    """Closed candles to fetch before a live evaluation matches the backtester.
+
+    ``WARMUP_MULTIPLIER`` periods, not one: a recursive indicator (EMA, RSI, ATR) converges on its
+    true value instead of reaching it, and only ~3x its period drives the seeding error below 0.3%.
+    """
+    return max(MIN_WARMUP_CANDLES, max_indicator_period(config) * WARMUP_MULTIPLIER + WARMUP_BUFFER)
 
 
 def closed_candles(df: pd.DataFrame, timeframe: str, now_ms: int) -> tuple[pd.DataFrame, np.ndarray]:
@@ -313,16 +322,23 @@ def evaluate_live_signal(
     last_candle_ms: int | None,
     live_price: float | None = None,
     now_ms: int | None = None,
+    last_exit_candle_ms: int | None = None,
 ) -> LiveSignalDecision:
     """Decide what an open bot should do, from raw OHLCV candles.
 
     ``df`` is raw market data (``timestamp``/OHLCV); the indicator columns the rules need are
     computed here, over the closed candles only. ``now_ms`` exists for deterministic tests and
     defaults to the wall clock.
+
+    ``last_exit_candle_ms`` is the open of the candle the last position exited on. It reproduces
+    the backtester's ``cooldown_candles`` gate (``can_open``): entries stay blocked until strictly
+    more than ``cooldown`` candles have passed since that exit.
     """
     if len(df) == 0:
         raise ValueError("No candles to evaluate")
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cooldown = max(int(config.cooldown_candles or 0), 0)
+    tf_ms = timeframe_ms(config.timeframe)
 
     closed_df, _ = closed_candles(df, config.timeframe, now_ms)
     if len(closed_df) == 0:
@@ -393,6 +409,16 @@ def evaluate_live_signal(
     direction = _direction(config.direction)
 
     if current_side is None:
+        if cooldown > 0 and last_exit_candle_ms is not None:
+            # ``backtester.can_open``: ``i - last_exit_index > cooldown``, so the exit candle
+            # itself counts as elapsed 0 and the gate opens on elapsed == cooldown + 1.
+            elapsed = (last_closed_ms - int(last_exit_candle_ms)) // tf_ms
+            if elapsed <= cooldown:
+                remaining = cooldown - elapsed + 1
+                return decide(
+                    "hold",
+                    f"cooldown ({remaining} candle{'s' if remaining != 1 else ''} left)",
+                )
         long_fired = verdict.entry["long"] and verdict.gate["long"]
         short_fired = verdict.entry["short"] and verdict.gate["short"]
         if long_fired:
@@ -415,9 +441,15 @@ def evaluate_live_signal(
     flip_fired = (
         direction == "both" and verdict.entry[opposite] and verdict.gate[opposite]
     )
+    # ``close_position`` sets ``last_exit_index = i``, so on the exit candle itself ``can_open(i)``
+    # is ``i - i > cooldown`` — false for any cooldown at all. A reversal therefore only exists
+    # when the strategy has no cooldown; otherwise the position merely closes and the flat branch
+    # above serves out the wait. At ``cooldown == 0`` this is the previous behaviour exactly.
+    can_flip = flip_fired and cooldown == 0
     if verdict.exit[current_side]:
-        return decide(flip_action if flip_fired else close_action, exit_reason)
+        return decide(flip_action if can_flip else close_action, exit_reason)
     if flip_fired and not verdict.has_exit_rules[current_side]:
-        # With no exit rules of its own, the opposite entry signal *is* this side's exit.
-        return decide(flip_action, entry_reason)
+        # With no exit rules of its own, the opposite entry signal *is* this side's exit — the
+        # cooldown gates the reversal into the opposite side, never the exit.
+        return decide(flip_action if cooldown == 0 else close_action, entry_reason)
     return decide("hold", "no_signal")

@@ -231,7 +231,16 @@ class ExecutionBroker:
         slippage_pct: float,
         sl_price: float | None = None,
         tp_price: float | None = None,
+        sl_pct: float | None = None,
+        tp_pct: float | None = None,
     ) -> OrderExecutionResult:
+        """Open ``side``.
+
+        ``sl_price``/``tp_price`` are pre-computed levels (priced off the mid at decision time).
+        ``sl_pct``/``tp_pct`` are the strategy's percentages: a broker that learns its real average
+        fill price re-anchors the protective levels to it, so a slipped entry still risks exactly
+        the configured percentage. They are optional, and the explicit prices remain the fallback.
+        """
         raise NotImplementedError
 
     def close_position(
@@ -312,7 +321,11 @@ class PaperBroker(ExecutionBroker):
         slippage_pct: float,
         sl_price: float | None = None,
         tp_price: float | None = None,
+        sl_pct: float | None = None,
+        tp_pct: float | None = None,
     ) -> OrderExecutionResult:
+        # A paper fill is the mid price itself, so there is nothing to re-anchor: ``sl_pct`` and
+        # ``tp_pct`` are accepted only to keep the interface uniform.
         if self.position is not None:
             raise BrokerOrderError("A paper position is already open")
         price = self.btc_mid_price()
@@ -587,6 +600,8 @@ class HyperliquidBroker(ExecutionBroker):
         slippage_pct: float,
         sl_price: float | None = None,
         tp_price: float | None = None,
+        sl_pct: float | None = None,
+        tp_pct: float | None = None,
     ) -> OrderExecutionResult:
         lev = capped_leverage(leverage)
         notional = target_notional(margin_usd, lev, max_position_usd)
@@ -604,11 +619,21 @@ class HyperliquidBroker(ExecutionBroker):
         filled_size = filled_size or size
         avg_price = avg_price or price
 
+        # Re-anchor the protective levels to the price the order actually filled at. A market
+        # order can fill cents or hundreds of dollars away from the mid the decision was priced
+        # off, and a stop placed off that stale mid risks the wrong percentage of the margin.
+        effective_sl = (
+            avg_price * (1.0 - sl_pct / 100.0) if side == "long" else avg_price * (1.0 + sl_pct / 100.0)
+        ) if (sl_pct and sl_pct > 0) else sl_price
+        effective_tp = (
+            avg_price * (1.0 + tp_pct / 100.0) if side == "long" else avg_price * (1.0 - tp_pct / 100.0)
+        ) if (tp_pct and tp_pct > 0) else tp_price
+
         warnings: list[str] = []
         if self.sync_native_sl_tp:
             # Exchange-side protection, so a stop still fires if this process dies. Failures are
             # warnings: the entry is filled and must be recorded either way.
-            for level, kind in ((sl_price, "sl"), (tp_price, "tp")):
+            for level, kind in ((effective_sl, "sl"), (effective_tp, "tp")):
                 if level:
                     warning = self._place_trigger(side, filled_size, level, kind)
                     if warning:
