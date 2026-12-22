@@ -22,7 +22,11 @@ CHART_COLUMN_PREFIXES = (
     "stoch_k_", "stoch_d_",
     "adx_", "roc_", "volume_ratio_", "drawdown_",
 )
-CHART_COLUMNS = ("macd", "macd_signal", "macd_hist", "fear_greed")
+CHART_COLUMNS = (
+    "macd", "macd_signal", "macd_hist", "fear_greed",
+    "halving_days", "days_since_halving", "days_to_halving",
+    "month_of_year", "day_of_week", "day_of_month",
+)
 STORED_EQUITY_POINTS = 1500  # stored curves are downsampled; the live response has every candle
 
 

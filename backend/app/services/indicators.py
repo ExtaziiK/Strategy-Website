@@ -15,7 +15,29 @@ from app.services.sentiment_fetcher import get_fear_greed_series
 
 MACD_COLUMNS = ("macd", "macd_signal", "macd_hist")
 SENTIMENT_COLUMNS = ("fear_greed",)
-PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS  # indicators without a period suffix
+EVENT_COLUMNS = (
+    "halving_days",
+    "days_since_halving",
+    "days_to_halving",
+    "month_of_year",
+    "day_of_week",
+    "day_of_month",
+)
+PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS + EVENT_COLUMNS  # indicators without a period suffix
+
+# Canonical Bitcoin halving dates (UTC) plus projected future halvings (~1,458 days / 210,000 blocks)
+# so both historical backtests and live Hyperliquid bots transition across cycles cleanly.
+BTC_HALVING_DATES = (
+    "2012-11-28",  # block 210,000
+    "2016-07-09",  # block 420,000
+    "2020-05-11",  # block 630,000
+    "2024-04-20",  # block 840,000
+    "2028-04-17",  # projected block 1,050,000
+    "2032-04-14",  # projected block 1,260,000
+    "2036-04-11",  # projected block 1,470,000
+)
+_HALVING_EPOCH_DAYS = np.array(BTC_HALVING_DATES, dtype="datetime64[D]").astype(np.int64)
+_HALVING_CYCLE_STARTS = _HALVING_EPOCH_DAYS - 365
 
 DEFAULT_PERIODS = {
     "ema": 20,
@@ -246,6 +268,85 @@ def add_fear_greed(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _utc_timestamps(df: pd.DataFrame) -> pd.Series:
+    return pd.to_datetime(df["timestamp"], utc=True)
+
+
+def _utc_epoch_days(df: pd.DataFrame) -> np.ndarray:
+    """UTC calendar day ordinal (integer days since 1970-01-01) for every candle."""
+    if len(df) == 0:
+        return np.empty(0, dtype=np.int64)
+    ts = _utc_timestamps(df)
+    return ts.dt.floor("D").dt.tz_localize(None).to_numpy(dtype="datetime64[D]").astype(np.int64)
+
+
+def add_halving_days(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``halving_days``: signed UTC calendar days relative to the active BTC halving cycle.
+
+    Each cycle starts 365 days before its halving date, placing values in ``[-365, ~1095)``:
+    ``-180`` is 6 months prior, ``0`` is halving day, ``+365`` is 1 year after, ``+730`` is 2 years after.
+    """
+    days = _utc_epoch_days(df)
+    idx = np.clip(
+        np.searchsorted(_HALVING_CYCLE_STARTS, days, side="right") - 1,
+        0,
+        len(_HALVING_EPOCH_DAYS) - 1,
+    )
+    df["halving_days"] = (days - _HALVING_EPOCH_DAYS[idx]).astype(np.float64)
+    return df
+
+
+def add_days_since_halving(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``days_since_halving``: UTC calendar days elapsed since the most recent BTC halving."""
+    days = _utc_epoch_days(df)
+    idx = np.searchsorted(_HALVING_EPOCH_DAYS, days, side="right") - 1
+    out = np.full(len(days), np.nan, dtype=np.float64)
+    valid = idx >= 0
+    out[valid] = (days[valid] - _HALVING_EPOCH_DAYS[idx[valid]]).astype(np.float64)
+    df["days_since_halving"] = out
+    return df
+
+
+def add_days_to_halving(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``days_to_halving``: UTC calendar days remaining until the next BTC halving."""
+    days = _utc_epoch_days(df)
+    idx = np.searchsorted(_HALVING_EPOCH_DAYS, days, side="left")
+    out = np.full(len(days), np.nan, dtype=np.float64)
+    valid = idx < len(_HALVING_EPOCH_DAYS)
+    out[valid] = (_HALVING_EPOCH_DAYS[idx[valid]] - days[valid]).astype(np.float64)
+    df["days_to_halving"] = out
+    return df
+
+
+def add_month_of_year(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``month_of_year``: UTC calendar month (1 = Jan .. 12 = Dec)."""
+    df["month_of_year"] = _utc_timestamps(df).dt.month.to_numpy(dtype=np.float64)
+    return df
+
+
+def add_day_of_week(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``day_of_week``: UTC day of week (1 = Mon .. 7 = Sun)."""
+    df["day_of_week"] = (_utc_timestamps(df).dt.dayofweek + 1).to_numpy(dtype=np.float64)
+    return df
+
+
+def add_day_of_month(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``day_of_month``: UTC day of month (1 .. 31)."""
+    df["day_of_month"] = _utc_timestamps(df).dt.day.to_numpy(dtype=np.float64)
+    return df
+
+
+_PLAIN_ADDERS = {
+    "fear_greed": add_fear_greed,
+    "halving_days": add_halving_days,
+    "days_since_halving": add_days_since_halving,
+    "days_to_halving": add_days_to_halving,
+    "month_of_year": add_month_of_year,
+    "day_of_week": add_day_of_week,
+    "day_of_month": add_day_of_month,
+}
+
+
 # Every period indicator's column name -> the function that adds it. Functions that produce
 # several columns at once (Bollinger, Donchian, stochastic) appear under each of them.
 _ADDERS = {
@@ -273,8 +374,8 @@ def ensure_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
         return df
     if col in MACD_COLUMNS:
         return add_macd(df)
-    if col == "fear_greed":
-        return add_fear_greed(df)
+    if col in _PLAIN_ADDERS:
+        return _PLAIN_ADDERS[col](df)
     match = _PERIOD_REF_RE.match(col)
     if not match:
         raise ValueError(f"Unknown indicator column '{col}'")

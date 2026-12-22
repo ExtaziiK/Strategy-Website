@@ -39,12 +39,46 @@ const STEPS: Record<string, number> = {
   macd_hist: 0.5,
 };
 
-const SUFFIXES: Record<string, string> = { roc: "%", drawdown: "%", volume_ratio: "×" };
+const SUFFIXES: Record<string, string> = {
+  roc: "%",
+  drawdown: "%",
+  volume_ratio: "×",
+  halving_days: "d",
+  days_since_halving: "d",
+  days_to_halving: "d",
+};
+
+/** Min/max numeric bounds for indicators whose valid range is not 0–100. */
+const BOUNDS: Record<string, [number, number]> = {
+  volume_ratio: [0, Infinity],
+  halving_days: [-365, 1100],
+  days_since_halving: [0, 1500],
+  days_to_halving: [0, 1500],
+  month_of_year: [1, 12],
+  day_of_week: [1, 7],
+  day_of_month: [1, 31],
+};
+
+/** Whole-number event and calendar indicators. */
+const INTEGER_INDICATORS: ReadonlySet<string> = new Set([
+  "halving_days",
+  "days_since_halving",
+  "days_to_halving",
+  "month_of_year",
+  "day_of_week",
+  "day_of_month",
+]);
 
 /** A one-line reminder of how to read the less obvious indicators. */
 const HINTS: Record<string, string> = {
   fear_greed: "0–24 Extreme Fear · 25–44 Fear · 45–55 Neutral · 56–74 Greed · 75–100 Extreme Greed",
   drawdown: "% below the N-candle rolling high; 0 = at high",
+  halving_days: "−180 = 6m pre · 0 = halving · 365 = +1y · 730 = +2y (UTC)",
+  days_since_halving: "UTC days elapsed since the most recent BTC halving (0 on halving day)",
+  days_to_halving: "UTC days remaining until the next BTC halving (0 on halving day)",
+  month_of_year: "1 = Jan · 4 = Apr · 10 = Oct · 12 = Dec (UTC)",
+  day_of_week: "1 = Mon · 5 = Fri · 6 = Sat · 7 = Sun (UTC)",
+  day_of_month: "Calendar day of month: 1–31 (UTC)",
 };
 
 export function RuleEditor({
@@ -62,6 +96,8 @@ export function RuleEditor({
   const hasPeriod = PERIOD_INDICATORS.has(rule.indicator);
   const isSeries = value.kind !== "number";
   const bounded = BOUNDED_INDICATORS.has(rule.indicator);
+  const [minBound, maxBound] = bounded ? [0, 100] : (BOUNDS[rule.indicator] ?? [-Infinity, Infinity]);
+  const integerValue = INTEGER_INDICATORS.has(rule.indicator);
   const hint = HINTS[rule.indicator];
 
   const setKind = (kind: ValueKind) =>
@@ -132,9 +168,10 @@ export function RuleEditor({
             size="sm"
             aria-label="Value"
             value={value.number}
+            integer={integerValue}
             step={STEPS[rule.indicator] ?? 1}
-            min={bounded ? 0 : rule.indicator === "volume_ratio" ? 0 : -Infinity}
-            max={bounded ? 100 : Infinity}
+            min={minBound}
+            max={maxBound}
             suffix={SUFFIXES[rule.indicator]}
             onChange={(n) => onChange({ ...rule, value: n })}
             className="w-[5.5rem] shrink-0"

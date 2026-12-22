@@ -51,6 +51,17 @@ export const INDICATOR_GROUPS: IndicatorGroup[] = [
     label: "Sentiment",
     options: [{ value: "fear_greed", label: "Fear & Greed Index" }],
   },
+  {
+    label: "Events & Cycles",
+    options: [
+      { value: "halving_days", label: "Days from BTC Halving" },
+      { value: "days_since_halving", label: "Days since Halving" },
+      { value: "days_to_halving", label: "Days to next Halving" },
+      { value: "month_of_year", label: "Month of Year (1–12)" },
+      { value: "day_of_week", label: "Day of Week (1–7)" },
+      { value: "day_of_month", label: "Day of Month (1–31)" },
+    ],
+  },
 ];
 
 /** The same indicators as a flat list. */
@@ -116,7 +127,13 @@ export type ValueKind =
   | "roc"
   | "volume_ratio"
   | "drawdown"
-  | "fear_greed";
+  | "fear_greed"
+  | "halving_days"
+  | "days_since_halving"
+  | "days_to_halving"
+  | "month_of_year"
+  | "day_of_week"
+  | "day_of_month";
 
 const KIND_LABELS: Record<ValueKind, string> = {
   number: "Number",
@@ -140,6 +157,12 @@ const KIND_LABELS: Record<ValueKind, string> = {
   volume_ratio: "Volume Ratio",
   drawdown: "Drawdown from High %",
   fear_greed: "Fear & Greed Index",
+  halving_days: "Days from BTC Halving",
+  days_since_halving: "Days since Halving",
+  days_to_halving: "Days to next Halving",
+  month_of_year: "Month of Year",
+  day_of_week: "Day of Week",
+  day_of_month: "Day of Month",
 };
 
 type Family =
@@ -152,7 +175,12 @@ type Family =
   | "roc"
   | "volume_ratio"
   | "drawdown"
-  | "fear_greed";
+  | "fear_greed"
+  | "halving_days"
+  | "halving_distance"
+  | "month_of_year"
+  | "day_of_week"
+  | "day_of_month";
 
 const FAMILIES: Record<string, Family> = {
   price: "price",
@@ -175,6 +203,12 @@ const FAMILIES: Record<string, Family> = {
   volume_ratio: "volume_ratio",
   drawdown: "drawdown",
   fear_greed: "fear_greed",
+  halving_days: "halving_days",
+  days_since_halving: "halving_distance",
+  days_to_halving: "halving_distance",
+  month_of_year: "month_of_year",
+  day_of_week: "day_of_week",
+  day_of_month: "day_of_month",
 };
 
 function family(indicator: string): Family {
@@ -192,6 +226,11 @@ const FAMILY_KINDS: Record<Family, ValueKind[]> = {
   volume_ratio: ["number", "volume_ratio"],
   drawdown: ["number", "drawdown"],
   fear_greed: ["number"],
+  halving_days: ["number"],
+  halving_distance: ["number", "days_since_halving", "days_to_halving"],
+  month_of_year: ["number"],
+  day_of_week: ["number"],
+  day_of_month: ["number"],
 };
 
 /** Comparison targets that make sense for an indicator (plus the current one, if unusual). */
@@ -204,7 +243,19 @@ export function valueKindsFor(indicator: string, current: ValueKind): { value: V
 // Longest alternative first, so "bb_upper_20" never matches a shorter prefix (same as the backend).
 const PERIOD_PATTERN = [...PERIOD_INDICATORS].sort((a, b) => b.length - a.length || a.localeCompare(b)).join("|");
 const PERIOD_RE = new RegExp(`^(${PERIOD_PATTERN})_(\\d+)$`);
-const PLAIN_SERIES: ReadonlySet<string> = new Set(["price", "macd", "macd_signal", "macd_hist", "fear_greed"]);
+const PLAIN_SERIES: ReadonlySet<string> = new Set([
+  "price",
+  "macd",
+  "macd_signal",
+  "macd_hist",
+  "fear_greed",
+  "halving_days",
+  "days_since_halving",
+  "days_to_halving",
+  "month_of_year",
+  "day_of_week",
+  "day_of_month",
+]);
 
 export interface ParsedValue {
   kind: ValueKind;
@@ -251,6 +302,16 @@ function defaultThreshold(indicator: string): number {
       return 20;
     case "fear_greed":
       return 25;
+    case "halving_days":
+      return -180;
+    case "halving_distance":
+      return 365;
+    case "month_of_year":
+      return 10;
+    case "day_of_week":
+      return 5;
+    case "day_of_month":
+      return 15;
     case "atr":
       return 500;
     case "macd":
@@ -293,6 +354,12 @@ const DEFAULT_RULES: Record<string, [comparator: string, value: number | string]
   volume_ratio: [">", 1.5],
   drawdown: [">", 20],
   fear_greed: ["<", 25],
+  halving_days: [">", -180],
+  days_since_halving: ["<", 365],
+  days_to_halving: ["<", 180],
+  month_of_year: [">", 9],
+  day_of_week: ["<", 6],
+  day_of_month: ["<", 15],
 };
 
 export function defaultRule(indicator = "rsi"): StrategyRule {
@@ -334,6 +401,12 @@ const SERIES_LABELS: Record<string, string> = {
   volume_ratio: "Volume Ratio",
   drawdown: "Drawdown",
   fear_greed: "Fear & Greed",
+  halving_days: "Days from Halving",
+  days_since_halving: "Days since Halving",
+  days_to_halving: "Days to Halving",
+  month_of_year: "Month",
+  day_of_week: "Day of Week",
+  day_of_month: "Day of Month",
 };
 
 export function indicatorLabel(indicator: string, params?: Record<string, number>): string {
@@ -356,6 +429,17 @@ export function fearGreedZone(value: number): string {
   if (value <= 55) return "Neutral";
   if (value <= 74) return "Greed";
   return "Extreme Greed";
+}
+
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+export function monthName(value: number): string {
+  return MONTH_NAMES[Math.round(value) - 1] ?? String(Math.round(value));
+}
+
+export function dayOfWeekName(value: number): string {
+  return DAY_NAMES[Math.round(value) - 1] ?? String(Math.round(value));
 }
 
 export function valueLabel(value: number | string): string {

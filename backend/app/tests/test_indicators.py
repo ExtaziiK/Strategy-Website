@@ -6,13 +6,20 @@ from app.models import PERIOD_INDICATORS, StrategyRule
 from app.services import indicators as ind
 from app.services.indicators import (
     DEFAULT_PERIODS,
+    EVENT_COLUMNS,
     add_adx,
     add_atr,
     add_bollinger_bands,
+    add_day_of_month,
+    add_day_of_week,
+    add_days_since_halving,
+    add_days_to_halving,
     add_donchian,
     add_drawdown,
     add_fear_greed,
+    add_halving_days,
     add_macd,
+    add_month_of_year,
     add_roc,
     add_rsi,
     add_sma,
@@ -194,6 +201,70 @@ def test_fear_greed_is_fetched_once_and_reused(monkeypatch):
     assert calls == [10]
 
 
+# ── Event & calendar timeframe indicators ────────────────────────────────────
+
+def test_halving_days_aligns_with_halving_dates_and_wraps_365_days_prior():
+    dates = [
+        "2019-05-11",  # 366d before 2020-05-11 -> still in 2016 cycle (+1036d)
+        "2019-05-12",  # exact 365d before 2020-05-11 -> wraps to -365
+        "2019-11-13",  # 180d before 2020-05-11 -> -180
+        "2020-05-11",  # 3rd halving -> 0
+        "2021-05-11",  # 1y after 3rd halving -> +365
+        "2022-05-11",  # 2y after 3rd halving -> +730
+        "2023-04-20",  # 366d before 2024-04-20 -> still in 2020 cycle (+1074d)
+        "2023-04-21",  # exact 365d before 2024-04-20 -> wraps to -365
+        "2023-10-23",  # 180d before 2024-04-20 -> -180
+        "2024-04-20",  # 4th halving -> 0
+        "2025-04-20",  # 1y after 4th halving -> +365
+        "2026-04-20",  # 2y after 4th halving -> +730
+    ]
+    df = pd.DataFrame({"timestamp": pd.to_datetime(dates, utc=True)})
+    got = add_halving_days(df)["halving_days"].tolist()
+    assert got == [1036.0, -365.0, -180.0, 0.0, 365.0, 730.0, 1074.0, -365.0, -180.0, 0.0, 365.0, 730.0]
+
+
+def test_halving_days_is_constant_across_intraday_candles_and_handles_empty():
+    ts = pd.date_range("2024-04-20 00:00", periods=6, freq="4h", tz="UTC")
+    df = pd.DataFrame({"timestamp": ts})
+    assert add_halving_days(df)["halving_days"].tolist() == [0.0] * 6
+
+    empty = pd.DataFrame({"timestamp": pd.DatetimeIndex([], tz="UTC")})
+    assert len(add_halving_days(empty)["halving_days"]) == 0
+    assert len(add_days_since_halving(empty)["days_since_halving"]) == 0
+    assert len(add_days_to_halving(empty)["days_to_halving"]) == 0
+
+
+def test_days_since_and_days_to_halving():
+    dates = [
+        "2012-11-27",  # 1 day before 1st halving
+        "2012-11-28",  # 1st halving
+        "2024-04-19",  # 1 day before 4th halving
+        "2024-04-20",  # 4th halving
+        "2024-04-21",  # 1 day after 4th halving
+        "2036-04-12",  # 1 day after last projected halving
+    ]
+    df = pd.DataFrame({"timestamp": pd.to_datetime(dates, utc=True)})
+    since = add_days_since_halving(df)["days_since_halving"].to_numpy()
+    until = add_days_to_halving(df)["days_to_halving"].to_numpy()
+
+    assert np.isnan(since[0])
+    assert since[1:].tolist() == [0.0, 1439.0, 0.0, 1.0, 1.0]
+    assert until[:-1].tolist() == [1.0, 0.0, 1.0, 0.0, 1457.0]
+    assert np.isnan(until[-1])
+
+
+def test_calendar_timeframe_indicators():
+    # 2024-01-01 = Mon, 2024-02-29 = Thu (leap day), 2024-12-31 = Tue, 2024-04-21 = Sun
+    dates = ["2024-01-01", "2024-02-29", "2024-04-21", "2024-12-31"]
+    df = pd.DataFrame({"timestamp": pd.to_datetime(dates, utc=True)})
+    add_month_of_year(df)
+    add_day_of_week(df)
+    add_day_of_month(df)
+    assert df["month_of_year"].tolist() == [1.0, 2.0, 4.0, 12.0]
+    assert df["day_of_week"].tolist() == [1.0, 4.0, 7.0, 2.0]
+    assert df["day_of_month"].tolist() == [1.0, 29.0, 21.0, 31.0]
+
+
 # ── Dispatch ─────────────────────────────────────────────────────────────────
 
 def test_column_naming():
@@ -206,10 +277,18 @@ def test_column_naming():
     assert indicator_column("stoch_d", {}) == "stoch_d_14"
     assert indicator_column("drawdown", {}) == "drawdown_90"
     assert indicator_column("fear_greed", {}) == "fear_greed"
+    assert indicator_column("halving_days", {}) == "halving_days"
+    assert indicator_column("days_since_halving", {}) == "days_since_halving"
+    assert indicator_column("days_to_halving", {}) == "days_to_halving"
+    assert indicator_column("month_of_year", {}) == "month_of_year"
+    assert indicator_column("day_of_week", {}) == "day_of_week"
+    assert indicator_column("day_of_month", {}) == "day_of_month"
     assert indicator_column("vwap", {}) is None
     assert value_column("ema_200") == "ema_200"
     assert value_column(" Price ") == "close"
     assert value_column("Fear_Greed") == "fear_greed"
+    assert value_column("Halving_Days") == "halving_days"
+    assert value_column("days_to_halving") == "days_to_halving"
     assert value_column("donchian_high_55") == "donchian_high_55"
     assert value_column("volume_ratio_20") == "volume_ratio_20"
     assert value_column(30) is None
@@ -239,7 +318,9 @@ def test_compute_covers_every_new_indicator(monkeypatch):
     rules = [StrategyRule(indicator=name, params={}, comparator=">", value=1)
              for name in PERIOD_INDICATORS]
     rules.append(StrategyRule(indicator="fear_greed", params={}, comparator=">", value=50))
-    wanted = {f"{name}_{period}" for name, period in PERIOD_INDICATORS.items()} | {"fear_greed"}
+    for col in EVENT_COLUMNS:
+        rules.append(StrategyRule(indicator=col, params={}, comparator=">", value=0))
+    wanted = {f"{name}_{period}" for name, period in PERIOD_INDICATORS.items()} | {"fear_greed"} | set(EVENT_COLUMNS)
     assert required_columns(rules) == wanted
 
     df = compute_indicators(make_candles(150), rules)
@@ -253,5 +334,7 @@ def test_ensure_column_rejects_unknown():
         ensure_column(make_candles(10), "vwap_20")
     with pytest.raises(ValueError):
         ensure_column(make_candles(10), "fear_greed_20")
+    with pytest.raises(ValueError):
+        ensure_column(make_candles(10), "halving_days_14")
     with pytest.raises(ValueError):
         ensure_column(make_candles(10), "adx")  # a period indicator needs its suffix

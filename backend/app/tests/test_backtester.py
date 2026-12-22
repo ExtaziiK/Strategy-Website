@@ -1806,3 +1806,94 @@ def test_unleveraged_positions_are_never_liquidated(no_fees):
     out = run_backtest(df, leveraged_config(no_fees, "long", 1.0))
     (trade,) = out.result.trades
     assert trade.exit_reason == "end_of_data" and out.result.liquidations == 0
+
+
+# ── Event & calendar timeframes (pure + hybrid with technicals) ──────────────
+
+def test_btc_halving_cycle_longs_pre_halving_flips_short_at_1y_and_covers_at_2y(no_fees):
+    """Exact BTC halving cycle strategy across the 2020 and 2024 halvings."""
+    from app.services.indicators import compute_indicators
+
+    dates = pd.date_range("2019-06-01", "2026-06-01", freq="1D", tz="UTC")
+    # Synthetic cycle: price rises into halving+1y, falls during halving+1y..+2y.
+    halv_days = (dates - pd.Timestamp("2020-05-11", tz="UTC")).days
+    prices = np.where(
+        (dates >= pd.Timestamp("2019-11-13", tz="UTC")) & (dates <= pd.Timestamp("2021-05-12", tz="UTC")),
+        100.0 + (dates - pd.Timestamp("2019-11-13", tz="UTC")).days * 0.5,
+        np.where(
+            (dates > pd.Timestamp("2021-05-12", tz="UTC")) & (dates <= pd.Timestamp("2022-05-12", tz="UTC")),
+            373.0 - (dates - pd.Timestamp("2021-05-12", tz="UTC")).days * 0.4,
+            np.where(
+                (dates >= pd.Timestamp("2023-10-23", tz="UTC")) & (dates <= pd.Timestamp("2025-04-21", tz="UTC")),
+                200.0 + (dates - pd.Timestamp("2023-10-23", tz="UTC")).days * 0.5,
+                np.where(
+                    (dates > pd.Timestamp("2025-04-21", tz="UTC")) & (dates <= pd.Timestamp("2026-04-21", tz="UTC")),
+                    473.0 - (dates - pd.Timestamp("2025-04-21", tz="UTC")).days * 0.4,
+                    200.0,
+                ),
+            ),
+        ),
+    )
+    del halv_days
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": prices, "high": prices, "low": prices, "close": prices,
+        "volume": np.full(len(dates), 100.0),
+    })
+    config = StrategyConfig(
+        direction="both",
+        timeframe="1d",
+        buy_rules=[rule("halving_days", ">", -180), rule("halving_days", "<", 365)],
+        buy_logic="and",
+        sell_rules=[rule("halving_days", ">", 365)],
+        short_rules=[rule("halving_days", ">", 365), rule("halving_days", "<", 730)],
+        short_logic="and",
+        cover_rules=[rule("halving_days", ">", 730), rule("halving_days", "<", 365)],
+        cover_logic="or",
+        exchange=no_fees,
+    )
+    all_rules = config.buy_rules + config.sell_rules + config.short_rules + config.cover_rules
+    df = compute_indicators(df, all_rules)
+    result = run_backtest(df, config).result
+
+    assert [(t.side, t.entry_date[:10], t.exit_date[:10], t.exit_reason) for t in result.trades] == [
+        ("long", "2019-11-14", "2021-05-12", "sell_rule"),
+        ("short", "2021-05-12", "2022-05-12", "cover_rule"),
+        ("long", "2023-10-24", "2025-04-21", "sell_rule"),
+        ("short", "2025-04-21", "2026-04-21", "cover_rule"),
+    ]
+    assert result.win_rate == 100.0
+    assert (result.long_trades, result.short_trades) == (2, 2)
+
+
+def test_hybrid_technical_and_event_timeframe_strategy(no_fees):
+    """Technical indicators (EMA) and event timeframes (halving_days + month_of_year) compose cleanly."""
+    from app.services.indicators import compute_indicators
+
+    # Spanning 2023-09-01 (halving_days=-232, outside bull window) through 2023-11-30 (inside bull window, Oct/Nov)
+    dates = pd.date_range("2023-09-01", "2023-11-30", freq="1D", tz="UTC")
+    prices = np.linspace(100.0, 160.0, len(dates))  # steadily rising, so close > ema_10 throughout
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": prices, "high": prices, "low": prices, "close": prices,
+        "volume": np.full(len(dates), 100.0),
+    })
+    config = StrategyConfig(
+        direction="long",
+        timeframe="1d",
+        buy_rules=[rule("price", ">", "ema_10")],
+        sell_rules=[rule("month_of_year", ">", 10)],  # exit when November starts
+        filters=[
+            rule("halving_days", ">", -180),
+            rule("halving_days", "<", 365),
+            rule("month_of_year", "<", 11),           # only enter during October (or earlier)
+        ],
+        exchange=no_fees,
+    )
+    df = compute_indicators(df, config.buy_rules + config.sell_rules + config.filters)
+    trades = run_backtest(df, config).result.trades
+    # Technical buy_rule holds every day, so entry is gated until halving_days=-179 (2023-10-24),
+    # and calendar exit closes on the first day of November (2023-11-01).
+    assert [(t.side, t.entry_date[:10], t.exit_date[:10], t.exit_reason) for t in trades] == [
+        ("long", "2023-10-24", "2023-11-01", "sell_rule"),
+    ]

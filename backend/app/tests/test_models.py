@@ -42,6 +42,8 @@ def test_every_indicator_is_accepted(indicator):
 
 @pytest.mark.parametrize("ref", [
     "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+    "halving_days", "days_since_halving", "days_to_halving",
+    "month_of_year", "day_of_week", "day_of_month",
     "ema_200", "sma_50", "adx_14", "bb_upper_20", "donchian_low_55",
     "stoch_k_14", "volume_ratio_20", "drawdown_90", "roc_7",
 ])
@@ -49,7 +51,12 @@ def test_every_series_can_be_referenced_as_a_value(ref):
     assert RuleInput(indicator="price", comparator=">", value=ref.upper()).value == ref
 
 
-@pytest.mark.parametrize("ref", ["vwap", "vwap_20", "fear_greed_20", "adx", "ema_0", "ema_1001"])
+def test_event_indicators_accept_negative_thresholds():
+    rule = RuleInput(indicator="halving_days", params={"period": 14}, comparator=">", value="-180")
+    assert rule.params == {} and rule.value == -180.0
+
+
+@pytest.mark.parametrize("ref", ["vwap", "vwap_20", "fear_greed_20", "halving_days_14", "adx", "ema_0", "ema_1001"])
 def test_bad_references_are_rejected(ref):
     with pytest.raises(ValidationError):
         RuleInput(indicator="price", comparator=">", value=ref)

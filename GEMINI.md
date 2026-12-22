@@ -132,6 +132,14 @@ Gemini evaluates those suggestions and determines the final direction.
 
 Avoid unnecessary status messages. Focus on meaningful progress and verified results.
 
+## 6. AUTOMATIC DEPLOYMENT & RELEASE
+
+Once implementation passes all tests, lint, build, and diff review:
+
+- **Do NOT ask for permission to commit, push, or rebuild.**
+- Commit only the task's verified files (always preserving unrelated local modifications such as `.claude/settings.local.json`) and push directly to `origin/master` (which triggers GitHub Pages for the frontend).
+- Whenever `backend/` or `deploy/` files change, automatically update and rebuild the live VPS API (`ssh root@srv2249692 "cd /opt/backtester && git pull && docker compose -f deploy/vps/docker-compose.yml up -d --build"`) and verify `/health` and the updated endpoints before reporting completion.
+
 ## FINAL DIRECTIVE
 
 Operate as one coordinated engineering team with two specialized agents.

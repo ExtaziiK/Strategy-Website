@@ -422,3 +422,54 @@ def test_intrabar_fetch_failure_falls_back_gracefully(api, monkeypatch):
     resp = api.post("/backtest/", json={"config": {**RSI_CONFIG, "trailing_stop_pct": 4.0}})
     assert resp.status_code == 200
     assert "trailing_stop" in resp.json()
+
+
+def test_event_and_calendar_timeframe_series_reach_the_chart_and_round_trip(api):
+    config = {
+        "timeframe": "1d",
+        "direction": "both",
+        "buy_rules": [
+            {"indicator": "halving_days", "params": {}, "comparator": ">", "value": -180},
+            {"indicator": "halving_days", "params": {}, "comparator": "<", "value": 365},
+            {"indicator": "price", "params": {}, "comparator": ">", "value": "ema_20"},
+        ],
+        "sell_rules": [
+            {"indicator": "days_since_halving", "params": {}, "comparator": ">", "value": 365},
+        ],
+        "filters": [
+            {"indicator": "month_of_year", "params": {}, "comparator": ">", "value": 0},
+            {"indicator": "day_of_week", "params": {}, "comparator": "<", "value": 8},
+        ],
+        "short_rules": [
+            {"indicator": "days_to_halving", "params": {}, "comparator": ">", "value": 0},
+            {"indicator": "day_of_month", "params": {}, "comparator": ">", "value": 0},
+        ],
+        "cover_rules": [
+            {"indicator": "halving_days", "params": {}, "comparator": ">", "value": 730},
+        ],
+    }
+    saved = create(api, name="Halving Hybrid", config=config)["config"]
+    assert saved["buy_rules"][0]["indicator"] == "halving_days"
+    assert saved["buy_rules"][0]["value"] == -180.0
+
+    resp = api.post("/backtest/", json={"config": config})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    n = len(body["candles"]["time"])
+    expected = {
+        "ema_20",
+        "halving_days",
+        "days_since_halving",
+        "days_to_halving",
+        "month_of_year",
+        "day_of_week",
+        "day_of_month",
+    }
+    assert set(body["indicators"]) == expected
+    assert all(len(v) == n for v in body["indicators"].values())
+    # make_candles starts on 2024-01-01 (Monday, month 1, day 1, 110 days before 2024-04-20 halving).
+    assert body["indicators"]["halving_days"][0] == -110.0
+    assert body["indicators"]["days_to_halving"][0] == 110.0
+    assert body["indicators"]["month_of_year"][0] == 1.0
+    assert body["indicators"]["day_of_week"][0] == 1.0
+    assert body["indicators"]["day_of_month"][0] == 1.0

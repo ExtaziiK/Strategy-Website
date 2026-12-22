@@ -1,5 +1,5 @@
 export interface StrategyRule {
-  indicator: string; // price | ema | sma | rsi | atr | macd* | bb_* | donchian_* | stoch_* | adx | roc | volume_ratio | drawdown | fear_greed
+  indicator: string; // price | ema | sma | rsi | atr | macd* | bb_* | donchian_* | stoch_* | adx | roc | volume_ratio | drawdown | fear_greed | halving_days | days_since_halving | days_to_halving | month_of_year | day_of_week | day_of_month
   params: Record<string, number>; // { period } for the indicators that take one
   comparator: string; // > | < | crosses_above | crosses_below
   value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, fear_greed, ...

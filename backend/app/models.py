@@ -42,10 +42,14 @@ PERIOD_INDICATORS = {
     "drawdown": 90,
 }
 # Indicators that are a single series, with no period to choose.
-PLAIN_INDICATORS = ("price", "macd", "macd_signal", "macd_hist", "fear_greed")
+PLAIN_INDICATORS = (
+    "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+    "halving_days", "days_since_halving", "days_to_halving",
+    "month_of_year", "day_of_week", "day_of_month",
+)
 INDICATORS = PLAIN_INDICATORS + tuple(PERIOD_INDICATORS)
 
-_REF_HELP = ("price, macd, macd_signal, macd_hist, fear_greed, or <indicator>_<period> "
+_REF_HELP = (", ".join(PLAIN_INDICATORS) + ", or <indicator>_<period> "
              "(" + ", ".join(PERIOD_INDICATORS) + ")")
 _REF_RE = re.compile(
     r"^(?:" + "|".join(PLAIN_INDICATORS)
@@ -112,6 +116,8 @@ class RuleInput(StrategyRule):
     # Kept in sync with INDICATORS by test_models.test_indicator_literal_matches_indicators.
     indicator: Literal[
         "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+        "halving_days", "days_since_halving", "days_to_halving",
+        "month_of_year", "day_of_week", "day_of_month",
         "ema", "sma", "rsi", "atr",
         "bb_upper", "bb_middle", "bb_lower",
         "donchian_high", "donchian_low",

@@ -23,7 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { ToggleChip } from "@/components/ui/segmented";
 import { cn, formatDateUTC, formatPct, formatPrice, formatUsd, isIntraday, timeframeLabel } from "@/lib/format";
-import { DEFAULT_PERIODS, activeRules, fearGreedZone, parseValue, seriesLabel } from "@/lib/rules";
+import { DEFAULT_PERIODS, activeRules, dayOfWeekName, fearGreedZone, monthName, parseValue, seriesLabel } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { lineData, tradeSpans } from "./data";
 import { DrawingRail, DrawingStatusBar } from "./drawings/DrawingToolbar";
@@ -152,14 +152,23 @@ function ruleColumns(config: StrategyConfig): Set<string> {
   return cols;
 }
 
-/** RSI thresholds the strategy actually uses, so the reference lines match the rules. */
-function rsiLevels(config: StrategyConfig): number[] {
-  const levels = new Set<number>();
+/** Numeric thresholds a strategy uses for `indicator` (plus optional anchor levels). */
+function ruleLevels(config: StrategyConfig, indicators: readonly string[], fallback: number[], include: number[] = []): number[] {
+  const levels = new Set<number>(include);
+  let matched = false;
   for (const rule of activeRules(config)) {
     const value = parseValue(rule.value);
-    if (rule.indicator === "rsi" && value.kind === "number") levels.add(value.number);
+    if (indicators.includes(rule.indicator) && value.kind === "number") {
+      levels.add(value.number);
+      matched = true;
+    }
   }
-  return levels.size ? [...levels].sort((a, b) => a - b) : [30, 70];
+  return matched ? [...levels].sort((a, b) => a - b) : fallback;
+}
+
+/** RSI thresholds the strategy actually uses, so the reference lines match the rules. */
+function rsiLevels(config: StrategyConfig): number[] {
+  return ruleLevels(config, ["rsi"], [30, 70]);
 }
 
 function priceOverlays(keys: string[]): Overlay[] {
@@ -308,6 +317,74 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
       levels: [],
       precision: 1,
       format: (v) => `${v.toFixed(1)}%`,
+    });
+  }
+
+  if (keys.includes("halving_days")) {
+    panes.push({
+      id: "halving_days",
+      kind: "lines",
+      series: [{ key: "halving_days", label: "Days from Halving", color: CHART.halving }],
+      levels: ruleLevels(config, ["halving_days"], [-180, 0, 365, 730], [0]),
+      precision: 0,
+      format: (v) => {
+        const d = Math.round(v);
+        return `${d > 0 ? "+" : ""}${d}d`;
+      },
+    });
+  }
+
+  const halvingDistanceSeries: PaneSeries[] = [];
+  if (keys.includes("days_since_halving")) {
+    halvingDistanceSeries.push({ key: "days_since_halving", label: "Days since Halving", color: CHART.halving });
+  }
+  if (keys.includes("days_to_halving")) {
+    halvingDistanceSeries.push({ key: "days_to_halving", label: "Days to Halving", color: CHART.halvingTo });
+  }
+  if (halvingDistanceSeries.length) {
+    panes.push({
+      id: "halving_distance",
+      kind: "lines",
+      series: halvingDistanceSeries,
+      levels: ruleLevels(config, ["days_since_halving", "days_to_halving"], []),
+      precision: 0,
+      format: (v) => `${Math.round(v)}d`,
+    });
+  }
+
+  if (keys.includes("month_of_year")) {
+    panes.push({
+      id: "month_of_year",
+      kind: "lines",
+      series: [{ key: "month_of_year", label: "Month", color: CHART.calendar }],
+      levels: ruleLevels(config, ["month_of_year"], []),
+      range: [1, 12],
+      precision: 0,
+      format: (v) => `${Math.round(v)} · ${monthName(v)}`,
+    });
+  }
+
+  if (keys.includes("day_of_week")) {
+    panes.push({
+      id: "day_of_week",
+      kind: "lines",
+      series: [{ key: "day_of_week", label: "Day of Week", color: CHART.calendar }],
+      levels: ruleLevels(config, ["day_of_week"], []),
+      range: [1, 7],
+      precision: 0,
+      format: (v) => `${Math.round(v)} · ${dayOfWeekName(v)}`,
+    });
+  }
+
+  if (keys.includes("day_of_month")) {
+    panes.push({
+      id: "day_of_month",
+      kind: "lines",
+      series: [{ key: "day_of_month", label: "Day of Month", color: CHART.calendar }],
+      levels: ruleLevels(config, ["day_of_month"], []),
+      range: [1, 31],
+      precision: 0,
+      format: (v) => `Day ${Math.round(v)}`,
     });
   }
 

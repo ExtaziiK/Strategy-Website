@@ -47,6 +47,10 @@ export const CHART = {
   roc: "#34d399",
   volumeRatio: "#818cf8",
   drawdown: "#f87171",
+  // Event & calendar cycle sub-panes.
+  halving: "#f59e0b",
+  halvingTo: "#38bdf8",
+  calendar: "#a78bfa",
   level: "rgba(148,163,184,0.42)",
   benchmark: "#7c8698",
   seriesA: "#338ced",
