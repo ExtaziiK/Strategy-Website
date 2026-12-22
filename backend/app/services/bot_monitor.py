@@ -26,9 +26,13 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from app.coins import get_coin_spec, round_price
 from app.config import settings
 from app.models import StrategyConfig
 from app.models_bots import (
+    BotChartCandles,
+    BotChartOrderMarker,
+    BotChartResponse,
     BotMonitorResponse,
     BotPerformance,
     ExecutionHealth,
@@ -58,13 +62,25 @@ from app.services.bot_runner import (
     _last_exit_candle_ms,
     _last_synced_sl_price,
     _parse_iso_ms,
+    bot_coin,
     bot_config,
     get_runner,
     lookback_days,
 )
 from app.services.bot_store import BotStore
-from app.services.data_fetcher import get_btc_data, get_intrabar_data, timeframe_ms
-from app.services.hyperliquid_client import get_btc_mid_price, liquidation_price, signed_pnl
+from app.services.data_fetcher import (
+    get_btc_data,
+    get_chart_candles,
+    get_intrabar_data,
+    get_market_data,
+    timeframe_ms,
+)
+from app.services.hyperliquid_client import (
+    get_btc_mid_price,
+    get_coin_mid_price,
+    liquidation_price,
+    signed_pnl,
+)
 from app.services.indicators import compute_indicators, indicator_column, value_column
 from app.services.live_signals import (
     _adverse_level,
@@ -263,10 +279,16 @@ def _shadow_parity(bot: dict, config, closed_df, closed_times, window_start_ms: 
     shadow_config = config.model_copy(deep=True)
     shadow_config.initial_balance = max(float(bot.get("capital_usd") or 0.0), 1.0)
     frame = closed_df.iloc[index:].reset_index(drop=True)
+    coin = bot_coin(bot)
     intrabar = None
     try:
-        intrabar = get_intrabar_data(
-            config.timeframe, int(closed_times[index]), int(closed_times[-1]) + tf_ms - 1)
+        if coin == "BTC":
+            intrabar = get_intrabar_data(
+                config.timeframe, int(closed_times[index]), int(closed_times[-1]) + tf_ms - 1)
+        else:
+            intrabar = get_intrabar_data(
+                config.timeframe, int(closed_times[index]), int(closed_times[-1]) + tf_ms - 1,
+                coin=coin)
     except Exception as exc:  # noqa: BLE001 - sub-candles only refine timestamps
         log.debug("Monitor sub-candles unavailable: %s", exc)
     try:
@@ -316,7 +338,7 @@ def _shadow_parity(bot: dict, config, closed_df, closed_times, window_start_ms: 
                 timestamp=_iso(when) or "",
                 action=action,  # type: ignore[arg-type]
                 side=side,      # type: ignore[arg-type]
-                expected_price=round(price, 2),
+                expected_price=round_price(price, coin) or 0.0,
                 reason=reason,
             ))
             continue
@@ -363,6 +385,7 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
     alerts: list[MonitorAlert] = []
 
     config = bot_config(bot)
+    coin = bot_coin(bot)
     tf_ms = timeframe_ms(config.timeframe)
     leverage = _leverage(config.leverage)
 
@@ -370,11 +393,13 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
     btc_price: float | None = None
     if fetch_live_price:
         try:
-            btc_price = _finite(get_btc_mid_price("testnet" if mode == "testnet" else "mainnet"))
+            net = "testnet" if mode == "testnet" else "mainnet"
+            raw_px = get_btc_mid_price(net) if coin == "BTC" else get_coin_mid_price(coin, net)
+            btc_price = _finite(raw_px)
         except Exception as exc:  # noqa: BLE001 - a price feed hiccup degrades, never crashes
             alerts.append(MonitorAlert(
                 severity="warning", code="price_unavailable",
-                title="Live BTC price unavailable",
+                title=f"Live {coin} price unavailable",
                 detail=f"Falling back to the last closed candle ({exc})"[:300],
             ))
 
@@ -406,13 +431,16 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
     closed_df = None
     closed_times = None
     try:
-        df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+        if coin == "BTC":
+            df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+        else:
+            df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
         frame, times = closed_candles(df, config.timeframe, now_ms)
         if len(frame):
             extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
             closed_df = compute_indicators(frame.copy(), _active_rules(config), extra)
             closed_times = np.asarray(times[:len(frame)])
-    except Exception as exc:  # noqa: BLE001 - Binance outages must not blind the whole monitor
+    except Exception as exc:  # noqa: BLE001 - market outages must not blind the whole monitor
         alerts.append(MonitorAlert(
             severity="warning", code="market_data_unavailable",
             title="Market data unavailable",
@@ -557,10 +585,11 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
 
     protection = _protection_levels(
         config, bot, position_side, entry_price, watermark, current_price, closed_df, last_index,
-        leverage, native_sl_price,
+        leverage, native_sl_price, coin=coin,
     )
     progress = StrategyProgress(
-        btc_price=round(current_price, 2) if current_price else None,
+        coin=coin,
+        btc_price=round_price(current_price, coin) if current_price else None,
         position_side=position_side,
         entry_price=entry_price,
         watermark=watermark if position_side else None,
@@ -581,6 +610,7 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
         "warning" if "warning" in severities else "healthy")
     return BotMonitorResponse(
         bot_id=bot_id,
+        coin=coin,
         mode=mode,
         status=status,
         checked_at=checked_at,
@@ -596,11 +626,11 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
 def _protection_levels(config, bot: dict, side: str | None, entry_price: float | None,
                        watermark: float | None, current_price: float | None,
                        closed_df, last_index: int, leverage: float,
-                       native_sl_price: float | None) -> ProtectionLevels:
+                       native_sl_price: float | None, coin: str = "BTC") -> ProtectionLevels:
     """Every level that can close the open position, priced off the live market."""
     levels = ProtectionLevels(
         entry_price=entry_price,
-        current_price=round(current_price, 2) if current_price else None,
+        current_price=round_price(current_price, coin) if current_price else None,
         watermark=watermark if side else None,
         native_sl_synced_price=native_sl_price,
         liquidation_price=_finite(bot.get("liquidation_price")),
@@ -625,17 +655,17 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
     armed_level = _breakeven_level(entry_price, mark, trigger_pct, offset_pct, side)
     effective, _reason = _adverse_level(config, side, entry_price, mark, atr_now, leverage)
 
-    levels.watermark = round(mark, 2)
-    levels.stop_loss_price = _round(stop_loss_price(config, side, entry_price))
-    levels.take_profit_price = _round(take_profit_price(config, side, entry_price))
+    levels.watermark = _round(mark, coin)
+    levels.stop_loss_price = _round(stop_loss_price(config, side, entry_price), coin)
+    levels.take_profit_price = _round(take_profit_price(config, side, entry_price), coin)
     levels.trailing_stop_price = _round(_trailing_level(
-        mark, atr_now, config.trailing_stop_atr or 0.0, config.trailing_stop_pct or 0.0, side))
+        mark, atr_now, config.trailing_stop_atr or 0.0, config.trailing_stop_pct or 0.0, side), coin)
     levels.liquidation_price = levels.liquidation_price or _round(
-        liquidation_price(side, entry_price, leverage))
-    levels.effective_stop_price = _round(effective)
+        liquidation_price(side, entry_price, leverage), coin)
+    levels.effective_stop_price = _round(effective, coin)
     if trigger_pct > 0:
-        levels.breakeven_trigger_price = _round(entry_price * (1.0 + sign * trigger_pct / 100.0))
-        levels.breakeven_lock_price = _round(entry_price * (1.0 + sign * offset_pct / 100.0))
+        levels.breakeven_trigger_price = _round(entry_price * (1.0 + sign * trigger_pct / 100.0), coin)
+        levels.breakeven_lock_price = _round(entry_price * (1.0 + sign * offset_pct / 100.0), coin)
         levels.breakeven_armed = armed_level is not None
         # How far the trade has travelled towards arming the lock, as 0-100%.
         moved_pct = (mark / entry_price - 1.0) * 100.0 * sign
@@ -644,8 +674,119 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
     return levels
 
 
-def _round(value: float | None) -> float | None:
-    return round(value, 2) if value is not None and math.isfinite(value) else None
+def _round(value: float | None, coin: str | None = None) -> float | None:
+    return round_price(value, coin)
+
+
+_PRICE_OVERLAY_PREFIXES = (
+    "ema_", "sma_", "bb_upper_", "bb_middle_", "bb_lower_", "donchian_high_", "donchian_low_",
+)
+
+
+def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
+                    timeframe: str | None = None,
+                    now_ms: int | None = None) -> BotChartResponse:
+    """Lightweight cached candle + overlay + level + order snapshot for a bot card's live chart."""
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    bot_id = str(bot.get("id"))
+    mode = str(bot.get("mode") or "paper")
+    config = bot_config(bot)
+    coin = bot_coin(bot)
+    spec = get_coin_spec(coin)
+    px_dec = spec.price_decimals
+    bars = max(30, min(int(bars), 400))
+    chart_tf = (timeframe or config.timeframe).strip().lower()
+    on_strategy_tf = chart_tf == config.timeframe.strip().lower()
+
+    # Fetch candles (including the live forming bar). When on the strategy's own timeframe, pull
+    # enough warmup bars so EMAs/SMAs/Bollinger bands match the bot's live indicator values.
+    if on_strategy_tf:
+        if coin == "BTC":
+            raw_df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+        else:
+            raw_df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
+        extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+        full_df = compute_indicators(raw_df.copy(), _active_rules(config), extra)
+    else:
+        full_df = get_chart_candles(coin, chart_tf, bars=bars)
+
+    window_df = full_df.iloc[-bars:].reset_index(drop=True) if len(full_df) > bars else full_df.reset_index(drop=True)
+    times_sec = (window_df["timestamp"].astype("int64") // 1_000_000_000).to_numpy()
+
+    def _clean_series(arr: np.ndarray, decimals: int) -> list[float | None]:
+        out: list[float | None] = []
+        for val in arr:
+            f = float(val)
+            out.append(round(f, decimals) if math.isfinite(f) else None)
+        return out
+
+    overlays: dict[str, list[float | None]] = {}
+    if on_strategy_tf:
+        for col in window_df.columns:
+            if col.startswith(_PRICE_OVERLAY_PREFIXES):
+                overlays[col] = _clean_series(window_df[col].to_numpy(dtype=np.float64), px_dec)
+
+    # Protection levels anchored to the bot's current open position (if any).
+    position_side = bot.get("position_side") if bot.get("position_side") in ("long", "short") else None
+    entry_price = _finite(bot.get("entry_price"))
+    watermark = _finite(bot.get("watermark")) or entry_price
+    current_price = _finite(window_df["close"].iloc[-1]) if len(window_df) else None
+    entry_time_ms = _last_entry_time_ms(store, bot_id) if position_side else None
+    native_sl_price = (
+        _last_synced_sl_price(store, bot_id, entry_time_ms)
+        if position_side and mode in LIVE_MODES else None
+    )
+    levels = _protection_levels(
+        config, bot, position_side, entry_price, watermark, current_price,
+        full_df if on_strategy_tf else None, len(full_df) - 1 if on_strategy_tf else -1,
+        _leverage(config.leverage), native_sl_price, coin=coin,
+    )
+
+    # Recent executed orders for this mode that fall inside the visible candle range.
+    first_sec = int(times_sec[0]) if len(times_sec) else 0
+    raw_orders = store.list_orders(bot_id, limit=HISTORY_SCAN)
+    markers: list[BotChartOrderMarker] = []
+    for row in reversed(raw_orders):
+        if (row.get("mode") or "paper") != mode:
+            continue
+        if row.get("status") == "no_position" or not float(row.get("size_btc") or 0.0) > 0:
+            continue
+        ts_ms = _parse_iso_ms(row.get("created_at"))
+        if ts_ms is None:
+            continue
+        ts_sec = ts_ms // 1000
+        if first_sec and ts_sec < first_sec:
+            continue
+        markers.append(BotChartOrderMarker(
+            time=ts_sec,
+            action=str(row.get("action") or "open"),
+            side=str(row.get("side") or "long"),
+            price=round_price(float(row.get("price") or 0.0), coin) or 0.0,
+            size=float(row.get("size_btc") or 0.0),
+            reason=row.get("reason"),
+            realized_pnl_usd=float(row.get("realized_pnl_usd") or 0.0),
+        ))
+
+    candles = BotChartCandles(
+        time=[int(t) for t in times_sec],
+        open=[round(float(v), px_dec) for v in window_df["open"].to_numpy(dtype=np.float64)],
+        high=[round(float(v), px_dec) for v in window_df["high"].to_numpy(dtype=np.float64)],
+        low=[round(float(v), px_dec) for v in window_df["low"].to_numpy(dtype=np.float64)],
+        close=[round(float(v), px_dec) for v in window_df["close"].to_numpy(dtype=np.float64)],
+        volume=[round(float(v), 2) for v in window_df["volume"].to_numpy(dtype=np.float64)],
+    )
+    return BotChartResponse(
+        bot_id=bot_id,
+        coin=coin,
+        timeframe=chart_tf,
+        strategy_timeframe=config.timeframe,
+        price_precision=px_dec,
+        position_side=position_side,
+        candles=candles,
+        overlays=overlays,
+        levels=levels,
+        orders=markers,
+    )
 
 
 def _performance(bot: dict, window_orders: list[dict], window_start_ms: int | None,

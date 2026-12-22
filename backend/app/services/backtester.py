@@ -75,6 +75,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+from app.coins import format_price_usd, round_price
 from app.models import DIRECTIONS, BacktestResultResponse, StrategyConfig, TradeRecord
 from app.services.indicators import indicator_column, value_column
 
@@ -130,7 +131,7 @@ _DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 def _fmt_price(val: float) -> str:
-    return f"${val:,.0f}" if abs(val) >= 1000 else f"${val:,.2f}"
+    return format_price_usd(val)
 
 
 def _base_indicator(name: str) -> str:
@@ -187,7 +188,9 @@ def _fmt_metric(ind: str, val: float, *, threshold: bool = False) -> str:
     if base == "fear_greed":
         return str(int(round(val)))
     if base in ("macd", "macd_signal", "macd_hist"):
-        return f"{val:g}" if threshold else f"{val:.2f}"
+        if threshold:
+            return f"{val:g}"
+        return f"{val:.5f}" if 0 < abs(val) < 0.05 else f"{val:.2f}"
     return f"{val:g}" if threshold else f"{val:.1f}"
 
 
@@ -1000,11 +1003,12 @@ def run_backtest(
             proceeds = max(0.0, p.basis + _signed_pnl(p, price) - exit_fee)
         balance += proceeds
         pnl = proceeds - p.margin
+        coin = getattr(config, "coin", "BTC")
         trades.append(TradeRecord(
             entry_date=_iso(p.entry_ms),
             exit_date=_iso(exit_ms),
-            entry_price=round(p.entry_price, 2),
-            exit_price=round(price, 2),
+            entry_price=round_price(p.entry_price, coin) or 0.0,
+            exit_price=round_price(price, coin) or 0.0,
             pnl=round(pnl, 2),
             pnl_pct=round(pnl / p.margin * 100 if p.margin > 0 else 0.0, 2),
             side=p.side,

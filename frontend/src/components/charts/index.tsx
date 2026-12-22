@@ -19,6 +19,11 @@ export const ReturnsChart = dynamic(() => import("./EquityChart").then((m) => m.
   loading: () => <Skeleton className="mx-4 mb-4 mt-10 h-[260px] sm:h-[320px]" />,
 });
 
+export const BotLiveChart = dynamic(() => import("@/components/bots/BotLiveChart"), {
+  ssr: false,
+  loading: () => <Skeleton className="mt-3 h-[330px] rounded-xl" />,
+});
+
 /** Start downloading the chart code while a backtest is still running. */
 export function preloadCharts(): void {
   void import("./BacktestChart");

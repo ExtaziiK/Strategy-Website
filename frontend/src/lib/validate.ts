@@ -1,5 +1,6 @@
+import { coinMeta } from "./coins";
 import { MAX_PERIOD, PERIOD_INDICATORS, parseValue, type Draft, type DraftRule } from "./rules";
-import { FIRST_CANDLE_DATE, MAX_LEVERAGE } from "./types";
+import { MAX_LEVERAGE } from "./types";
 
 export type FormErrors = Partial<Record<string, string>>;
 
@@ -84,10 +85,13 @@ export function validateDraft(draft: Draft): FormErrors {
   }
 
   if (draft.periodMode !== "lookback") {
+    const meta = coinMeta(c.coin);
     if (!c.start_date) errors.dates = "Pick a start date.";
     else if (c.start_date > todayUTC()) errors.dates = "The start date is in the future.";
     else if (c.end_date && c.end_date < c.start_date) errors.dates = "The end date is before the start date.";
-    else if ((c.end_date ?? todayUTC()) < FIRST_CANDLE_DATE) errors.dates = "Binance BTC/USDT data starts on Aug 17, 2017.";
+    else if ((c.end_date ?? todayUTC()) < meta.listingDate) {
+      errors.dates = `${meta.pair} history starts on ${meta.listingDate}.`;
+    }
   }
   return errors;
 }

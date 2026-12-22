@@ -32,8 +32,8 @@ export function Segmented<T extends string>({
             aria-checked={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-              active ? "bg-raised text-fg shadow-sm shadow-black/40" : "text-muted hover:text-fg",
+              "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+              active ? "border border-brand/25 bg-brand/[0.11] text-brand-soft shadow-sm shadow-black/40" : "border border-transparent text-muted hover:text-fg",
             )}
           >
             {option.label}
@@ -67,8 +67,8 @@ export function Switch({
     >
       <span
         className={cn(
-          "absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform",
-          checked && "translate-x-4",
+          "absolute left-0.5 top-0.5 h-4 w-4 rounded-full shadow transition-transform",
+          checked ? "translate-x-4 bg-brand-ink" : "bg-fg",
         )}
       />
     </button>
@@ -96,8 +96,8 @@ export function ToggleChip({
       title={title}
       onClick={onClick}
       className={cn(
-        "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-        pressed ? "border-line-strong bg-raised text-fg" : "border-line text-faint hover:text-muted",
+        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+        pressed ? "border-brand/35 bg-brand/[0.09] text-brand-soft" : "border-line bg-canvas/60 text-faint hover:border-line-strong hover:text-muted",
       )}
     >
       {swatch && <span className={cn("inline-flex", !pressed && "opacity-40")}>{swatch}</span>}

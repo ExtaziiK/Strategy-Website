@@ -1,3 +1,4 @@
+import { coinOf, type CoinSymbol } from "./coins";
 import { formatNumber, splitTimeframe } from "./format";
 import { detectPeriodMode, type PeriodMode } from "./period-windows";
 import { DIRECTIONS, type Direction, type StrategyConfig, type StrategyRule } from "./types";
@@ -554,6 +555,7 @@ type DraftOnly =
   | "short_logic"
   | "cover_logic"
   | "leverage"
+  | "coin"
   | "stop_loss_pct"
   | "take_profit_pct"
   | "trailing_stop_pct"
@@ -576,6 +578,7 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   short_logic: "and" | "or";
   cover_logic: "and" | "or";
   leverage: number;
+  coin: CoinSymbol;
   stop_loss_pct: number | null;
   take_profit_pct: number | null;
   trailing_stop_pct: number | null;
@@ -634,6 +637,7 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
       cover_logic: logic(config.cover_logic),
       // Kept as saved (even if out of range) so validation can point at it instead of hiding it.
       leverage: typeof config.leverage === "number" && Number.isFinite(config.leverage) ? config.leverage : 1,
+      coin: coinOf(config),
       stop_loss_pct: positive(config.stop_loss_pct),
       take_profit_pct: positive(config.take_profit_pct),
       trailing_stop_pct: positive(config.trailing_stop_pct),
@@ -679,6 +683,7 @@ export function fromDraft(draft: Draft): StrategyConfig {
     short_logic: c.short_logic,
     cover_logic: c.cover_logic,
     leverage: c.leverage,
+    coin: c.coin,
     timeframe: `${amount}${unit}`,
     initial_balance: c.initial_balance,
     exchange: c.exchange,

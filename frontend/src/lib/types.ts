@@ -1,3 +1,7 @@
+import type { CoinSymbol } from "./coins";
+
+export type { CoinSymbol };
+
 export interface StrategyRule {
   indicator: string; // price | ema | sma | rsi | atr | macd* | bb_* | donchian_* | stoch_* | adx | roc | volume_ratio | drawdown | fear_greed | halving_days | days_since_halving | days_to_halving | month_of_year | day_of_week | day_of_month
   params: Record<string, number>; // { period } for the indicators that take one
@@ -29,6 +33,8 @@ export interface StrategyConfig {
   cover_logic?: "and" | "or";
   /** Isolated margin multiplier; 1 = spot. */
   leverage?: number;
+  /** Asset traded by this strategy (defaults to "BTC" for legacy configs). */
+  coin?: CoinSymbol;
   timeframe: string;
   initial_balance: number;
   exchange: string;
@@ -145,6 +151,7 @@ export interface BacktestResponse {
    * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop.
    */
   engine_version?: number;
+  coin?: CoinSymbol;
   result: BacktestResult;
   candles: Candles;
   /** ema_N, sma_N, rsi_N, bb_upper_N, stoch_k_N, adx_N, macd, fear_greed, …; aligned with candles.time. */
@@ -208,6 +215,7 @@ export function defaultConfig(): StrategyConfig {
     short_logic: "and",
     cover_logic: "and",
     leverage: 1,
+    coin: "BTC",
     timeframe: "1h",
     initial_balance: 10000,
     exchange: "binance",

@@ -7,8 +7,9 @@ import { ResultsSkeleton } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Badge, Card, Kbd, Spinner } from "@/components/ui/misc";
+import { Alert, Badge, Card, CoinBadge, Kbd, Spinner } from "@/components/ui/misc";
 import { api } from "@/lib/api";
+import { coinOf } from "@/lib/coins";
 import { cn, errorMessage, periodLabel, timeframeLabel } from "@/lib/format";
 import { cloneDraft, fromDraft, toDraft, type Draft } from "@/lib/rules";
 import { TEMPLATES } from "@/lib/templates";
@@ -18,7 +19,7 @@ import { StrategyForm } from "./StrategyForm";
 
 type Slot = "A" | "B";
 const SLOTS: Slot[] = ["A", "B"];
-const SLOT_COLORS: Record<Slot, string> = { A: "#338ced", B: "#e76624" };
+const SLOT_COLORS: Record<Slot, string> = { A: "#56e3cf", B: "#f59e0b" };
 
 interface Run {
   status: "running" | "done" | "error";
@@ -236,7 +237,7 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
           <p className="mt-1 text-sm text-muted">
             {mode === "edit"
               ? "Try changes freely: nothing is saved until you press Save."
-              : "Combine conditions, then backtest them on BTC/USDT history from Binance."}
+              : "Combine conditions, pick your coin (BTC, ETH, SOL, DOGE, HYPE, XMR), and backtest on historical candles."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -352,6 +353,7 @@ function SingleResults({ run, stale, onRun, shortcut }: { run?: Run; stale: bool
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="mr-1 truncate text-base font-semibold">{run.name}</h2>
+        <CoinBadge coin={coinOf(run.config)} />
         <Badge>{timeframeLabel(run.config.timeframe)}</Badge>
         <Badge>{periodLabel(run.config)}</Badge>
         {updating && (
@@ -392,7 +394,7 @@ function EmptyResults({ compare = false, onRun, shortcut }: { compare?: boolean;
       <p className="mt-1.5 max-w-md text-sm text-muted">
         {compare
           ? "Edit A and B in the settings panel, then run both to compare them side by side."
-          : "Set your entry and exit conditions, then run a backtest on real BTC/USDT price history."}
+          : "Set your entry and exit conditions, choose a coin, and run a backtest on real market history."}
       </p>
       <Button variant="primary" icon="play" className="mt-6" onClick={onRun}>
         {compare ? "Run both" : "Run backtest"}

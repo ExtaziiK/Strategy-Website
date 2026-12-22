@@ -3,11 +3,12 @@ import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, Select, TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Badge, Card, CardHeader } from "@/components/ui/misc";
+import { Alert, Badge, Card, CardHeader, CoinBadge } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
 import { Switch } from "@/components/ui/segmented";
 import { botApi } from "@/lib/api";
 import type { BotMode, BotRecord, WalletsResponse } from "@/lib/bot-types";
+import { COINS, coinMeta, coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatNumber, formatUsd, timeframeLabel } from "@/lib/format";
 import { describeCovers, describeExits, describeRules, directionBadge, directionOf, leverageOf, riskBadges } from "@/lib/rules";
 import { TEMPLATES } from "@/lib/templates";
@@ -132,6 +133,7 @@ function StrategyCard({
         <span className="min-w-0 flex-1 text-[13px] font-medium leading-5 text-fg">{name}</span>
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
+        <CoinBadge coin={coinOf(config)} />
         <Badge>{timeframeLabel(config.timeframe)}</Badge>
         {side ? <Badge tone="short">{side}</Badge> : <Badge tone="buy">Long only</Badge>}
         <Badge tone="brand">{formatNumber(leverageOf(config))}× isolated</Badge>
@@ -193,6 +195,7 @@ export function CreateBotPanel({
   }, [sourceValue, strategies]);
 
   const [nameOverride, setNameOverride] = useState<string | null>(null);
+  const [coinOverride, setCoinOverride] = useState<CoinSymbol | null>(null);
   const [mode, setMode] = useState<BotMode>("paper");
   const [capitalUsd, setCapitalUsd] = useState<number>(1000);
   const [leverageOverride, setLeverageOverride] = useState<number | null>(null);
@@ -207,8 +210,14 @@ export function CreateBotPanel({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  const name = nameOverride ?? (selected ? `${selected.name} Bot` : "");
-  const leverage = leverageOverride ?? (selected ? leverageOf(selected.config) : 1);
+  const strategyCoin = coinOf(selected?.config);
+  const activeCoin: CoinSymbol = coinOverride ?? strategyCoin;
+  const activeCoinMeta = coinMeta(activeCoin);
+  const coinChanged = activeCoin !== strategyCoin;
+  const effectiveMaxLev = Math.min(MAX_LEVERAGE, activeCoinMeta.hlMaxLeverage);
+
+  const name = nameOverride ?? (selected ? `${activeCoin} · ${selected.name} Bot` : "");
+  const leverage = Math.min(effectiveMaxLev, leverageOverride ?? (selected ? leverageOf(selected.config) : 1));
   const maxPositionUsd = maxPositionOverride ?? Math.max(10, Math.round(capitalUsd * leverage));
 
   const cfg = selected?.config;
@@ -238,6 +247,7 @@ export function CreateBotPanel({
   const pickSource = (value: string) => {
     setManualSource(value);
     setNameOverride(null);
+    setCoinOverride(null);
     setLeverageOverride(null);
     setMaxPositionOverride(null);
     setDailyLossOverride(null);
@@ -246,7 +256,7 @@ export function CreateBotPanel({
   const submit = async (autoStart: boolean) => {
     if (!selected) return;
     setError(null);
-    const botName = name.trim() || `${selected.name} Bot`;
+    const botName = name.trim() || `${activeCoin} · ${selected.name} Bot`;
     if (mode === "mainnet" && !confirmMainnet) {
       setError("Check the Mainnet confirmation box before deploying a live real-money bot.");
       return;
@@ -257,10 +267,11 @@ export function CreateBotPanel({
     }
     setSubmitting(autoStart ? "start" : "stopped");
     try {
+      const useInlineConfig = selected.kind === "template" || coinChanged;
       const created = await botApi.createBot(token, {
         name: botName,
-        strategy_id: selected.kind === "saved" ? selected.id : null,
-        strategy_config: selected.kind === "template" ? selected.config : null,
+        strategy_id: useInlineConfig ? null : selected.id,
+        strategy_config: useInlineConfig ? { ...selected.config, coin: activeCoin } : null,
         mode,
         capital_usd: capitalUsd,
         leverage,
@@ -449,7 +460,42 @@ export function CreateBotPanel({
           )}
         </Step>
 
-        <Step index={2} title="Venue & Capital">
+        <Step index={2} title="Market, Venue & Capital">
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-muted">
+              Perpetual asset{" "}
+              <span className="font-mono text-[11px] text-faint">
+                (Hyperliquid max {activeCoinMeta.hlMaxLeverage}× for {activeCoin})
+              </span>
+            </p>
+            <div role="radiogroup" aria-label="Perpetual asset" className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+              {COINS.map((c) => {
+                const active = activeCoin === c.symbol;
+                return (
+                  <button
+                    key={c.symbol}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => {
+                      setCoinOverride(c.symbol);
+                      setNameOverride(null);
+                    }}
+                    className={cn(
+                      "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                      active
+                        ? "border-brand/50 bg-brand/[0.11] text-brand-soft"
+                        : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
+                    )}
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
+                    {c.symbol}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div role="radiogroup" aria-label="Execution venue" className="grid gap-2 sm:grid-cols-3">
             {MODE_OPTIONS.map((option) => {
               const active = mode === option.value;
@@ -519,8 +565,8 @@ export function CreateBotPanel({
               <p className="mt-1.5 text-[13px] leading-5 text-fg">
                 <strong className="font-semibold tabular-nums">{formatUsd(capitalUsd, 0)} margin</strong> ×{" "}
                 <strong className="font-semibold tabular-nums">{formatNumber(leverage)}× isolated</strong> ={" "}
-                <strong className="font-semibold tabular-nums text-brand-soft">{formatUsd(notionalUsd, 0)}</strong> max
-                BTC position
+                <strong className="font-semibold tabular-nums text-brand-soft">{formatUsd(notionalUsd, 0)}</strong> max{" "}
+                {activeCoin} position
               </p>
               {capBinds && (
                 <p className="mt-1 text-xs text-warn">
@@ -551,12 +597,12 @@ export function CreateBotPanel({
                   />
                 </Field>
 
-                <Field label="Isolated leverage" hint={`1× to ${MAX_LEVERAGE}× (isolated only)`}>
+                <Field label="Isolated leverage" hint={`1× to ${effectiveMaxLev}× (${activeCoin} isolated cap)`}>
                   <NumberInput
                     value={leverage}
-                    onChange={(v) => setLeverageOverride(Math.min(MAX_LEVERAGE, Math.max(1, v ?? 1)))}
+                    onChange={(v) => setLeverageOverride(Math.min(effectiveMaxLev, Math.max(1, v ?? 1)))}
                     min={1}
-                    max={MAX_LEVERAGE}
+                    max={effectiveMaxLev}
                     step={0.5}
                     suffix="×"
                   />
@@ -667,8 +713,8 @@ export function CreateBotPanel({
                 className="mt-0.5 cursor-pointer accent-down"
               />
               <span className="leading-5">
-                <strong>Real Money Confirmation:</strong> I understand this bot will place live BTC perpetual orders on{" "}
-                <strong>Hyperliquid Mainnet</strong> with up to{" "}
+                <strong>Real Money Confirmation:</strong> I understand this bot will place live {activeCoin} perpetual
+                orders on <strong>Hyperliquid Mainnet</strong> with up to{" "}
                 <strong>${maxPositionUsd.toLocaleString("en-US")}</strong> notional at <strong>{leverage}×</strong>{" "}
                 isolated leverage.
               </span>

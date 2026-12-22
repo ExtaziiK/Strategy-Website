@@ -167,6 +167,33 @@ export function WalletPanel({
       />
 
       <div className="space-y-3 p-4">
+        {/* Intel.trade-inspired self-custodial architecture diagram */}
+        <div className="bg-dot-matrix relative overflow-hidden rounded-xl border border-line bg-canvas/85 p-3.5">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_70%_at_50%_0%,rgba(151,252,228,0.09),transparent_70%)]"
+          />
+          <div className="relative grid items-center gap-2 sm:grid-cols-[1fr_auto_1fr_auto_1fr]">
+            <div className="rounded-lg border border-line bg-panel/90 px-3 py-2">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-faint">Self-custody</p>
+              <p className="mt-0.5 text-xs font-semibold text-fg">Your Main Wallet</p>
+              <p className="text-[11px] text-muted">Holds USDC &amp; signs withdrawals</p>
+            </div>
+            <span className="hidden font-mono text-xs text-brand-soft/60 sm:inline">···→</span>
+            <div className="rounded-lg border border-brand/30 bg-brand/[0.06] px-3 py-2">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-brand-soft">Fernet Vault</p>
+              <p className="mt-0.5 text-xs font-semibold text-fg">API Agent Key</p>
+              <p className="text-[11px] text-muted">Trade-only · cannot withdraw</p>
+            </div>
+            <span className="hidden font-mono text-xs text-brand-soft/60 sm:inline">···→</span>
+            <div className="rounded-lg border border-line bg-panel/90 px-3 py-2">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-faint">Execution</p>
+              <p className="mt-0.5 text-xs font-semibold text-fg">Hyperliquid Perps</p>
+              <p className="text-[11px] text-muted">BTC · ETH · SOL · DOGE · HYPE · XMR</p>
+            </div>
+          </div>
+        </div>
+
         <div className="grid gap-2.5 sm:grid-cols-2">
           {renderStatus("testnet")}
           {renderStatus("mainnet")}
@@ -178,7 +205,9 @@ export function WalletPanel({
               <span className="font-semibold capitalize text-up">
                 Hyperliquid {snapshot.network} connected
               </span>
-              <span className="tabular-nums text-muted">BTC mid ${formatPrice(snapshot.btc_mid_price)}</span>
+              <span className="tabular-nums text-muted">
+                {snapshot.coin ?? "BTC"} mid ${formatPrice(snapshot.btc_mid_price)}
+              </span>
             </div>
             <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 tabular-nums">
               <div>
@@ -190,10 +219,10 @@ export function WalletPanel({
                 <p className="font-medium text-fg">{formatUsd(snapshot.withdrawable_usd)}</p>
               </div>
               <div>
-                <p className="text-xs text-muted">Open BTC position</p>
+                <p className="text-xs text-muted">Open {snapshot.coin ?? "BTC"} position</p>
                 <p className="font-medium text-fg">
                   {snapshot.position
-                    ? `${snapshot.position.side.toUpperCase()} ${snapshot.position.size_btc} BTC`
+                    ? `${snapshot.position.side.toUpperCase()} ${snapshot.position.size_btc} ${snapshot.coin ?? "BTC"}`
                     : "Flat"}
                 </p>
               </div>

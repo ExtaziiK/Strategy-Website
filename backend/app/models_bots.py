@@ -16,11 +16,13 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.coins import SUPPORTED_COINS  # noqa: F401
 from app.models import MAX_LEVERAGE, StrategyConfig, StrategyConfigInput
 
 BotMode = Literal["paper", "testnet", "mainnet"]
 BotStatus = Literal["stopped", "running", "paused", "error"]
 Network = Literal["testnet", "mainnet"]
+CoinSymbol = Literal["BTC", "ETH", "SOL", "DOGE", "HYPE", "XMR"]
 
 MAINNET_CONFIRMATION_DETAIL = (
     "Mainnet trades real money: resend with confirm_mainnet=true to acknowledge it"
@@ -133,6 +135,14 @@ class WalletSaveRequest(BaseModel):
 
 class WalletTestRequest(BaseModel):
     network: Network
+    coin: CoinSymbol = "BTC"
+
+    @field_validator("coin", mode="before")
+    @classmethod
+    def _norm_coin(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "BTC"
+        return v.strip().upper() if isinstance(v, str) else v
 
 
 # ── Responses ────────────────────────────────────────────────────────────────
@@ -164,6 +174,7 @@ class PositionResponse(BaseModel):
 
 class AccountSnapshotResponse(BaseModel):
     network: str
+    coin: str = "BTC"
     account_value_usd: float
     withdrawable_usd: float
     btc_mid_price: float
@@ -361,6 +372,7 @@ class ProtectionLevels(BaseModel):
 
 
 class StrategyProgress(BaseModel):
+    coin: str = "BTC"
     btc_price: Optional[float] = None
     position_side: Optional[Literal["long", "short"]] = None
     entry_price: Optional[float] = None
@@ -399,6 +411,7 @@ class BotPerformance(BaseModel):
 
 class BotMonitorResponse(BaseModel):
     bot_id: str
+    coin: str = "BTC"
     mode: str
     status: str
     checked_at: str
@@ -408,3 +421,35 @@ class BotMonitorResponse(BaseModel):
     parity: StrategyParity = StrategyParity()
     progress: StrategyProgress = StrategyProgress()
     performance: BotPerformance = BotPerformance()
+
+
+class BotChartOrderMarker(BaseModel):
+    time: int
+    action: str
+    side: str
+    price: float
+    size: float = 0.0
+    reason: Optional[str] = None
+    realized_pnl_usd: float = 0.0
+
+
+class BotChartCandles(BaseModel):
+    time: list[int]
+    open: list[float]
+    high: list[float]
+    low: list[float]
+    close: list[float]
+    volume: list[float]
+
+
+class BotChartResponse(BaseModel):
+    bot_id: str
+    coin: str = "BTC"
+    timeframe: str
+    strategy_timeframe: str
+    price_precision: int = 2
+    position_side: Optional[Literal["long", "short"]] = None
+    candles: BotChartCandles
+    overlays: dict[str, list[Optional[float]]] = {}
+    levels: ProtectionLevels = ProtectionLevels()
+    orders: list[BotChartOrderMarker] = []

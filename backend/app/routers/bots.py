@@ -22,6 +22,7 @@ from app.models import StrategyConfigInput
 from app.models_bots import (
     MAINNET_CONFIRMATION_DETAIL,
     AccountSnapshotResponse,
+    BotChartResponse,
     BotCreate,
     BotEventResponse,
     BotMonitorResponse,
@@ -43,12 +44,13 @@ from app.models_bots import (
 from app.services import bot_crypto
 from app.services.bot_auth import BotAuthDep, OptionalBotAuthDep, auth_required, ensure_live_allowed
 from app.services.bot_crypto import CredentialError, VaultNotConfigured
-from app.services.bot_monitor import build_bot_monitor
+from app.services.bot_monitor import build_bot_chart, build_bot_monitor
 from app.services.bot_runner import (
     BotConfigError,
     BotConflictError,
     BotNotFound,
     TickOutcome,
+    bot_coin,
     credentials_for,
     find_conflicting_live_bot,
     get_runner,
@@ -169,18 +171,20 @@ def _require_wallet(mode: str, store: BotStore) -> None:
 
 
 def _require_no_live_conflict(mode: str | None, store: BotStore,
-                              exclude_bot_id: str | None = None) -> None:
-    """Testnet and mainnet each have exactly one BTC perpetual account: one running bot per network.
+                              exclude_bot_id: str | None = None,
+                              coin: str = "BTC") -> None:
+    """Hyperliquid holds one perpetual position per asset per account: one running bot per (network, coin).
 
-    Two running bots on one network would read each other's position as an external change and
-    reconcile over each other's trades. Paper bots are independent and never conflict.
+    Two running bots on the same network and coin would read each other's position as an external
+    change and reconcile over each other's trades. Bots trading different coins (e.g. BTC and ETH)
+    or paper bots never conflict.
     """
-    other = find_conflicting_live_bot(store, mode, exclude_bot_id=exclude_bot_id)
+    other = find_conflicting_live_bot(store, mode, exclude_bot_id=exclude_bot_id, coin=coin)
     if other is not None:
         raise HTTPException(
             status_code=409,
-            detail=(f"Bot '{other.get('name')}' is already running on {mode}. Stop it first: two "
-                    f"bots cannot share one Hyperliquid BTC perpetual account."),
+            detail=(f"Bot '{other.get('name')}' is already running {coin} on {mode}. Stop it first: "
+                    f"two bots cannot share one Hyperliquid {coin} perpetual position."),
         )
 
 
@@ -276,10 +280,13 @@ def test_wallet(payload: WalletTestRequest, auth: BotAuthDep) -> AccountSnapshot
                 status_code=400,
                 detail=f"No Hyperliquid {payload.network} API wallet is configured",
             )
-        broker = HyperliquidBroker(payload.network, creds.account_address, creds.private_key)
+        broker = HyperliquidBroker(
+            payload.network, creds.account_address, creds.private_key, coin=payload.coin,
+        )
         snapshot = broker.get_account_snapshot()
     return AccountSnapshotResponse(
         network=snapshot.network,
+        coin=snapshot.coin,
         account_value_usd=snapshot.account_value_usd,
         withdrawable_usd=snapshot.withdrawable_usd,
         btc_mid_price=snapshot.btc_mid_price,
@@ -316,7 +323,7 @@ async def create_bot(payload: BotCreate, auth: BotAuthDep) -> BotResponse:
         store = _store()
         if payload.auto_start:
             _require_wallet(payload.mode, store)
-            _require_no_live_conflict(payload.mode, store)
+            _require_no_live_conflict(payload.mode, store, coin=config.coin)
         bot = store.create_bot({
             "name": payload.name,
             "strategy_id": strategy_id,
@@ -408,7 +415,7 @@ def start_bot(bot_id: str, auth: BotAuthDep,
         _require_wallet(mode, store)
         if bot.get("status") == "running":
             return _response(bot)
-        _require_no_live_conflict(mode, store, exclude_bot_id=bot_id)
+        _require_no_live_conflict(mode, store, exclude_bot_id=bot_id, coin=bot_coin(bot))
         updated = store.update_bot(
             bot_id, {"status": "running", "consecutive_errors": 0, "last_error": None}) or bot
         store.add_event(bot_id, "started", f"Bot started in {mode} mode",
@@ -472,6 +479,21 @@ async def monitor_bot(bot_id: str, auth: BotAuthDep) -> BotMonitorResponse:
         bot = _bot_or_404(bot_id, store)
         ensure_live_allowed(auth, bot.get("mode"))
         return await asyncio.to_thread(build_bot_monitor, bot, store)
+
+
+@router.get("/{bot_id}/chart", response_model=BotChartResponse)
+async def chart_bot(
+    bot_id: str,
+    auth: BotAuthDep,
+    bars: int = Query(180, ge=30, le=400),
+    timeframe: str | None = Query(None),
+) -> BotChartResponse:
+    """Recent OHLCV candles, strategy overlays, protection levels and fills for the live bot card chart."""
+    with _mapped_errors():
+        store = _store()
+        bot = _bot_or_404(bot_id, store)
+        ensure_live_allowed(auth, bot.get("mode"))
+        return await asyncio.to_thread(build_bot_chart, bot, store, bars, timeframe)
 
 
 @router.post("/{bot_id}/flatten", response_model=BotTickResponse)

@@ -1,8 +1,9 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { BotLiveChart } from "@/components/charts";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Badge, Spinner } from "@/components/ui/misc";
+import { Alert, Badge, CoinBadge, Spinner } from "@/components/ui/misc";
 import { botApi } from "@/lib/api";
 import type {
   BotEvent,
@@ -13,9 +14,11 @@ import type {
   BotTickResponse,
   MonitorHealth,
 } from "@/lib/bot-types";
+import { coinOf } from "@/lib/coins";
 import {
   cn,
   errorMessage,
+  formatAssetSize,
   formatPct,
   formatPrice,
   formatSignedUsd,
@@ -47,8 +50,8 @@ const HEALTH_BADGE: Record<MonitorHealth, { label: string; tone: "up" | "warn" |
   critical: { label: "Alert", tone: "down", ring: "border-down/25 bg-down/10 text-down hover:bg-down/20" },
 };
 
-/** The three panels the card can expand; exactly one is open at a time. */
-type Section = "equity" | "rules" | "monitor";
+/** The four panels the card can expand; at most one is open at a time. */
+type Section = "chart" | "equity" | "rules" | "monitor";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -66,10 +69,10 @@ function countdownLabel(ms: number): string {
 
 function KpiCell({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="bg-canvas/70 px-3 py-2">
-      <dt className="text-[11px] font-medium uppercase tracking-wide text-muted">{label}</dt>
+    <div className="bg-canvas/75 px-3 py-2">
+      <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{label}</dt>
       {/* Never truncated: a half-shown position size or fill price is worse than a wrapped one. */}
-      <dd className="mt-0.5 text-[13px] font-medium leading-5 tabular-nums text-fg">{children}</dd>
+      <dd className="mt-0.5 font-mono text-[13px] font-medium leading-5 tabular-nums text-fg">{children}</dd>
     </div>
   );
 }
@@ -81,6 +84,7 @@ function SectionPill({
   icon,
   label,
   count,
+  liveDot = false,
   tone = "warn",
 }: {
   open: boolean;
@@ -88,6 +92,7 @@ function SectionPill({
   icon: "chart" | "sparkle" | "panel";
   label: string;
   count?: number;
+  liveDot?: boolean;
   tone?: "warn" | "down";
 }) {
   return (
@@ -96,12 +101,18 @@ function SectionPill({
       aria-expanded={open}
       onClick={onToggle}
       className={cn(
-        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
         open
-          ? "border-brand/45 bg-brand/[0.1] text-brand-soft"
-          : "border-line bg-raised text-muted hover:border-line-strong hover:text-fg",
+          ? "border-brand/45 bg-brand/[0.11] text-brand-soft"
+          : "border-line bg-raised/90 text-muted hover:border-line-strong hover:text-fg",
       )}
     >
+      {liveDot && (
+        <span
+          aria-hidden="true"
+          className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-brand motion-reduce:animate-none"
+        />
+      )}
       <Icon name={icon} size={12} className="shrink-0" />
       {label}
       {count !== undefined && count > 0 && (
@@ -127,6 +138,7 @@ export function BotCard({
   bot,
   token,
   refreshNonce,
+  livePrice,
   mainnetReady,
   testnetReady,
   onChanged,
@@ -137,6 +149,8 @@ export function BotCard({
   token: string | null;
   /** Bumped by the parent poll cycle so every card refreshes in one wave, not on its own clock. */
   refreshNonce: number;
+  /** Real-time Hyperliquid mark price for this bot's coin from the shared page WebSocket. */
+  livePrice?: number | null;
   mainnetReady: boolean;
   testnetReady: boolean;
   onChanged: (updated: BotRecord) => void;
@@ -310,17 +324,25 @@ export function BotCard({
     setConfirmSwitch(target);
   };
 
+  const coin = coinOf(bot.config);
   const st = STATUS_BADGE[bot.status] ?? STATUS_BADGE.stopped;
   const md = MODE_BADGE[bot.mode] ?? MODE_BADGE.paper;
   const sideLabel = directionBadge(bot.config);
   const health = monitor ? HEALTH_BADGE[monitor.health] : null;
 
   const performance = monitor?.performance;
-  const totalPnl = performance ? performance.total_pnl_usd : bot.realized_pnl_usd;
-  const unrealized = performance?.unrealized_pnl_usd ?? 0;
-  const roi = performance?.roi_pct ?? 0;
-  const equity = performance?.current_equity_usd ?? (bot.mode === "paper" ? bot.paper_equity_usd : bot.capital_usd);
-  const markPrice = monitor?.progress.btc_price ?? null;
+  const markPrice = livePrice ?? monitor?.progress.btc_price ?? null;
+  const liveUnrealized =
+    bot.position_side && bot.entry_price && bot.position_size_btc > 0 && markPrice
+      ? (bot.position_side === "long" ? markPrice - bot.entry_price : bot.entry_price - markPrice) *
+        bot.position_size_btc
+      : (performance?.unrealized_pnl_usd ?? 0);
+  const unrealized = Number.isFinite(liveUnrealized) ? liveUnrealized : 0;
+  const realized = performance ? performance.realized_pnl_usd : bot.realized_pnl_usd;
+  const totalPnl = realized + unrealized;
+  const capitalBase = performance?.capital_usd || bot.capital_usd;
+  const roi = capitalBase > 0 ? (totalPnl / capitalBase) * 100 : (performance?.roi_pct ?? 0);
+  const equity = capitalBase > 0 ? capitalBase + totalPnl : (performance?.current_equity_usd ?? bot.capital_usd);
 
   const progress = monitor?.progress ?? null;
   const protection = progress?.protection ?? null;
@@ -395,18 +417,19 @@ export function BotCard({
   return (
     <article
       className={cn(
-        "rounded-xl border bg-panel p-4",
+        "panel-highlight min-w-0 overflow-hidden rounded-xl border bg-panel p-4 transition-colors",
         monitor?.health === "critical"
           ? "border-down/40"
           : monitor?.health === "warning"
             ? "border-warn/35"
-            : "border-line",
+            : "border-line hover:border-line-strong",
       )}
     >
       <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-[15px] font-semibold text-fg">{bot.name}</h3>
+            <CoinBadge coin={coin} />
             <Badge tone={st.tone}>
               {bot.status === "running" && (
                 <span
@@ -436,7 +459,7 @@ export function BotCard({
           <p className="mt-1 text-xs tabular-nums text-muted">{metaLine}</p>
         </div>
 
-        <div className="text-right tabular-nums">
+        <div className="text-right font-mono tabular-nums">
           <p
             className={cn(
               "text-xl font-semibold leading-7",
@@ -462,14 +485,14 @@ export function BotCard({
         <KpiCell label="Position">
           {bot.position_side ? (
             <span className={bot.position_side === "long" ? "text-buy" : "text-short"}>
-              {bot.position_side.toUpperCase()} {bot.position_size_btc} BTC
+              {bot.position_side.toUpperCase()} {formatAssetSize(bot.position_size_btc, coin)}
             </span>
           ) : (
             <span className="text-muted">Flat</span>
           )}
         </KpiCell>
 
-        <KpiCell label={bot.entry_price ? "Entry → Live Mark" : "BTC Mark"}>
+        <KpiCell label={bot.entry_price ? "Entry → Live Mark" : `${coin} Mark`}>
           {bot.entry_price ? (
             <>
               ${formatPrice(bot.entry_price)}
@@ -672,7 +695,7 @@ export function BotCard({
                 onChange={(e) => setCloseOnSwitch(e.target.checked)}
                 className="h-3.5 w-3.5 cursor-pointer accent-brand"
               />
-              Close open {bot.mode} {bot.position_side.toUpperCase()} position ({bot.position_size_btc} BTC) &amp;
+              Close open {bot.mode} {bot.position_side.toUpperCase()} position ({formatAssetSize(bot.position_size_btc, coin)}) &amp;
               switch
             </label>
           )}
@@ -710,7 +733,7 @@ export function BotCard({
       {confirmFlatten && (
         <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-down/35 bg-down/[0.08] px-3 py-2 text-xs">
           <span className="mr-auto text-fg">
-            Emergency flatten: close any open BTC position, cancel resting triggers, and stop this bot?
+            Emergency flatten: close any open {coin} position, cancel resting triggers, and stop this bot?
           </span>
           <Button size="xs" variant="ghost" onClick={() => setConfirmFlatten(false)}>
             Cancel
@@ -817,8 +840,15 @@ export function BotCard({
         )}
       </footer>
 
-      {/* ── Progressive disclosure: three pills, all closed until asked for ────────────────── */}
+      {/* ── Progressive disclosure: live candlestick chart, equity, rules & execution monitor ── */}
       <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
+        <SectionPill
+          open={openSection === "chart"}
+          onToggle={() => toggleSection("chart")}
+          icon="chart"
+          label="Live chart"
+          liveDot={bot.status === "running"}
+        />
         <SectionPill
           open={openSection === "equity"}
           onToggle={() => toggleSection("equity")}
@@ -840,6 +870,15 @@ export function BotCard({
           tone={monitor?.health === "critical" ? "down" : "warn"}
         />
       </div>
+
+      {openSection === "chart" && (
+        <BotLiveChart
+          botId={bot.id}
+          token={token}
+          strategyTimeframe={bot.config.timeframe}
+          refreshNonce={refreshNonce}
+        />
+      )}
 
       {openSection === "equity" &&
         (performance && performance.equity_curve.length > 0 ? (
@@ -888,6 +927,7 @@ export function BotCard({
 
       {openSection === "monitor" && (
         <ExecutionMonitorDrawer
+          coin={coin}
           monitor={monitor}
           orders={orders}
           events={events}

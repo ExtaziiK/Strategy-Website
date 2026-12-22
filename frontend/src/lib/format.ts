@@ -17,6 +17,9 @@ const usd2 = new Intl.NumberFormat("en-US", {
 const plain = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const price0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const price2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const price3 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+const price4 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+const price5 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 5, maximumFractionDigits: 5 });
 
 /** $12,345.67 (or $12,346 with digits = 0); negatives use a true minus sign. */
 export function formatUsd(value: number, digits: 0 | 2 = 2): string {
@@ -39,9 +42,22 @@ export function formatNumber(value: number): string {
   return value < 0 ? `${MINUS}${text}` : text;
 }
 
-/** BTC prices: whole dollars above $10k, cents below. */
+/** Adaptive crypto price formatting: whole dollars >= $10k, cents >= $10, up to 5 decimals for DOGE. */
 export function formatPrice(value: number): string {
-  return (Math.abs(value) >= 10_000 ? price0 : price2).format(value);
+  const abs = Math.abs(value);
+  if (abs >= 10_000) return price0.format(value);
+  if (abs >= 10 || abs === 0) return price2.format(value);
+  if (abs >= 1) return price3.format(value);
+  if (abs >= 0.1) return price4.format(value);
+  return price5.format(value);
+}
+
+/** Format an asset quantity cleanly across BTC (0.0125), SOL (12.4), DOGE (1,920). */
+export function formatAssetSize(size: number, coin = "BTC"): string {
+  const abs = Math.abs(size);
+  const digits = abs >= 100 ? 0 : abs >= 1 ? 3 : 5;
+  const text = new Intl.NumberFormat("en-US", { maximumFractionDigits: digits }).format(size);
+  return `${text} ${coin}`;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");

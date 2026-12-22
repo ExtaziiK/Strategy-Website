@@ -11,6 +11,7 @@ import type {
   BotOrder,
   MonitorAlert,
 } from "@/lib/bot-types";
+import type { CoinSymbol } from "@/lib/coins";
 import { cn, formatDateUTC, formatPrice, formatSignedUsd, formatUsd, timeAgo } from "@/lib/format";
 
 export type DrawerTab = "monitor" | "orders" | "events";
@@ -91,6 +92,7 @@ function AlertCard({ alert }: { alert: MonitorAlert }) {
 }
 
 export function ExecutionMonitorDrawer({
+  coin = "BTC",
   monitor,
   orders,
   events,
@@ -99,6 +101,7 @@ export function ExecutionMonitorDrawer({
   onTabChange,
   onRefresh,
 }: {
+  coin?: CoinSymbol;
   monitor: BotMonitorResponse | null;
   orders: BotOrder[];
   events: BotEvent[];
@@ -321,7 +324,7 @@ export function ExecutionMonitorDrawer({
                   <th className="px-2.5 py-1.5 text-left font-medium">Mode</th>
                   <th className="px-2.5 py-1.5 text-left font-medium">Time (UTC)</th>
                   <th className="px-2.5 py-1.5 text-left font-medium">Action</th>
-                  <th className="px-2.5 py-1.5 text-right font-medium">Size BTC</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">Size {coin}</th>
                   <th className="px-2.5 py-1.5 text-right font-medium">Fill</th>
                   <th className="px-2.5 py-1.5 text-right font-medium">Notional</th>
                   <th className="px-2.5 py-1.5 text-right font-medium">Fee</th>

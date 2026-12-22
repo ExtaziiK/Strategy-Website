@@ -1,5 +1,6 @@
 import type {
   AccountSnapshot,
+  BotChartResponse,
   BotCreatePayload,
   BotEvent,
   BotMonitorResponse,
@@ -12,7 +13,7 @@ import type {
   KillAllResponse,
   WalletsResponse,
 } from "./bot-types";
-import type { BacktestResponse, Strategy, StrategyConfig } from "./types";
+import type { BacktestResponse, CoinSymbol, Strategy, StrategyConfig } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
@@ -126,8 +127,8 @@ export const botApi = {
   ) => request<WalletsResponse>("/bots/wallet", { method: "PUT", body: payload, botToken }),
   deleteWallet: (botToken: string | null, network: HyperliquidNetwork) =>
     request<WalletsResponse>(`/bots/wallet/${network}`, { method: "DELETE", botToken }),
-  testWallet: (botToken: string | null, network: HyperliquidNetwork) =>
-    request<AccountSnapshot>("/bots/wallet/test", { method: "POST", body: { network }, botToken, timeoutMs: 25_000 }),
+  testWallet: (botToken: string | null, network: HyperliquidNetwork, coin: CoinSymbol = "BTC") =>
+    request<AccountSnapshot>("/bots/wallet/test", { method: "POST", body: { network, coin }, botToken, timeoutMs: 25_000 }),
 
   listBots: (botToken: string | null, signal?: AbortSignal) =>
     request<BotRecord[]>("/bots/", { botToken, signal }),
@@ -147,6 +148,22 @@ export const botApi = {
   /** Read-only health/parity/progress snapshot — safe to poll from the dashboard. */
   getBotMonitor: (botToken: string | null, id: string, signal?: AbortSignal) =>
     request<BotMonitorResponse>(botPath(id, "/monitor"), { botToken, signal, timeoutMs: 45_000 }),
+  /** Cached recent OHLCV + strategy overlays + protection levels + fills for the live bot card chart. */
+  getBotChart: (
+    botToken: string | null,
+    id: string,
+    options: { bars?: number; timeframe?: string; signal?: AbortSignal } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (options.bars) params.set("bars", String(options.bars));
+    if (options.timeframe) params.set("timeframe", options.timeframe);
+    const qs = params.toString();
+    return request<BotChartResponse>(botPath(id, `/chart${qs ? `?${qs}` : ""}`), {
+      botToken,
+      signal: options.signal,
+      timeoutMs: 30_000,
+    });
+  },
   flattenBot: (botToken: string | null, id: string) =>
     request<BotTickResponse>(botPath(id, "/flatten"), { method: "POST", botToken, timeoutMs: 30_000 }),
   deleteBot: (botToken: string | null, id: string, force = false) =>

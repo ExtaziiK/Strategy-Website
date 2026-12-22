@@ -5,6 +5,7 @@ import { Field, Select, TextInput } from "@/components/ui/field";
 import { Badge } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
 import { Segmented, Switch } from "@/components/ui/segmented";
+import { COINS, coinMeta } from "@/lib/coins";
 import { cn, splitTimeframe } from "@/lib/format";
 import { defaultRule, newRuleId, type Draft, type DraftConfig, type DraftRule } from "@/lib/rules";
 import { DIRECTIONS, EXCHANGES, MAX_LEVERAGE, TIMEFRAME_UNITS, type Direction } from "@/lib/types";
@@ -228,7 +229,41 @@ export function StrategyForm({
         />
       </Field>
 
-      <Section title="Market & capital">
+      <Section title="Asset & market">
+        <div className="mb-3">
+          <span className="mb-1.5 block text-xs font-medium text-muted">Crypto asset</span>
+          <div role="radiogroup" aria-label="Crypto asset" className="grid grid-cols-3 gap-1.5">
+            {COINS.map((coin) => {
+              const active = c.coin === coin.symbol;
+              return (
+                <button
+                  key={coin.symbol}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => setConfig({ coin: coin.symbol })}
+                  title={`${coin.name} (${coin.pair} · ${coin.sourceLabel} · since ${coin.listingDate})`}
+                  className={cn(
+                    "flex cursor-pointer flex-col items-start gap-0.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    active
+                      ? "border-brand/50 bg-brand/[0.1] text-brand-soft"
+                      : "border-line bg-canvas/60 text-muted hover:border-line-strong hover:text-fg",
+                  )}
+                >
+                  <span className="flex items-center gap-1.5 font-mono text-xs font-semibold">
+                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: coin.color }} />
+                    {coin.symbol}
+                  </span>
+                  <span className="w-full truncate text-[10px] leading-tight text-faint">{coin.name}</span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-1.5 font-mono text-[11px] text-faint">
+            {coinMeta(c.coin).pair} · {coinMeta(c.coin).sourceLabel} · History since {coinMeta(c.coin).listingDate}
+          </p>
+        </div>
+
         <div className="grid grid-cols-2 gap-3">
           <Field label="Candle timeframe">
             <div className="flex gap-1.5">

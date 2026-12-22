@@ -35,6 +35,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from app.coins import round_price
 from app.models import StrategyConfig
 from app.services.backtester import (
     _breakeven_level,
@@ -323,9 +324,10 @@ def _run_state_machine(
     )
 
 
-def _snapshot(df: pd.DataFrame, i: int) -> dict[str, float]:
+def _snapshot(df: pd.DataFrame, i: int, coin: str = "BTC") -> dict[str, float]:
     """Latest value of every computed indicator column, for UI transparency."""
-    snapshot: dict[str, float] = {"price": round(float(df["close"].iloc[i]), 2)}
+    px = round_price(float(df["close"].iloc[i]), coin)
+    snapshot: dict[str, float] = {"price": px if px is not None else round(float(df["close"].iloc[i]), 2)}
     for col in df.columns:
         if col in _OHLCV:
             continue
@@ -335,7 +337,7 @@ def _snapshot(df: pd.DataFrame, i: int) -> dict[str, float]:
         except (TypeError, ValueError):
             continue
         if math.isfinite(value):
-            snapshot[col] = round(value, 4)
+            snapshot[col] = round(value, 6 if abs(value) < 1 else 4)
     return snapshot
 
 
@@ -439,18 +441,20 @@ def evaluate_live_signal(
                 config, current_side, entry_price, watermark or entry_price, atr_now,
                 _leverage(config.leverage),
             )
+        coin = getattr(config, "coin", "BTC")
+        ref_px = round_price(reference_price, coin)
         return LiveSignalDecision(
             action=action,
             reason=reason,
             closed_candle_ms=last_closed_ms,
-            reference_price=round(reference_price, 2),
+            reference_price=ref_px if ref_px is not None else round(reference_price, 2),
             stop_loss_price=stop_loss_price(config, side, anchor) if side and anchor else None,
             take_profit_price=take_profit_price(config, side, anchor) if side and anchor else None,
             updated_watermark=watermark,
-            breakeven_stop_price=round(be_px, 2) if be_px is not None else None,
+            breakeven_stop_price=round_price(be_px, coin) if be_px is not None else None,
             breakeven_armed=be_px is not None,
-            effective_stop_price=round(adv_px, 2) if adv_px is not None else None,
-            indicators_snapshot=_snapshot(closed_df, last),
+            effective_stop_price=round_price(adv_px, coin) if adv_px is not None else None,
+            indicators_snapshot=_snapshot(closed_df, last, coin=coin),
         )
 
     # Protective exits run on every tick, idempotent or not.

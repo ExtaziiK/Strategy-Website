@@ -34,6 +34,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from app.coins import format_price_usd, normalize_coin
 from app.config import settings
 from app.models import StrategyConfigInput
 from app.services.bot_crypto import WalletCredentials, env_wallet, vault_wallet
@@ -41,6 +42,7 @@ from app.services.bot_store import BotStore, get_store, now_iso
 from app.services.data_fetcher import (
     UNIT_MS,
     get_btc_data,
+    get_market_data,
     parse_timeframe,
     timeframe_ms,
 )
@@ -118,6 +120,15 @@ def credentials_for(network: str, store: BotStore | None = None) -> WalletCreden
     return vault_wallet((store or get_store()).get_wallet(network), network)
 
 
+def bot_coin(bot: dict) -> str:
+    """Normalised coin symbol for a bot (legacy records default to ``"BTC"``)."""
+    raw = (bot.get("config") or {}).get("coin")
+    try:
+        return normalize_coin(raw)
+    except ValueError:
+        return "BTC"
+
+
 def bot_config(bot: dict) -> StrategyConfigInput:
     """Validated strategy config of a stored bot, with the bot's own leverage folded in.
 
@@ -155,12 +166,14 @@ def bot_position(bot: dict) -> PositionSnapshot | None:
 
 
 def build_broker(bot: dict, store: BotStore | None = None) -> ExecutionBroker:
-    """Broker for this bot's mode, wired to its persisted state."""
+    """Broker for this bot's mode and coin, wired to its persisted state."""
     mode = bot.get("mode") or "paper"
+    coin = bot_coin(bot)
     if mode == "paper":
         return PaperBroker(
             cash_usd=float(bot.get("paper_equity_usd") or 0.0),
             position=bot_position(bot),
+            coin=coin,
         )
     if mode not in LIVE_MODES:
         raise BotConfigError(f"Unknown bot mode '{mode}'")
@@ -175,6 +188,7 @@ def build_broker(bot: dict, store: BotStore | None = None) -> ExecutionBroker:
         creds.account_address,
         creds.private_key,
         sync_native_sl_tp=bool(bot.get("sync_native_sl_tp", True)),
+        coin=coin,
     )
 
 
@@ -311,20 +325,23 @@ def _last_synced_sl_price(store: BotStore, bot_id: str,
 
 
 def find_conflicting_live_bot(store: BotStore, mode: str | None,
-                              exclude_bot_id: str | None = None) -> dict | None:
-    """Another *running* bot on the same live network, or None.
+                              exclude_bot_id: str | None = None,
+                              coin: str | None = None) -> dict | None:
+    """Another *running* bot on the same live network and coin, or None.
 
-    Testnet and mainnet each expose a single Hyperliquid BTC perpetual account, so two running bots
-    on one network would fight over the same position: one's entry is the other's reconciliation.
-    Paper bots share nothing and are never in conflict.
+    Hyperliquid holds one perpetual position per asset per account, so two bots on the same
+    network only conflict when they trade the *same* coin (e.g. a BTC bot and an ETH bot can run
+    side by side). Paper bots share nothing and never conflict.
     """
     if mode not in LIVE_MODES:
         return None
+    target_coin = normalize_coin(coin) if coin is not None else None
     for other in store.list_bots():
         if other.get("id") == exclude_bot_id:
             continue
         if other.get("status") == "running" and other.get("mode") == mode:
-            return other
+            if target_coin is None or bot_coin(other) == target_coin:
+                return other
     return None
 
 
@@ -365,6 +382,7 @@ def _record_failure(store: BotStore, bot: dict, exc: BaseException) -> None:
 def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
     bot_id = bot["id"]
     config = bot_config(bot)
+    coin = bot_coin(bot)
     broker = build_broker(bot, store)
     # One clock for the whole tick, so every candle the tick stamps agrees with every other.
     eval_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -420,10 +438,10 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             apply(paper_equity_usd=result.cash_usd)
         record_event(
             "position_closed",
-            f"Closed {position.side} {position.size_btc:g} BTC at {result.avg_price:,.2f} "
+            f"Closed {position.side} {position.size_btc:g} {coin} at {format_price_usd(result.avg_price)} "
             f"({reason}); realised ${realized:,.2f}",
             data={"reason": reason, "realized_pnl_usd": realized,
-                  "exit_candle_ms": exit_candle_ms},
+                  "exit_candle_ms": exit_candle_ms, "coin": coin},
         )
         return result
 
@@ -485,10 +503,11 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         filled_tp = take_profit_price(config, side, result.avg_price)
         record_event(
             "position_opened",
-            f"Opened {side} {result.size_btc:g} BTC at {result.avg_price:,.2f} ({decision.reason})",
+            f"Opened {side} {result.size_btc:g} {coin} at {format_price_usd(result.avg_price)} ({decision.reason})",
             data={"reason": decision.reason, "notional_usd": result.notional_usd,
                   "stop_loss_price": filled_sl,
-                  "take_profit_price": filled_tp},
+                  "take_profit_price": filled_tp,
+                  "coin": coin},
         )
         return result
 
@@ -524,7 +543,10 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         return TickOutcome(bot=store.update_bot(bot_id, patch) or bot, orders=orders, events=events)
 
     # 4. Evaluate the strategy on closed candles only.
-    df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+    if coin == "BTC":
+        df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
+    else:
+        df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
     # Only a flat bot with a cooldown needs to know when it last exited; everything else would be
     # a wasted event query on every poll.
     last_exit_candle_ms = (
@@ -618,22 +640,26 @@ def _sync_native_stop(bot: dict, broker: ExecutionBroker, decision: LiveSignalDe
     if not size_btc > 0:
         return
     last_synced = _last_synced_sl_price(store, bot["id"], entry_time_ms)
+    # Use a price-scaled epsilon on low-priced assets (e.g. DOGE at $0.05) while preserving $0.5
+    # on BTC/high-priced coins.
+    epsilon = min(SL_SYNC_EPSILON_USD, max(1e-6, float(be_px) * 0.0005))
     looser = last_synced is None or (
-        last_synced < be_px - SL_SYNC_EPSILON_USD if side == "long"
-        else last_synced > be_px + SL_SYNC_EPSILON_USD
+        last_synced < be_px - epsilon if side == "long"
+        else last_synced > be_px + epsilon
     )
     if not looser:
         return
     warnings = broker.sync_stop_loss(
         side, size_btc, float(be_px), tp_price=decision.take_profit_price,
     ) or []
+    be_label = format_price_usd(be_px)
     if any("Native SL" in warning for warning in warnings):
         # The trigger itself was rejected: recording it as synced would make every later tick
         # believe the level is resting on the venue. Leave the bookkeeping untouched so the next
         # 15 s poll sees the stop as still loose and tries again.
         record_event(
             "order_warning",
-            f"Could not move the profit-lock stop to {be_px:,.2f} on Hyperliquid; "
+            f"Could not move the profit-lock stop to {be_label} on Hyperliquid; "
             f"retrying on the next tick",
             level="warning",
             data={"stop_loss_price": float(be_px), "warnings": warnings},
@@ -641,7 +667,7 @@ def _sync_native_stop(bot: dict, broker: ExecutionBroker, decision: LiveSignalDe
         return
     record_event(
         "native_sl_synced",
-        f"Profit-lock stop moved to {be_px:,.2f} on Hyperliquid, so the locked profit is "
+        f"Profit-lock stop moved to {be_label} on Hyperliquid, so the locked profit is "
         f"protected even if this process goes offline",
         level="warning" if warnings else "info",
         data={"stop_loss_price": float(be_px), "warnings": warnings},
@@ -658,6 +684,7 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
     """
     stored_side = bot.get("position_side")
     stored_size = float(bot.get("position_size_btc") or 0.0)
+    coin = bot_coin(bot)
     venue = snapshot.position
     if venue is None:
         if stored_side:
@@ -666,11 +693,15 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
             entry_price = float(bot.get("entry_price") or 0.0)
             exit_price = float(snapshot.btc_mid_price or 0.0)
             warnings: list[str] = []
-            if broker is not None and hasattr(broker, "cancel_btc_triggers"):
+            cancel_fn = (
+                getattr(broker, "cancel_btc_triggers", None)
+                or getattr(broker, "cancel_triggers", None)
+            ) if broker is not None else None
+            if cancel_fn is not None:
                 try:
-                    warnings = list(broker.cancel_btc_triggers() or [])
+                    warnings = list(cancel_fn() or [])
                 except Exception as exc:  # noqa: BLE001 - clearing strays must never break a tick
-                    warnings = [f"Could not cancel resting BTC triggers: {exc}"]
+                    warnings = [f"Could not cancel resting {coin} triggers: {exc}"]
             estimated = 0.0
             if entry_price > 0 and exit_price > 0 and stored_size > 0:
                 # A taker close is the only way an exchange stop fills, so the fee is known even
@@ -702,12 +733,12 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
                 )
             record_event(
                 "position_reconciled",
-                "The exchange reports no BTC position: it was closed manually or by an "
-                "exchange-side stop. Local state has been cleared.",
+                f"The exchange reports no {coin} position: it was closed manually or by an "
+                f"exchange-side stop. Local state has been cleared.",
                 level="warning",
                 data={"was_side": stored_side, "was_size_btc": stored_size,
                       "exit_candle_ms": exit_candle_ms, "estimated_pnl_usd": estimated,
-                      "warnings": warnings},
+                      "warnings": warnings, "coin": coin},
             )
         return
     if stored_side != venue.side or abs(stored_size - venue.size_btc) > SIZE_EPSILON:
@@ -721,11 +752,11 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
         )
         record_event(
             "position_reconciled",
-            f"Adopted the exchange's BTC position: {venue.side} {venue.size_btc:g} BTC "
-            f"at {venue.entry_price:,.2f}",
+            f"Adopted the exchange's {coin} position: {venue.side} {venue.size_btc:g} {coin} "
+            f"at {format_price_usd(venue.entry_price)}",
             level="warning",
             data={"stored_side": stored_side, "stored_size_btc": stored_size,
-                  "venue_side": venue.side, "venue_size_btc": venue.size_btc},
+                  "venue_side": venue.side, "venue_size_btc": venue.size_btc, "coin": coin},
         )
 
 
@@ -769,12 +800,14 @@ def switch_bot_mode_sync(bot_id: str, target_mode: str, close_position: bool = T
                 f"/bots/wallet before switching this bot to {target_mode}."
             )
 
+    coin = bot_coin(bot)
+
     def require_no_conflict() -> None:
-        other = find_conflicting_live_bot(store, target_mode, exclude_bot_id=bot_id)
+        other = find_conflicting_live_bot(store, target_mode, exclude_bot_id=bot_id, coin=coin)
         if other is not None:
             raise BotConflictError(
-                f"Bot '{other.get('name')}' is already running on {target_mode}. Stop it first: "
-                f"two bots cannot share one Hyperliquid BTC perpetual account."
+                f"Bot '{other.get('name')}' is already running {coin} on {target_mode}. Stop it first: "
+                f"two bots cannot share one Hyperliquid {coin} perpetual position."
             )
 
     def first_tick(current: dict) -> TickOutcome:
@@ -848,10 +881,10 @@ def switch_bot_mode_sync(bot_id: str, target_mode: str, close_position: bool = T
                 pass
             events.append(store.add_event(
                 bot_id, "position_closed",
-                f"Closed {position.side} {position.size_btc:g} BTC at {result.avg_price:,.2f} "
+                f"Closed {position.side} {position.size_btc:g} {coin} at {format_price_usd(result.avg_price)} "
                 f"(mode_switch); realised ${result.realized_pnl_usd:,.2f}",
                 data={"reason": "mode_switch", "realized_pnl_usd": result.realized_pnl_usd,
-                      "exit_candle_ms": exit_candle_ms},
+                      "exit_candle_ms": exit_candle_ms, "coin": coin},
             ))
 
     patch.update(

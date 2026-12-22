@@ -65,15 +65,19 @@ export function LogoMark({ size = 28 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
       <defs>
-        <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#6366f1" />
-          <stop offset="1" stopColor="#0891b2" />
+        <linearGradient id="logo-hl-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#0d2922" />
+          <stop offset="100%" stopColor="#05130f" />
+        </linearGradient>
+        <linearGradient id="logo-hl-mint" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#b8ffef" />
+          <stop offset="100%" stopColor="#2dd4a8" />
         </linearGradient>
       </defs>
-      <rect width="32" height="32" rx="8" fill="url(#logo-bg)" />
-      <path d="M11 7v18M21 5v20" stroke="#fff" strokeOpacity=".55" strokeWidth="1.6" strokeLinecap="round" />
-      <rect x="8" y="11" width="6" height="9" rx="1.5" fill="#fff" />
-      <rect x="18" y="8" width="6" height="8" rx="1.5" fill="#fff" fillOpacity=".85" />
+      <rect width="31" height="31" x="0.5" y="0.5" rx="8" fill="url(#logo-hl-bg)" stroke="#264037" />
+      <path d="M10.5 7v18M21.5 5.5v21" stroke="#97fce4" strokeOpacity=".42" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="7.5" y="11" width="6" height="9.5" rx="1.6" fill="url(#logo-hl-mint)" />
+      <rect x="18.5" y="8" width="6" height="8.5" rx="1.6" fill="#97fce4" fillOpacity=".9" />
     </svg>
   );
 }

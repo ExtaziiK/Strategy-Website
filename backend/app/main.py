@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import ORJSONResponse
 
+from app.coins import all_coin_metadata
 from app.config import settings
 from app.routers import backtest, bots, strategies
 from app.services import data_fetcher, hyperliquid_client, sentiment_fetcher
@@ -35,7 +36,7 @@ async def lifespan(_app: FastAPI):
         hyperliquid_client.close()
 
 
-app = FastAPI(title="BTC Backtester API", default_response_class=ORJSONResponse, lifespan=lifespan)
+app = FastAPI(title="HyperBacktest API", default_response_class=ORJSONResponse, lifespan=lifespan)
 
 # Backtest payloads are large, numeric JSON: gzip shrinks them roughly 4-5x.
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
@@ -57,6 +58,12 @@ app.include_router(bots.router, prefix="/bots", tags=["bots"])
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/coins")
+def list_coins():
+    """Supported trading/backtesting coins and their venue metadata."""
+    return all_coin_metadata()
 
 
 # FastAPI's default 422 body echoes the offending input back to the caller, which for

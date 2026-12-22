@@ -5,8 +5,9 @@ import { preloadCharts } from "@/components/charts";
 import { PageHeaderSkeleton, ResultsSkeleton, StrategyNotFound } from "@/components/states";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Badge, Spinner } from "@/components/ui/misc";
+import { Alert, Badge, CoinBadge, Spinner } from "@/components/ui/misc";
 import { ApiError, api } from "@/lib/api";
+import { coinOf } from "@/lib/coins";
 import { cn, errorMessage, exchangeLabel, periodLabel, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
 import { describeCovers, describeExits, describeRules, directionBadge, directionOf, riskBadges } from "@/lib/rules";
@@ -36,6 +37,7 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
         </Link>
         <h1 className="mt-1.5 truncate text-2xl font-semibold tracking-tight">{strategy.name}</h1>
         <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <CoinBadge coin={coinOf(config)} showPair />
           <Badge>{timeframeLabel(config.timeframe)}</Badge>
           <Badge>{periodLabel(config)}</Badge>
           <Badge>{exchangeLabel(config.exchange)}</Badge>
@@ -140,7 +142,7 @@ export default function StrategyResults({ id }: { id: string }) {
   }, [id, attempt]);
 
   useEffect(() => {
-    if (strategy) document.title = `${strategy.name} · BTC Backtester`;
+    if (strategy) document.title = `${strategy.name} · HyperBacktest`;
   }, [strategy]);
 
   const rerun = () => {

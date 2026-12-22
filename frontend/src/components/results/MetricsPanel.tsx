@@ -69,7 +69,7 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
   const stats = [
     { label: "Profit factor", value: profitFactorText(result), title: "Gross profit divided by gross loss" },
     { label: "Sharpe ratio", value: result.sharpe_ratio?.toFixed(2) ?? "—", title: "Annualized, from candle-to-candle equity returns" },
-    { label: "Time in market", value: `${result.exposure_pct.toFixed(1)}%`, title: "Share of candles spent holding BTC" },
+    { label: "Time in market", value: `${result.exposure_pct.toFixed(1)}%`, title: "Share of candles spent in an open position" },
     { label: "Fees paid", value: formatUsd(result.total_fees), title: "Exchange fees on entries and exits" },
   ];
 
@@ -77,11 +77,11 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
     <div className="@container space-y-3">
       <dl className="grid grid-cols-2 gap-3 @xl:grid-cols-3 @5xl:grid-cols-6">
         {tiles.map((tile) => (
-          <div key={tile.label} title={tile.title} className="min-w-0 rounded-xl border border-line bg-panel px-4 py-3.5">
-            <dt className="text-xs font-medium text-muted">{tile.label}</dt>
+          <div key={tile.label} title={tile.title} className="panel-highlight min-w-0 rounded-xl border border-line bg-panel px-4 py-3.5">
+            <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{tile.label}</dt>
             <dd
               className={cn(
-                "mt-1 truncate text-xl font-semibold tracking-tight",
+                "mt-1 truncate font-mono text-xl font-semibold tracking-tight tabular-nums",
                 tile.tone === "up" ? "text-up" : tile.tone === "down" ? "text-down" : "text-fg",
               )}
             >
@@ -91,7 +91,7 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
               <dd
                 className={cn(
                   "mt-0.5 truncate text-xs",
-                  tile.subTone === "up" ? "text-up/90" : tile.subTone === "down" ? "text-down/90" : "text-faint",
+                  tile.subTone === "up" ? "text-up/90" : tile.subTone === "down" ? "text-down/90" : "text-muted",
                 )}
               >
                 {tile.sub}
@@ -106,11 +106,11 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
           </div>
         ))}
       </dl>
-      <dl className="flex flex-wrap gap-x-8 gap-y-2 rounded-xl border border-line bg-panel px-4 py-2.5 text-sm">
+      <dl className="panel-highlight flex flex-wrap gap-x-8 gap-y-2 rounded-xl border border-line bg-panel px-4 py-2.5 text-sm">
         {stats.map((stat) => (
           <div key={stat.label} title={stat.title} className="flex items-baseline gap-2">
-            <dt className="text-xs text-muted">{stat.label}</dt>
-            <dd className="font-medium tabular-nums text-fg">{stat.value}</dd>
+            <dt className="font-mono text-[10px] uppercase tracking-[0.12em] text-faint">{stat.label}</dt>
+            <dd className="font-mono font-medium tabular-nums text-fg">{stat.value}</dd>
           </div>
         ))}
       </dl>

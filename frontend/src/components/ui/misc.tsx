@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { coinMeta } from "@/lib/coins";
 import { cn } from "@/lib/format";
 import { Icon } from "./icons";
 
@@ -25,14 +26,14 @@ export function Skeleton({ className }: { className?: string }) {
 type Tone = "neutral" | "brand" | "up" | "down" | "warn" | "buy" | "sell" | "short";
 
 const BADGE_TONES: Record<Tone, string> = {
-  neutral: "border-line bg-raised text-muted",
-  brand: "border-brand/30 bg-brand/10 text-brand-soft",
-  up: "border-up/25 bg-up/10 text-up",
-  down: "border-down/25 bg-down/10 text-down",
-  warn: "border-warn/30 bg-warn/10 text-warn",
-  buy: "border-buy/30 bg-buy/10 text-buy",
-  sell: "border-sell/30 bg-sell/10 text-sell",
-  short: "border-short/30 bg-short/10 text-short",
+  neutral: "border-line bg-raised/85 text-muted",
+  brand: "border-brand/30 bg-brand/[0.09] text-brand-soft",
+  up: "border-up/25 bg-up/[0.09] text-up",
+  down: "border-down/30 bg-down/[0.09] text-down",
+  warn: "border-warn/30 bg-warn/[0.09] text-warn",
+  buy: "border-buy/30 bg-buy/[0.09] text-buy",
+  sell: "border-sell/30 bg-sell/[0.09] text-sell",
+  short: "border-short/30 bg-short/[0.09] text-short",
 };
 
 export function Badge({ tone = "neutral", children, className, title }: { tone?: Tone; children: ReactNode; className?: string; title?: string }) {
@@ -50,14 +51,31 @@ export function Badge({ tone = "neutral", children, className, title }: { tone?:
   );
 }
 
+/** Crisp asset ticker badge with a subtle colour dot, shared across cards, headers and forms. */
+export function CoinBadge({ coin, showPair = false, className }: { coin?: string | null; showPair?: boolean; className?: string }) {
+  const meta = coinMeta(coin);
+  return (
+    <span
+      title={`${meta.name} (${meta.pair} · ${meta.sourceLabel})`}
+      className={cn(
+        "inline-flex h-5 items-center gap-1.5 whitespace-nowrap rounded-md border border-line-strong/80 bg-raised px-1.5 font-mono text-[11px] font-semibold tracking-tight text-fg",
+        className,
+      )}
+    >
+      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: meta.color }} />
+      {showPair ? meta.pair : meta.symbol}
+    </span>
+  );
+}
+
 export function Card({ children, className }: { children: ReactNode; className?: string }) {
-  return <section className={cn("rounded-xl border border-line bg-panel", className)}>{children}</section>;
+  return <section className={cn("panel-highlight rounded-xl border border-line bg-panel", className)}>{children}</section>;
 }
 
 export function CardHeader({ title, meta, actions }: { title: ReactNode; meta?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5">
-      <h2 className="text-sm font-semibold text-fg">{title}</h2>
+      <h2 className="text-sm font-semibold tracking-tight text-fg">{title}</h2>
       {meta && <div className="text-xs text-faint">{meta}</div>}
       {actions && <div className="ml-auto flex items-center gap-1.5">{actions}</div>}
     </div>
@@ -96,7 +114,7 @@ export function Alert({
 
 export function Kbd({ children }: { children: ReactNode }) {
   return (
-    <kbd className="rounded border border-white/20 bg-white/10 px-1 font-sans text-[10px] font-medium leading-4 text-white/80">
+    <kbd className="rounded border border-brand-ink/20 bg-brand-ink/10 px-1 font-mono text-[10px] font-semibold leading-4 text-brand-ink/80">
       {children}
     </kbd>
   );

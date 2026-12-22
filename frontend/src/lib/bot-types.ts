@@ -1,4 +1,4 @@
-import type { StrategyConfig } from "./types";
+import type { Candles, CoinSymbol, StrategyConfig } from "./types";
 
 export type BotMode = "paper" | "testnet" | "mainnet";
 export type BotStatus = "stopped" | "running" | "paused" | "error";
@@ -41,6 +41,7 @@ export interface LivePosition {
 
 export interface AccountSnapshot {
   network: string;
+  coin?: CoinSymbol;
   account_value_usd: number;
   withdrawable_usd: number;
   btc_mid_price: number;
@@ -236,6 +237,7 @@ export interface ProtectionLevels {
 }
 
 export interface StrategyProgress {
+  coin?: CoinSymbol;
   btc_price: number | null;
   position_side: "long" | "short" | null;
   entry_price: number | null;
@@ -274,6 +276,7 @@ export interface BotPerformance {
 
 export interface BotMonitorResponse {
   bot_id: string;
+  coin?: CoinSymbol;
   mode: string;
   status: string;
   checked_at: string;
@@ -283,4 +286,27 @@ export interface BotMonitorResponse {
   parity: StrategyParity;
   progress: StrategyProgress;
   performance: BotPerformance;
+}
+
+export interface BotChartOrderMarker {
+  time: number;
+  action: "open" | "close" | string;
+  side: "long" | "short" | string;
+  price: number;
+  size: number;
+  reason: string | null;
+  realized_pnl_usd: number;
+}
+
+export interface BotChartResponse {
+  bot_id: string;
+  coin: CoinSymbol;
+  timeframe: string;
+  strategy_timeframe: string;
+  price_precision: number;
+  position_side: "long" | "short" | null;
+  candles: Candles;
+  overlays: Record<string, (number | null)[]>;
+  levels: ProtectionLevels;
+  orders: BotChartOrderMarker[];
 }

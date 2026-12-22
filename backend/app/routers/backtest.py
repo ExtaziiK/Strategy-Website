@@ -6,14 +6,28 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import ORJSONResponse
 from pydantic import ValidationError
 
+from app.coins import get_coin_spec, normalize_coin
 from app.database import DatabaseNotConfigured, get_supabase
 from app.models import BacktestRequest, BacktestResultResponse, StrategyConfigInput
 from app.services.backtester import BacktestOutput, run_backtest
-from app.services.data_fetcher import MarketDataError, get_btc_data, get_intrabar_data, timeframe_ms
+from app.services.data_fetcher import (
+    MarketDataError,
+    get_btc_data,
+    get_intrabar_data,
+    get_market_data,
+    timeframe_ms,
+)
 from app.services.indicators import compute_indicators
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+PRICE_SERIES_PREFIXES = (
+    "ema_", "sma_", "atr_",
+    "bb_upper_", "bb_middle_", "bb_lower_",
+    "donchian_high_", "donchian_low_",
+)
+PRICE_SCALED_COLUMNS = ("macd", "macd_signal", "macd_hist")
 
 CHART_COLUMN_PREFIXES = (
     "ema_", "sma_", "rsi_", "atr_",
@@ -88,22 +102,25 @@ def _save_result(result: BacktestResultResponse, times_ms: np.ndarray, equity: n
         log.warning("Failed to save backtest result for %s: %s", result.strategy_id, exc)
 
 
-def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
+def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC") -> dict:
     """Columnar response: every series is an array aligned with ``candles.time`` (NaN -> null)."""
-    indicators = {
-        col: np.round(df[col].to_numpy(dtype=np.float64), 2)
-        for col in df.columns
-        if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS
-    }
+    spec = get_coin_spec(coin)
+    px_dec = spec.price_decimals
+    indicators = {}
+    for col in df.columns:
+        if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS:
+            dec = max(2, px_dec) if (col.startswith(PRICE_SERIES_PREFIXES) or col in PRICE_SCALED_COLUMNS) else 2
+            indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), dec)
     payload = {
         "engine_version": 4,
+        "coin": spec.symbol,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
             "time": times_ms // 1000,
-            "open": np.round(df["open"].to_numpy(dtype=np.float64), 2),
-            "high": np.round(df["high"].to_numpy(dtype=np.float64), 2),
-            "low": np.round(df["low"].to_numpy(dtype=np.float64), 2),
-            "close": np.round(df["close"].to_numpy(dtype=np.float64), 2),
+            "open": np.round(df["open"].to_numpy(dtype=np.float64), px_dec),
+            "high": np.round(df["high"].to_numpy(dtype=np.float64), px_dec),
+            "low": np.round(df["low"].to_numpy(dtype=np.float64), px_dec),
+            "close": np.round(df["close"].to_numpy(dtype=np.float64), px_dec),
             "volume": np.round(df["volume"].to_numpy(dtype=np.float64), 2),
         },
         "indicators": indicators,
@@ -114,7 +131,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
                         ("take_profit", output.take_profit_level),
                         ("breakeven_stop", output.breakeven_level)):
         if np.isfinite(series).any():
-            payload[key] = np.round(series, 2)
+            payload[key] = np.round(series, px_dec)
     return payload
 
 
@@ -133,8 +150,12 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     else:
         raise HTTPException(status_code=400, detail="Provide strategy_id or config")
 
+    coin = normalize_coin(getattr(config, "coin", "BTC"))
     try:
-        df = get_btc_data(config.timeframe, config.lookback_days, config.start_date, config.end_date)
+        if coin == "BTC":
+            df = get_btc_data(config.timeframe, config.lookback_days, config.start_date, config.end_date)
+        else:
+            df = get_market_data(coin, config.timeframe, config.lookback_days, config.start_date, config.end_date)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except MarketDataError as exc:
@@ -170,11 +191,19 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     intrabar = None
     if needs_intrabar and len(times_ms) > 0:
         try:
-            intrabar = get_intrabar_data(
-                config.timeframe,
-                int(times_ms[0]),
-                int(times_ms[-1]) + timeframe_ms(config.timeframe) - 1,
-            )
+            if coin == "BTC":
+                intrabar = get_intrabar_data(
+                    config.timeframe,
+                    int(times_ms[0]),
+                    int(times_ms[-1]) + timeframe_ms(config.timeframe) - 1,
+                )
+            else:
+                intrabar = get_intrabar_data(
+                    config.timeframe,
+                    int(times_ms[0]),
+                    int(times_ms[-1]) + timeframe_ms(config.timeframe) - 1,
+                    coin=coin,
+                )
         except MarketDataError as exc:
             log.warning("Intrabar sub-candles unavailable, falling back to strategy OHLC: %s", exc)
     output = run_backtest(df, config, intrabar=intrabar)
@@ -185,7 +214,7 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         background_tasks.add_task(_save_result, output.result, times_ms, output.equity)
 
     # Returned directly: orjson serialises the numpy arrays without a per-element Python pass.
-    return ORJSONResponse(_payload(df, times_ms, output))
+    return ORJSONResponse(_payload(df, times_ms, output, coin=coin))
 
 
 @router.get("/{strategy_id}")

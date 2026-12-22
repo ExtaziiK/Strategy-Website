@@ -2,7 +2,8 @@
 import Link from "next/link";
 import { useState } from "react";
 import { Button, ButtonLink } from "@/components/ui/button";
-import { Badge } from "@/components/ui/misc";
+import { Badge, CoinBadge } from "@/components/ui/misc";
+import { coinOf } from "@/lib/coins";
 import { cn, errorMessage, formatPct, formatUsd, periodLabel, timeAgo, timeframeLabel } from "@/lib/format";
 import { routes } from "@/lib/routes";
 import { describeCovers, describeExits, describeRules, directionBadge, directionOf, riskBadges } from "@/lib/rules";
@@ -60,15 +61,16 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
     : [];
 
   return (
-    <article className="flex flex-col rounded-xl border border-line bg-panel p-5 transition-colors hover:border-line-strong">
+    <article className="panel-highlight flex flex-col rounded-xl border border-line bg-panel p-5 transition-all hover:border-line-strong">
       <header className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-[15px] font-semibold">
-            <Link href={routes.results(id)} className="rounded hover:text-white focus-visible:outline-2 focus-visible:outline-brand">
+          <h2 className="truncate text-[15px] font-semibold text-fg">
+            <Link href={routes.results(id)} className="rounded hover:text-brand-soft focus-visible:outline-2 focus-visible:outline-brand">
               {name}
             </Link>
           </h2>
           <div className="mt-2 flex flex-wrap gap-1.5">
+            <CoinBadge coin={coinOf(config)} />
             <Badge>{timeframeLabel(config.timeframe)}</Badge>
             <Badge>{periodLabel(config)}</Badge>
             <Badge>{exchange}</Badge>
@@ -83,10 +85,10 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
         </div>
         {r?.roi_pct != null && (
           <div className="text-right">
-            <p className={cn("text-lg font-semibold leading-6", r.roi_pct > 0 ? "text-up" : r.roi_pct < 0 ? "text-down" : "text-fg")}>
+            <p className={cn("font-mono text-lg font-semibold leading-6 tabular-nums", r.roi_pct > 0 ? "text-up" : r.roi_pct < 0 ? "text-down" : "text-fg")}>
               {formatPct(r.roi_pct)}
             </p>
-            <p className="text-[11px] text-faint">return</p>
+            <p className="font-mono text-[10px] uppercase tracking-wider text-faint">return</p>
           </div>
         )}
       </header>
@@ -115,9 +117,9 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
       {r ? (
         <dl className="mt-4 grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line">
           {stats.map((s) => (
-            <div key={s.label} className="bg-canvas/70 px-3 py-2">
-              <dt className="truncate text-[11px] text-faint">{s.label}</dt>
-              <dd className="mt-0.5 truncate text-[13px] font-medium tabular-nums text-fg">{s.value}</dd>
+            <div key={s.label} className="bg-canvas/75 px-3 py-2">
+              <dt className="truncate font-mono text-[10px] uppercase tracking-wider text-faint">{s.label}</dt>
+              <dd className="mt-0.5 truncate font-mono text-[13px] font-medium tabular-nums text-fg">{s.value}</dd>
             </div>
           ))}
         </dl>

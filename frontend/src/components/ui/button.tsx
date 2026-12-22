@@ -8,13 +8,14 @@ type Variant = "primary" | "secondary" | "ghost" | "danger" | "danger-ghost";
 type Size = "xs" | "sm" | "md";
 
 const BASE =
-  "inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:pointer-events-none disabled:opacity-50";
+  "inline-flex shrink-0 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:pointer-events-none disabled:opacity-45 motion-reduce:transition-none";
 
 const VARIANTS: Record<Variant, string> = {
-  primary: "bg-brand text-white shadow-sm shadow-black/30 hover:bg-brand-hover",
-  secondary: "border border-line bg-raised text-fg hover:border-line-strong hover:bg-hover",
-  ghost: "text-muted hover:bg-raised hover:text-fg",
-  danger: "bg-down text-white hover:bg-down/85",
+  primary:
+    "bg-brand font-semibold text-brand-ink shadow-[0_0_24px_rgba(151,252,228,0.14)] hover:bg-brand-hover",
+  secondary: "border border-line bg-raised/90 text-fg hover:border-line-strong hover:bg-hover",
+  ghost: "text-muted hover:bg-raised/80 hover:text-fg",
+  danger: "bg-down font-semibold text-white hover:bg-down/85",
   "danger-ghost": "text-muted hover:bg-down/10 hover:text-down",
 };
 

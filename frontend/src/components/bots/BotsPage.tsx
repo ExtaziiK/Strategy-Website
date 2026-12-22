@@ -7,7 +7,9 @@ import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
 import { ApiError, api, botApi } from "@/lib/api";
 import type { BotMonitorResponse, BotRecord, BotStatusProbe, WalletsResponse } from "@/lib/bot-types";
+import { COINS, coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatPct, formatPrice, formatSignedUsd, formatUsd } from "@/lib/format";
+import { useLiveMids } from "@/lib/hyperliquid-ws";
 import { cachedStrategies } from "@/lib/store";
 import type { Strategy } from "@/lib/types";
 import { BotCard } from "./BotCard";
@@ -19,6 +21,7 @@ const TOKEN_STORAGE_KEY = "btc-backtester.bot-token";
 const REFRESH_MS = 15_000;
 
 type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
+type CoinFilter = "ALL" | CoinSymbol;
 type PanelKey = "deploy" | "wallets";
 
 /** `localStorage` wins: a remembered device must survive the tab that stored it. */
@@ -88,8 +91,8 @@ function SummaryCard({
     down: "border-down/30 bg-down/[0.06]",
   }[tone];
   return (
-    <div className={cn("rounded-xl border px-3.5 py-3", ring)}>
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{title}</p>
+    <div className={cn("panel-highlight rounded-xl border px-4 py-3.5", ring)}>
+      <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-faint">{title}</p>
       <div className="mt-1.5">{children}</div>
     </div>
   );
@@ -123,6 +126,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [monitors, setMonitors] = useState<Record<string, BotMonitorResponse | null>>({});
   const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
+  const [coinFilter, setCoinFilter] = useState<CoinFilter>("ALL");
   const [openPanel, setOpenPanel] = useState<PanelKey | null>(initialStrategyId ? "deploy" : null);
   const panelDecided = useRef(Boolean(initialStrategyId));
 
@@ -249,6 +253,8 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const unlocked = Boolean(status && (status.authenticated || (!status.auth_required && status.insecure_local_allowed)));
   const canUseLive = Boolean(status?.authenticated);
   const serverUnconfigured = Boolean(status && !status.auth_configured && !status.insecure_local_allowed);
+  // Single shared Hyperliquid WebSocket feeding real-time marks for all 6 coins into every card.
+  const { mids: liveMids, status: wsStatus } = useLiveMids(unlocked, 1_000);
 
   const counts = useMemo(
     () => ({
@@ -260,9 +266,19 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     [bots],
   );
 
+  const activeCoins = useMemo(() => {
+    const present = new Set<CoinSymbol>(bots.map((b) => coinOf(b.config)));
+    return COINS.filter((c) => present.has(c.symbol));
+  }, [bots]);
+
   const visibleBots = useMemo(
-    () => (networkFilter === "all" ? bots : bots.filter((b) => b.mode === networkFilter)),
-    [bots, networkFilter],
+    () =>
+      bots.filter((b) => {
+        if (networkFilter !== "all" && b.mode !== networkFilter) return false;
+        if (coinFilter !== "ALL" && coinOf(b.config) !== coinFilter) return false;
+        return true;
+      }),
+    [bots, networkFilter, coinFilter],
   );
 
   const portfolio = useMemo(() => {
@@ -276,19 +292,28 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     let needAttention = 0;
     let missedTrades = 0;
     let reporting = 0;
-    let btcPrice: number | null = null;
+    let btcPrice: number | null = liveMids.BTC ?? null;
 
     for (const bot of visibleBots) {
       const monitor = monitors[bot.id] ?? null;
+      const coin = coinOf(bot.config);
+      const liveMark = liveMids[coin] ?? monitor?.progress.btc_price ?? null;
       capital += bot.capital_usd;
       if (monitor) {
         reporting += 1;
-        equity += monitor.performance.current_equity_usd;
-        totalPnl += monitor.performance.total_pnl_usd;
-        unrealized += monitor.performance.unrealized_pnl_usd;
+        const botUnrealized =
+          bot.position_side && bot.entry_price && bot.position_size_btc > 0 && liveMark
+            ? (bot.position_side === "long" ? liveMark - bot.entry_price : bot.entry_price - liveMark) *
+              bot.position_size_btc
+            : monitor.performance.unrealized_pnl_usd;
+        const botTotalPnl = monitor.performance.realized_pnl_usd + botUnrealized;
+        const baseCap = monitor.performance.capital_usd || bot.capital_usd;
+        equity += baseCap + botTotalPnl;
+        totalPnl += botTotalPnl;
+        unrealized += botUnrealized;
         missedTrades += monitor.parity.missed_trades.length;
         if (monitor.health !== "healthy") needAttention += 1;
-        if (btcPrice === null && monitor.progress.btc_price) btcPrice = monitor.progress.btc_price;
+        if (btcPrice === null && coin === "BTC" && monitor.progress.btc_price) btcPrice = monitor.progress.btc_price;
       } else {
         equity += bot.mode === "paper" ? bot.paper_equity_usd || bot.capital_usd : bot.capital_usd;
         totalPnl += bot.realized_pnl_usd;
@@ -312,7 +337,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       btcPrice,
       roi: capital > 0 ? (totalPnl / capital) * 100 : 0,
     };
-  }, [visibleBots, monitors]);
+  }, [visibleBots, monitors, liveMids]);
 
   const mainnetReady = Boolean(wallets?.mainnet.configured && canUseLive);
   const testnetReady = Boolean(wallets?.testnet.configured && canUseLive);
@@ -324,56 +349,73 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Hyperliquid Trading Bots</h1>
-          <p className="mt-1 text-sm text-muted">
-            Deploy saved strategies as automated BTC perpetual bots on Paper, Hyperliquid Testnet, or Mainnet.
-          </p>
-        </div>
+      <section className="panel-highlight relative overflow-hidden rounded-2xl border border-line bg-panel px-5 py-5 sm:px-6">
+        <div
+          aria-hidden="true"
+          className="bg-dot-matrix pointer-events-none absolute inset-0 opacity-45 [mask-image:radial-gradient(ellipse_75%_80%_at_80%_20%,#000_20%,transparent_80%)]"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-brand/[0.08] blur-3xl"
+        />
+        <div className="relative flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
+              02 · Automated Execution
+            </p>
+            <h1 className="mt-1 text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">
+              Hyperliquid Trading Bots
+            </h1>
+            <p className="mt-1 text-sm text-muted">
+              Deploy strategies across{" "}
+              <span className="font-mono text-xs text-fg/90">BTC · ETH · SOL · DOGE · HYPE · XMR</span> perpetuals on
+              Paper, Testnet, or Mainnet with real-time charts.
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {status && (
-            <>
-              <span
-                title={`Background poll loop · store: ${status.storage_backend}`}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium",
-                  status.runner_alive ? "border-up/25 bg-up/[0.07] text-up" : "border-warn/30 bg-warn/[0.07] text-warn",
-                )}
-              >
+          <div className="flex flex-wrap items-center gap-2">
+            {status && (
+              <>
                 <span
-                  aria-hidden="true"
+                  title={`Background poll loop · store: ${status.storage_backend}`}
                   className={cn(
-                    "h-1.5 w-1.5 rounded-full motion-reduce:animate-none",
-                    status.runner_alive ? "animate-pulse bg-up" : "bg-warn",
+                    "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 font-mono text-xs font-medium",
+                    status.runner_alive ? "border-up/25 bg-up/[0.07] text-up" : "border-warn/30 bg-warn/[0.07] text-warn",
                   )}
-                />
-                {status.runner_alive ? "Runner Active" : "Paused"}
-              </span>
-              {status.authenticated && (
-                <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
-                  Lock
-                </Button>
-              )}
-            </>
-          )}
-          <Button size="sm" variant="secondary" icon="refresh" loading={refreshing} onClick={() => void refresh(token)}>
-            Refresh
-          </Button>
-          {unlocked && bots.some((b) => b.status === "running" || b.position_side) && (
-            <Button
-              size="sm"
-              variant="danger"
-              icon="power"
-              loading={killingAll}
-              onClick={() => setConfirmKillAll(true)}
-            >
-              Kill all
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full motion-reduce:animate-none",
+                      status.runner_alive ? "animate-pulse bg-up" : "bg-warn",
+                    )}
+                  />
+                  {status.runner_alive ? "Runner Active" : "Paused"}
+                </span>
+                {status.authenticated && (
+                  <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
+                    Lock
+                  </Button>
+                )}
+              </>
+            )}
+            <Button size="sm" variant="secondary" icon="refresh" loading={refreshing} onClick={() => void refresh(token)}>
+              Refresh
             </Button>
-          )}
+            {unlocked && bots.some((b) => b.status === "running" || b.position_side) && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon="power"
+                loading={killingAll}
+                onClick={() => setConfirmKillAll(true)}
+              >
+                Kill all
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </section>
 
       {confirmKillAll && (
         <Alert
@@ -461,7 +503,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
           {bots.length > 0 && (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <SummaryCard title="Portfolio Equity &amp; P&L">
-                <p className="text-xl font-semibold tabular-nums text-fg">{formatUsd(portfolio.equity)}</p>
+                <p className="font-mono text-xl font-semibold tabular-nums text-fg">{formatUsd(portfolio.equity)}</p>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
                   <span
                     className={cn(
@@ -486,10 +528,15 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 </div>
               </SummaryCard>
 
-              <SummaryCard title="BTC Mark &amp; Active Exposure">
-                <p className="text-xl font-semibold tabular-nums text-fg">
-                  {portfolio.btcPrice ? `$${formatPrice(portfolio.btcPrice)}` : "—"}
-                </p>
+              <SummaryCard title="Live Markets &amp; Active Exposure">
+                <div className="flex items-baseline gap-2">
+                  <p className="font-mono text-xl font-semibold tabular-nums text-fg">
+                    {portfolio.btcPrice ? `$${formatPrice(portfolio.btcPrice)}` : "—"}
+                  </p>
+                  <span className="font-mono text-[11px] text-faint">
+                    BTC {wsStatus === "live" ? "· WS live" : ""}
+                  </span>
+                </div>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
                   <Badge tone="buy">{portfolio.longs} Long</Badge>
                   <Badge tone="short">{portfolio.shorts} Short</Badge>
@@ -525,18 +572,52 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
 
           {bots.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Segmented
-                label="Filter bots by network"
-                value={networkFilter}
-                onChange={setNetworkFilter}
-                options={[
-                  { value: "all", label: `All (${counts.all})` },
-                  { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
-                  { value: "testnet", label: `Testnet (${counts.testnet})` },
-                  { value: "paper", label: `Paper (${counts.paper})` },
-                ]}
-                className="flex-wrap"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Segmented
+                  label="Filter bots by network"
+                  value={networkFilter}
+                  onChange={setNetworkFilter}
+                  options={[
+                    { value: "all", label: `All (${counts.all})` },
+                    { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
+                    { value: "testnet", label: `Testnet (${counts.testnet})` },
+                    { value: "paper", label: `Paper (${counts.paper})` },
+                  ]}
+                  className="flex-wrap"
+                />
+                {activeCoins.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter bots by coin">
+                    <button
+                      type="button"
+                      onClick={() => setCoinFilter("ALL")}
+                      className={cn(
+                        "h-7 cursor-pointer rounded-md border px-2 font-mono text-xs transition-colors",
+                        coinFilter === "ALL"
+                          ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
+                          : "border-line bg-panel text-muted hover:text-fg",
+                      )}
+                    >
+                      All coins
+                    </button>
+                    {activeCoins.map((c) => (
+                      <button
+                        key={c.symbol}
+                        type="button"
+                        onClick={() => setCoinFilter(c.symbol)}
+                        className={cn(
+                          "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors",
+                          coinFilter === c.symbol
+                            ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
+                            : "border-line bg-panel text-muted hover:text-fg",
+                        )}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
+                        {c.symbol}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
@@ -604,13 +685,14 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 No {networkFilter} bots. Clear the filter to see all {bots.length}.
               </div>
             ) : (
-              <div className="grid gap-4 xl:grid-cols-2">
+              <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">
                 {visibleBots.map((bot) => (
                   <BotCard
                     key={bot.id}
                     bot={bot}
                     token={token || null}
                     refreshNonce={refreshNonce}
+                    livePrice={liveMids[coinOf(bot.config)] ?? null}
                     mainnetReady={mainnetReady}
                     testnetReady={testnetReady}
                     onChanged={(updated) =>

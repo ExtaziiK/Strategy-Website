@@ -1,12 +1,21 @@
-"""BTC/USDT candles from Binance, with an in-process cache.
+"""Market candles for every supported coin, with an in-process cache.
 
-- Talks to Binance's public ``/api/v3/klines`` endpoint over a pooled HTTP client. (ccxt used to
-  re-download the full Binance market list on every request before fetching anything.)
-- Pages of 1000 candles are fetched concurrently, since their time windows are known upfront.
-- Candles are cached per Binance interval. Later requests only fetch what is missing: older
+Three backends, picked per coin by :data:`app.coins.COIN_SPECS` (BTC/ETH/SOL/DOGE come from Binance
+spot, XMR from Binance futures because it was delisted from spot, HYPE from Hyperliquid because it
+never traded on Binance at all):
+
+- Binance spot ``/api/v3/klines`` and futures ``/fapi/v1/klines``, 1000 candles per page.
+- Hyperliquid ``POST /info`` ``candleSnapshot``, 5000 candles per request.
+
+Everything above those backends is shared:
+
+- Pages are fetched concurrently, since their time windows are known upfront.
+- Candles are cached per ``(coin, interval)``. Later requests only fetch what is missing: older
   history, or the newest candles (at most once every ``TAIL_TTL_MS``).
-- Timeframes Binance does not offer (e.g. 3d, 5h, 2w) are built from 1h/1d/1w candles in fixed,
-  epoch-aligned buckets, so candle boundaries never move with the backtest start date.
+- Timeframes a backend does not offer (3d, 5h, 2w everywhere; 6h on Hyperliquid) are built from
+  1h/1d/1w candles in fixed, epoch-aligned buckets, so candle boundaries never move with the
+  backtest start date.
+- If a coin's primary source fails, its secondary source is tried before the request gives up.
 """
 from __future__ import annotations
 
@@ -21,21 +30,28 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from app.coins import FALLBACK_SOURCE, get_coin_spec, normalize_coin
 from app.config import settings
 
 log = logging.getLogger(__name__)
 
+# Kept module-level (and BTC-specific) because they are part of this module's public surface.
 SYMBOL = "BTCUSDT"
 LISTING_MS = 1_502_942_400_000  # first BTCUSDT candle on Binance: 2017-08-17 04:00 UTC
 PAGE_LIMIT = 1000
+HL_PAGE_LIMIT = 5000
 UNIT_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
 NATIVE_INTERVALS = {"5m", "15m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w"}  # all epoch/Monday aligned
+# Hyperliquid's candleSnapshot offers no 6h bar, so a 6h HYPE chart is resampled from 1h.
+HL_NATIVE_INTERVALS = {"5m", "15m", "1h", "2h", "4h", "8h", "12h", "1d", "1w"}
 INTRABAR_INTERVALS = ("5m", "15m", "1h", "4h")  # finest-first candidates for intrabar stop/TP evaluation
 MAX_INTRABAR_BARS = 24_000                       # keeps cold sub-candle fetches fast (~1s) and cached runs instant
 WEEK_ORIGIN_MS = 4 * 86_400_000  # 1970-01-05, a Monday: Binance weeks open on Mondays
 TAIL_TTL_MS = 30_000
 MAX_CONCURRENCY = 8
 FALLBACK_BASE_URL = "https://data-api.binance.vision"
+BINANCE_FUTURES_BASE_URL = "https://fapi.binance.com"
+HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 _TIMEFRAME_RE = re.compile(r"^(\d+)([hdw])$")
 _EMPTY_TIMES = np.empty(0, dtype=np.int64)
@@ -43,7 +59,7 @@ _EMPTY_DATA = np.empty((0, 5), dtype=np.float64)
 
 
 class MarketDataError(RuntimeError):
-    """Binance could not be reached or returned an unexpected response."""
+    """A market data source could not be reached or returned an unexpected response."""
 
 
 # ── Timeframes ───────────────────────────────────────────────────────────────
@@ -61,11 +77,17 @@ def timeframe_ms(tf: str) -> int:
     return amount * UNIT_MS[unit]
 
 
-def base_interval(tf: str) -> str:
-    """Binance interval to download for a timeframe: itself if native, else its 1-unit base."""
+def base_interval(tf: str, coin: str = "BTC") -> str:
+    """Interval to download for a timeframe: itself if the coin's source offers it, else its base.
+
+    Hyperliquid-sourced coins have no native 6h candle, so ``base_interval("6h", "HYPE")`` is
+    ``"1h"`` and :func:`get_market_data` resamples.
+    """
     amount, unit = parse_timeframe(tf)
     key = f"{amount}{unit}"
-    return key if key in NATIVE_INTERVALS else f"1{unit}"
+    native = (HL_NATIVE_INTERVALS if get_coin_spec(coin).primary_source == "hyperliquid"
+              else NATIVE_INTERVALS)
+    return key if key in native else f"1{unit}"
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -109,8 +131,8 @@ def _switch_from(base: str) -> None:
             _base_index = (_base_index + 1) % len(_bases)
 
 
-def _request_klines(interval: str, start_ms: int, end_ms: int) -> list:
-    params = {"symbol": SYMBOL, "interval": interval, "startTime": start_ms, "endTime": end_ms, "limit": PAGE_LIMIT}
+def _request_klines(interval: str, start_ms: int, end_ms: int, symbol: str = SYMBOL) -> list:
+    params = {"symbol": symbol, "interval": interval, "startTime": start_ms, "endTime": end_ms, "limit": PAGE_LIMIT}
     problem = "no response"
     for attempt in range(6):
         base = _bases[_base_index]
@@ -138,42 +160,145 @@ def _request_klines(interval: str, start_ms: int, end_ms: int) -> list:
     raise MarketDataError(f"Could not fetch market data from Binance ({problem})")
 
 
-def _first_open_ms(interval: str) -> int:
-    """Open time of the first Binance candle for an interval (the one containing the listing)."""
+def _request_futures_klines(interval: str, start_ms: int, end_ms: int, symbol: str) -> list:
+    params = {"symbol": symbol, "interval": interval, "startTime": start_ms, "endTime": end_ms, "limit": PAGE_LIMIT}
+    problem = "no response"
+    for attempt in range(5):
+        try:
+            resp = _http().get(f"{BINANCE_FUTURES_BASE_URL}/fapi/v1/klines", params=params)
+        except httpx.TransportError as exc:
+            problem = f"{type(exc).__name__}: {exc}"
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
+        if resp.status_code == 200:
+            return resp.json()
+        problem = f"HTTP {resp.status_code} from {BINANCE_FUTURES_BASE_URL}"
+        if resp.status_code in (418, 429):
+            time.sleep(min(float(resp.headers.get("Retry-After", 1)), 10.0))
+            continue
+        if resp.status_code >= 500:
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
+        raise MarketDataError(f"Binance Futures rejected the request ({problem}): {resp.text[:200]}")
+    raise MarketDataError(f"Could not fetch futures market data from Binance ({problem})")
+
+
+def _request_hyperliquid_candles(hl_coin: str, interval: str, start_ms: int, end_ms: int) -> list:
+    payload = {
+        "type": "candleSnapshot",
+        "req": {"coin": hl_coin, "interval": interval, "startTime": int(start_ms), "endTime": int(end_ms)},
+    }
+    problem = "no response"
+    for attempt in range(5):
+        try:
+            resp = _http().post(HYPERLIQUID_INFO_URL, json=payload)
+        except httpx.TransportError as exc:
+            problem = f"{type(exc).__name__}: {exc}"
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
+        if resp.status_code == 200:
+            raw = resp.json()
+            if not isinstance(raw, list):
+                return []
+            return [
+                [row["t"], row["o"], row["h"], row["l"], row["c"], row["v"]]
+                for row in raw
+                if isinstance(row, dict) and "t" in row
+            ]
+        problem = f"HTTP {resp.status_code} from {HYPERLIQUID_INFO_URL}"
+        if resp.status_code in (429,):
+            time.sleep(min(float(resp.headers.get("Retry-After", 1)), 10.0))
+            continue
+        if resp.status_code >= 500:
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
+        raise MarketDataError(f"Hyperliquid rejected the candle request ({problem}): {resp.text[:200]}")
+    raise MarketDataError(f"Could not fetch market data from Hyperliquid ({problem})")
+
+
+def _first_open_ms(interval: str, coin: str = "BTC") -> int:
+    """Open time of the first candle for an interval (the one containing the coin's listing)."""
+    spec = get_coin_spec(coin)
+    listing_ms = LISTING_MS if spec.symbol == "BTC" else spec.listing_ms
     step = UNIT_MS[interval[-1]] * int(interval[:-1])
     origin = _bucket_origin(interval[-1])
-    return origin + (LISTING_MS - origin) // step * step
+    return origin + (listing_ms - origin) // step * step
 
 
-def _fetch_range(interval: str, start_ms: int, end_ms: int) -> tuple[np.ndarray, np.ndarray]:
-    """All candles with open time in [start_ms, end_ms], as (open_times_ms, [o, h, l, c, v])."""
-    start_ms = max(start_ms, _first_open_ms(interval))  # no empty requests for pre-listing time
-    if end_ms < start_ms:
-        return _EMPTY_TIMES, _EMPTY_DATA
-    span = PAGE_LIMIT * UNIT_MS[interval[-1]] * int(interval[:-1])
+def _fetch_from_source(source: str, coin: str, interval: str,
+                       start_ms: int, end_ms: int) -> tuple[np.ndarray, np.ndarray]:
+    spec = get_coin_spec(coin)
+    step = UNIT_MS[interval[-1]] * int(interval[:-1])
+    if source == "binance_spot":
+        symbol = spec.binance_spot_symbol
+        if not symbol:
+            raise MarketDataError(f"{spec.symbol} is not listed on Binance Spot")
+        page_limit = PAGE_LIMIT
+        fetch_page = lambda w: _request_klines(interval, w[0], w[1], symbol=symbol) if symbol != SYMBOL else _request_klines(interval, w[0], w[1])
+    elif source == "binance_futures":
+        symbol = spec.binance_futures_symbol
+        if not symbol:
+            raise MarketDataError(f"{spec.symbol} is not listed on Binance Futures")
+        page_limit = PAGE_LIMIT
+        fetch_page = lambda w: _request_futures_klines(interval, w[0], w[1], symbol)
+    elif source == "hyperliquid":
+        if interval not in HL_NATIVE_INTERVALS:
+            raise MarketDataError(f"Hyperliquid does not support native '{interval}' candles")
+        page_limit = HL_PAGE_LIMIT
+        fetch_page = lambda w: _request_hyperliquid_candles(spec.hl_coin, interval, w[0], w[1])
+    else:
+        raise MarketDataError(f"Unknown market data source '{source}'")
+
+    span = page_limit * step
     windows = [(s, min(s + span - 1, end_ms)) for s in range(start_ms, end_ms + 1, span)]
     if len(windows) == 1:
-        pages = [_request_klines(interval, *windows[0])]
+        pages = [fetch_page(windows[0])]
     else:
-        pages = list(_pool().map(lambda w: _request_klines(interval, *w), windows))
+        pages = list(_pool().map(fetch_page, windows))
     rows = [row[:6] for page in pages for row in page]
     if not rows:
         return _EMPTY_TIMES, _EMPTY_DATA
-    arr = np.array(rows, dtype=np.float64)  # Binance sends prices as strings; numpy parses them
+    arr = np.array(rows, dtype=np.float64)  # exchanges send prices as strings; numpy parses them
     times = arr[:, 0].astype(np.int64)
     times, first = np.unique(times, return_index=True)  # sorted, de-duplicated
     return times, arr[first, 1:6]
 
 
+def _fetch_range(interval: str, start_ms: int, end_ms: int,
+                 coin: str = "BTC") -> tuple[np.ndarray, np.ndarray]:
+    """All candles with open time in [start_ms, end_ms], as (open_times_ms, [o, h, l, c, v])."""
+    spec = get_coin_spec(coin)
+    start_ms = max(start_ms, _first_open_ms(interval, spec.symbol))  # no empty requests for pre-listing time
+    if end_ms < start_ms:
+        return _EMPTY_TIMES, _EMPTY_DATA
+    primary = spec.primary_source
+    try:
+        return _fetch_from_source(primary, spec.symbol, interval, start_ms, end_ms)
+    except MarketDataError as primary_exc:
+        # Binance Spot already fails over between api.binance.com and data-api.binance.vision.
+        # Futures/Hyperliquid primary sources (XMR, HYPE) fall back to their secondary venue if
+        # their primary endpoint is unreachable or region-blocked.
+        fallback = FALLBACK_SOURCE.get(primary)
+        if primary == "binance_spot" or not fallback:
+            raise
+        log.warning("Primary source %s failed for %s (%s); falling back to %s",
+                    primary, spec.symbol, primary_exc, fallback)
+        try:
+            return _fetch_from_source(fallback, spec.symbol, interval, start_ms, end_ms)
+        except MarketDataError:
+            raise primary_exc from None
+
+
 # ── Cache ────────────────────────────────────────────────────────────────────
 
 class _IntervalCache:
-    """Contiguous candle history for one Binance interval.
+    """Contiguous candle history for one ``(coin, interval)`` pair.
 
     Invariant: every candle with an open time in [covered_from, covered_to] is in ``times``.
     """
 
-    def __init__(self, interval: str):
+    def __init__(self, coin: str, interval: str):
+        self.coin = coin
         self.interval = interval
         self.lock = threading.Lock()
         self.times = _EMPTY_TIMES
@@ -184,11 +309,11 @@ class _IntervalCache:
     def get(self, start_ms: int, end_ms: int, now_ms: int) -> tuple[np.ndarray, np.ndarray]:
         with self.lock:
             if self.covered_from is None:
-                self.times, self.data = _fetch_range(self.interval, start_ms, end_ms)
+                self.times, self.data = _fetch_range(self.interval, start_ms, end_ms, coin=self.coin)
                 self.covered_from, self.covered_to = start_ms, end_ms
             else:
                 if start_ms < self.covered_from:
-                    head_t, head_d = _fetch_range(self.interval, start_ms, self.covered_from - 1)
+                    head_t, head_d = _fetch_range(self.interval, start_ms, self.covered_from - 1, coin=self.coin)
                     self.times = np.concatenate([head_t, self.times])
                     self.data = np.concatenate([head_d, self.data])
                     self.covered_from = start_ms
@@ -196,7 +321,7 @@ class _IntervalCache:
                 # A 30 s TTL is fine *inside* a candle, but never across its boundary: a poll at
                 # 07:59:47 caches an unclosed bar, and a poll at 08:00:02 would otherwise serve it
                 # as the closed 00:00 8h candle. Crossing a boundary therefore always re-fetches,
-                # and so does the first few seconds of a new candle, while Binance is still
+                # and so does the first few seconds of a new candle, while the venue is still
                 # finalising the previous bar's close.
                 step_ms = UNIT_MS[self.interval[-1]] * int(self.interval[:-1])
                 origin_ms = _bucket_origin(self.interval[-1])
@@ -207,11 +332,11 @@ class _IntervalCache:
                                 and now_ms - self.covered_to <= TAIL_TTL_MS)
                 if end_ms > self.covered_to and not fresh_enough:
                     # Re-fetch from the *second to last* cached candle: the last one may still have
-                    # been forming, and the one before it only carries Binance's official close
-                    # once the bar is finalised. Still a single HTTP request.
+                    # been forming, and the one before it only carries the official close once the
+                    # bar is finalised. Still a single HTTP request.
                     tail_from = int(self.times[-2]) if len(self.times) >= 2 else (
                         int(self.times[-1]) if len(self.times) else self.covered_to + 1)
-                    tail_t, tail_d = _fetch_range(self.interval, tail_from, end_ms)
+                    tail_t, tail_d = _fetch_range(self.interval, tail_from, end_ms, coin=self.coin)
                     if len(tail_t) or not len(self.times):
                         keep = self.times < tail_from
                         self.times = np.concatenate([self.times[keep], tail_t])
@@ -222,15 +347,16 @@ class _IntervalCache:
             return self.times[lo:hi].copy(), self.data[lo:hi].copy()
 
 
-_caches: dict[str, _IntervalCache] = {}
+_caches: dict[tuple[str, str], _IntervalCache] = {}
 _caches_lock = threading.Lock()
 
 
-def _cache_for(interval: str) -> _IntervalCache:
+def _cache_for(interval: str, coin: str = "BTC") -> _IntervalCache:
+    key = (normalize_coin(coin), interval)
     with _caches_lock:
-        if interval not in _caches:
-            _caches[interval] = _IntervalCache(interval)
-        return _caches[interval]
+        if key not in _caches:
+            _caches[key] = _IntervalCache(*key)
+        return _caches[key]
 
 
 def clear_cache() -> None:
@@ -317,7 +443,8 @@ def choose_intrabar_interval(timeframe: str, start_ms: int, end_ms: int) -> str 
     return None
 
 
-def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int) -> pd.DataFrame | None:
+def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int,
+                      coin: str = "BTC") -> pd.DataFrame | None:
     """Finer-resolution OHLC candles covering ``[start_ms, end_ms]`` for intrabar order execution."""
     interval = choose_intrabar_interval(timeframe, start_ms, end_ms)
     if interval is None or end_ms < start_ms:
@@ -326,7 +453,7 @@ def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int) -> pd.DataFram
     clamped_end = min(end_ms, now_ms)
     if clamped_end < start_ms:
         return None
-    times, data = _cache_for(interval).get(start_ms, clamped_end, now_ms)
+    times, data = _cache_for(interval, coin).get(start_ms, clamped_end, now_ms)
     if len(times) == 0:
         return None
     return pd.DataFrame({
@@ -338,11 +465,12 @@ def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int) -> pd.DataFram
     })
 
 
-def get_btc_data(timeframe: str = "1h", lookback_days: int = 365,
-                 start_date: str | None = None, end_date: str | None = None) -> pd.DataFrame:
-    """OHLCV candles (timestamp in UTC) for the requested timeframe and window."""
+def get_market_data(coin: str = "BTC", timeframe: str = "1h", lookback_days: int = 365,
+                    start_date: str | None = None, end_date: str | None = None) -> pd.DataFrame:
+    """OHLCV candles (timestamp in UTC) for any supported coin, timeframe and window."""
+    spec = get_coin_spec(coin)
     amount, unit = parse_timeframe(timeframe)
-    interval = base_interval(timeframe)
+    interval = base_interval(timeframe, spec.symbol)
     now_ms = int(time.time() * 1000)
     start_ms, end_ms = resolve_window(lookback_days, start_date, end_date, now_ms)
 
@@ -355,11 +483,18 @@ def get_btc_data(timeframe: str = "1h", lookback_days: int = 365,
         if start_ms > end_ms:
             raise ValueError(f"The selected period is shorter than one {amount}{unit} candle")
 
-    times, data = _cache_for(interval).get(start_ms, end_ms, now_ms)
+    times, data = _cache_for(interval, spec.symbol).get(start_ms, end_ms, now_ms)
     if resample:
         times, data = _resample(times, data, amount * UNIT_MS[unit], _bucket_origin(unit))
     if len(times) == 0:
-        raise ValueError("No BTC/USDT data for this period (Binance history starts on 2017-08-17)")
+        source_label = {
+            "binance_spot": "Binance",
+            "binance_futures": "Binance Futures",
+            "hyperliquid": "Hyperliquid",
+        }.get(spec.primary_source, "Market")
+        raise ValueError(
+            f"No {spec.pair} data for this period ({source_label} history starts on {spec.listing_date})"
+        )
 
     return pd.DataFrame({
         "timestamp": pd.to_datetime(times, unit="ms", utc=True),
@@ -369,3 +504,43 @@ def get_btc_data(timeframe: str = "1h", lookback_days: int = 365,
         "close": data[:, 3],
         "volume": data[:, 4],
     })
+
+
+def get_chart_candles(coin: str = "BTC", interval: str = "1h", bars: int = 180) -> pd.DataFrame:
+    """Recent OHLCV candles (including the live forming bar) for interactive bot charts.
+
+    Supports both native intraday intervals (``5m``, ``15m``) and any strategy timeframe
+    (``1h``, ``4h``, ``8h``, ``1d``, ``3d``, ``1w``, ...).
+    """
+    spec = get_coin_spec(coin)
+    bars = max(20, min(int(bars), 500))
+    key = interval.strip().lower()
+    now_ms = int(time.time() * 1000)
+
+    if key in ("5m", "15m"):
+        step_ms = UNIT_MS["m"] * int(key[:-1])
+        start_ms = now_ms - (bars + 5) * step_ms
+        times, data = _cache_for(key, spec.symbol).get(start_ms, now_ms, now_ms)
+        if len(times) == 0:
+            raise ValueError(f"No {spec.pair} {key} candle data available")
+        if len(times) > bars:
+            times, data = times[-bars:], data[-bars:]
+        return pd.DataFrame({
+            "timestamp": pd.to_datetime(times, unit="ms", utc=True),
+            "open": data[:, 0],
+            "high": data[:, 1],
+            "low": data[:, 2],
+            "close": data[:, 3],
+            "volume": data[:, 4],
+        })
+
+    tf_ms = timeframe_ms(key)
+    lookback = max(2, min(3650, int((bars + 5) * tf_ms / 86_400_000) + 2))
+    df = get_market_data(spec.symbol, key, lookback_days=lookback)
+    return df.iloc[-bars:].reset_index(drop=True) if len(df) > bars else df
+
+
+def get_btc_data(timeframe: str = "1h", lookback_days: int = 365,
+                 start_date: str | None = None, end_date: str | None = None) -> pd.DataFrame:
+    """OHLCV candles (timestamp in UTC) for BTC/USDT. Kept as a wrapper for backward compatibility."""
+    return get_market_data("BTC", timeframe, lookback_days, start_date, end_date)

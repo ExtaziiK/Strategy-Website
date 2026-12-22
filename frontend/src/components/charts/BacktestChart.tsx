@@ -22,6 +22,7 @@ import {
 } from "lightweight-charts";
 import { Button } from "@/components/ui/button";
 import { ToggleChip } from "@/components/ui/segmented";
+import { coinMeta, priceMinMove } from "@/lib/coins";
 import { cn, formatDateUTC, formatPct, formatPrice, formatUsd, isIntraday, timeframeLabel } from "@/lib/format";
 import { DEFAULT_PERIODS, activeRules, dayOfWeekName, fearGreedZone, monthName, parseValue, seriesLabel } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
@@ -226,6 +227,8 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
   }
 
   if (keys.includes("macd") && keys.includes("macd_signal")) {
+    const sample = data.candles.close[data.candles.close.length - 1] ?? 100;
+    const macdPrec = sample > 0 && sample < 1 ? 5 : 2;
     panes.push({
       id: "macd",
       kind: "macd",
@@ -234,8 +237,8 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
         { key: "macd_signal", label: "Signal", color: CHART.signal },
       ],
       levels: [],
-      precision: 2,
-      format: decimals(2),
+      precision: macdPrec,
+      format: decimals(macdPrec),
     });
   }
 
@@ -457,7 +460,7 @@ function mountChart(
   const priceFormat = {
     type: "custom" as const,
     formatter: peak >= 1000 ? (p: number) => formatUsd(p, 0).replace("$", "") : (p: number) => formatPrice(p),
-    minMove: 0.01,
+    minMove: priceMinMove(peak, data.coin ?? config.coin),
   };
   const lineBase = { lineWidth: THIN, priceLineVisible: false, crosshairMarkerVisible: false } as const;
 
@@ -543,14 +546,14 @@ function mountChart(
         position: short ? "aboveBar" : "belowBar",
         shape: "circle",
         color: short ? CHART.short : CHART.buy,
-        text: labelled ? formatUsd(trades[i].entry_price, 0) : undefined,
+        text: labelled ? `$${formatPrice(trades[i].entry_price)}` : undefined,
       });
       out.push({
         time: time(exit[i]),
         position: short ? "belowBar" : "aboveBar",
         shape: "circle",
         color: short ? CHART.cover : CHART.sell,
-        text: labelled ? formatUsd(trades[i].exit_price, 0) : undefined,
+        text: labelled ? `$${formatPrice(trades[i].exit_price)}` : undefined,
       });
     }
     return out;
@@ -1565,7 +1568,9 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
             className="pointer-events-none absolute left-3 top-2 z-10 flex max-w-[calc(100%-7rem)] flex-col gap-0.5 text-[11px] leading-4 text-muted tabular-nums"
           >
             <div className="flex flex-wrap items-center gap-x-2.5">
-              <span className="font-semibold text-fg">BTC/USDT · {timeframeLabel(config.timeframe)}</span>
+              <span className="font-semibold text-fg">
+                {coinMeta(data.coin ?? config.coin).pair} · {timeframeLabel(config.timeframe)}
+              </span>
               <span data-k="date" className="text-faint" />
               <span>
                 O <span data-k="o" className="text-fg" />

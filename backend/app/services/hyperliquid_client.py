@@ -26,6 +26,7 @@ from hyperliquid.exchange import Exchange
 from hyperliquid.info import Info
 from hyperliquid.utils import constants
 
+from app.coins import format_price_usd, get_coin_spec, normalize_coin
 from app.config import settings
 from app.models import MAX_LEVERAGE
 from app.services.backtester import EXCHANGE_FEES, _liquidation_price
@@ -39,6 +40,7 @@ TAKER_FEE_RATE = EXCHANGE_FEES["hyperliquid"]   # 0.035% taker
 MAX_BOT_LEVERAGE = MAX_LEVERAGE                 # 20x hard cap
 MIN_NOTIONAL_USD = 10.0          # Hyperliquid rejects smaller orders outright
 DEFAULT_SZ_DECIMALS = 5          # BTC lot precision when info.meta() is unavailable
+BINANCE_FUTURES_BASE_URL = "https://fapi.binance.com"
 
 NETWORK_URLS = {
     "testnet": constants.TESTNET_API_URL,
@@ -81,6 +83,7 @@ class AccountSnapshot:
     withdrawable_usd: float
     btc_mid_price: float
     position: PositionSnapshot | None = None
+    coin: str = BTC
 
 
 @dataclass
@@ -130,34 +133,49 @@ def close() -> None:
             _http_client = None
 
 
-def get_btc_mid_price(network: str = "mainnet") -> float:
-    """Live BTC mark price from Hyperliquid's public ``/info``, falling back to Binance.
+def get_coin_mid_price(coin: str = BTC, network: str = "mainnet") -> float:
+    """Live mark price for ``coin`` from Hyperliquid's public ``/info``, falling back to Binance.
 
     Paper bots price off the real (mainnet) market even when the operator is testing, because a
     simulation is only useful against prices that actually printed.
     """
+    spec = get_coin_spec(coin)
     url = NETWORK_URLS.get(network, constants.MAINNET_API_URL)
     try:
         resp = _http().post(f"{url}/info", json={"type": "allMids"})
         resp.raise_for_status()
-        price = float(resp.json()[BTC])
+        price = float(resp.json()[spec.hl_coin])
         if price > 0:
             return price
-        raise ValueError("allMids returned a non-positive BTC price")
+        raise ValueError(f"allMids returned a non-positive {spec.symbol} price")
     except Exception as exc:  # noqa: BLE001 - any failure falls through to Binance
-        log.warning("Hyperliquid allMids unavailable (%s); falling back to Binance", exc)
+        log.warning("Hyperliquid allMids unavailable for %s (%s); falling back to Binance",
+                    spec.symbol, exc)
     try:
-        resp = _http().get(
-            f"{settings.binance_base_url.rstrip('/')}/api/v3/ticker/price",
-            params={"symbol": "BTCUSDT"},
-        )
+        if spec.binance_spot_symbol:
+            resp = _http().get(
+                f"{settings.binance_base_url.rstrip('/')}/api/v3/ticker/price",
+                params={"symbol": spec.binance_spot_symbol},
+            )
+        elif spec.binance_futures_symbol:
+            resp = _http().get(
+                f"{BINANCE_FUTURES_BASE_URL}/fapi/v1/ticker/price",
+                params={"symbol": spec.binance_futures_symbol},
+            )
+        else:
+            raise ValueError(f"No Binance fallback ticker for {spec.symbol}")
         resp.raise_for_status()
         price = float(resp.json()["price"])
         if price > 0:
             return price
-        raise ValueError("Binance returned a non-positive BTC price")
+        raise ValueError(f"Binance returned a non-positive {spec.symbol} price")
     except Exception as exc:  # noqa: BLE001
-        raise BrokerError(f"Could not fetch a live BTC price: {exc}") from exc
+        raise BrokerError(f"Could not fetch a live {spec.symbol} price: {exc}") from exc
+
+
+def get_btc_mid_price(network: str = "mainnet") -> float:
+    """Live BTC mark price. Kept as a backward-compatible wrapper around :func:`get_coin_mid_price`."""
+    return get_coin_mid_price(BTC, network)
 
 
 # ── Shared sizing rules ──────────────────────────────────────────────────────
@@ -212,6 +230,7 @@ class ExecutionBroker:
     """What the bot runner needs from a venue. Subclasses must be safe to construct per tick."""
 
     mode: str = "paper"
+    coin: str = BTC
     # Position this broker knows about locally after an order. Paper brokers own their ledger and
     # fill this in; live brokers leave it None, because only the venue can answer authoritatively.
     position: PositionSnapshot | None = None
@@ -219,8 +238,11 @@ class ExecutionBroker:
     def get_account_snapshot(self) -> AccountSnapshot:
         raise NotImplementedError
 
+    def get_sz_decimals(self) -> int:
+        return get_coin_spec(self.coin).default_sz_decimals
+
     def get_btc_sz_decimals(self) -> int:
-        return DEFAULT_SZ_DECIMALS
+        return self.get_sz_decimals()
 
     def open_position(
         self,
@@ -279,15 +301,25 @@ class PaperBroker(ExecutionBroker):
         position: PositionSnapshot | None = None,
         price_fn=None,
         fee_rate: float = TAKER_FEE_RATE,
+        coin: str = BTC,
     ):
+        self.coin = normalize_coin(coin)
         self.cash_usd = float(cash_usd)
         self.position = position
         self.fee_rate = fee_rate
-        self._price_fn = price_fn or (lambda: get_btc_mid_price("mainnet"))
+        if price_fn is not None:
+            self._price_fn = price_fn
+        elif self.coin == BTC:
+            self._price_fn = lambda: get_btc_mid_price("mainnet")
+        else:
+            self._price_fn = lambda: get_coin_mid_price(self.coin, "mainnet")
 
     # -- helpers ----------------------------------------------------------
-    def btc_mid_price(self) -> float:
+    def mid_price(self) -> float:
         return float(self._price_fn())
+
+    def btc_mid_price(self) -> float:
+        return self.mid_price()
 
     def position_value(self, price: float) -> float:
         """Collateral plus P&L of the open position, floored at zero (isolated margin)."""
@@ -319,6 +351,7 @@ class PaperBroker(ExecutionBroker):
             withdrawable_usd=round(self.cash_usd, 2),
             btc_mid_price=price,
             position=position,
+            coin=self.coin,
         )
 
     # -- orders -----------------------------------------------------------
@@ -401,7 +434,7 @@ class PaperBroker(ExecutionBroker):
 # ── Hyperliquid broker ───────────────────────────────────────────────────────
 
 class HyperliquidBroker(ExecutionBroker):
-    """Real orders on the Hyperliquid BTC perpetual, signed by an API agent wallet."""
+    """Real orders on a Hyperliquid perpetual (BTC, ETH, SOL, DOGE, HYPE, XMR), signed by an API agent wallet."""
 
     def __init__(
         self,
@@ -409,11 +442,13 @@ class HyperliquidBroker(ExecutionBroker):
         account_address: str,
         api_private_key: str,
         sync_native_sl_tp: bool = True,
+        coin: str = BTC,
     ):
         if network not in NETWORK_URLS:
             raise BrokerError(f"Unknown Hyperliquid network '{network}'")
         self.mode = network
         self.network = network
+        self.coin = normalize_coin(coin)
         self.base_url = NETWORK_URLS[network]
         self.account_address = account_address
         self.sync_native_sl_tp = sync_native_sl_tp
@@ -421,6 +456,7 @@ class HyperliquidBroker(ExecutionBroker):
         self._info: Info | None = None
         self._exchange: Exchange | None = None
         self._sz_decimals: int | None = None
+        self._max_leverage: float | None = None
 
     # -- plumbing ---------------------------------------------------------
     def _safe(self, exc: BaseException) -> str:
@@ -466,39 +502,55 @@ class HyperliquidBroker(ExecutionBroker):
                                    f"{self._safe(exc)}") from None
 
     # -- reads ------------------------------------------------------------
-    def get_btc_sz_decimals(self) -> int:
-        """BTC lot precision from ``info.meta()``, cached; falls back to 5 decimals."""
-        if self._sz_decimals is None:
-            try:
-                universe = (self.info().meta() or {}).get("universe", [])
-                self._sz_decimals = next(
-                    (int(asset["szDecimals"]) for asset in universe if asset.get("name") == BTC),
-                    DEFAULT_SZ_DECIMALS,
-                )
-            except Exception as exc:  # noqa: BLE001 - precision default is safe, a crash is not
-                log.warning("Could not read BTC szDecimals (%s); using %d",
-                            self._safe(exc), DEFAULT_SZ_DECIMALS)
-                self._sz_decimals = DEFAULT_SZ_DECIMALS
-        return self._sz_decimals
+    def _load_asset_meta(self) -> None:
+        spec = get_coin_spec(self.coin)
+        try:
+            universe = (self.info().meta() or {}).get("universe", [])
+            asset = next((a for a in universe if a.get("name") == spec.hl_coin), None)
+            if asset is not None:
+                self._sz_decimals = int(asset.get("szDecimals", spec.default_sz_decimals))
+                max_lev = asset.get("maxLeverage")
+                self._max_leverage = float(max_lev) if max_lev else float(spec.hl_max_leverage)
+                return
+        except Exception as exc:  # noqa: BLE001 - precision default is safe, a crash is not
+            log.warning("Could not read %s meta (%s); using defaults",
+                        self.coin, self._safe(exc))
+        self._sz_decimals = spec.default_sz_decimals
+        self._max_leverage = float(spec.hl_max_leverage)
 
-    def btc_mid_price(self) -> float:
+    def get_sz_decimals(self) -> int:
+        """Asset lot precision from ``info.meta()``, cached."""
+        if self._sz_decimals is None:
+            self._load_asset_meta()
+        return self._sz_decimals if self._sz_decimals is not None else get_coin_spec(self.coin).default_sz_decimals
+
+    def get_max_leverage(self) -> float:
+        """Venue max leverage for this coin from ``info.meta()``, cached."""
+        if self._max_leverage is None:
+            self._load_asset_meta()
+        return self._max_leverage if self._max_leverage is not None else float(get_coin_spec(self.coin).hl_max_leverage)
+
+    def mid_price(self) -> float:
         mids = self._call("Fetching mid prices", self.info().all_mids)
         try:
-            price = float(mids[BTC])
+            price = float(mids[self.coin])
         except (KeyError, TypeError, ValueError) as exc:
-            raise BrokerError(f"Hyperliquid {self.network} returned no BTC mid price") from exc
+            raise BrokerError(f"Hyperliquid {self.network} returned no {self.coin} mid price") from exc
         if not price > 0:
-            raise BrokerError(f"Hyperliquid {self.network} returned a non-positive BTC price")
+            raise BrokerError(f"Hyperliquid {self.network} returned a non-positive {self.coin} price")
         return price
+
+    def btc_mid_price(self) -> float:
+        return self.mid_price()
 
     def get_account_snapshot(self) -> AccountSnapshot:
         state = self._call("Fetching the account state", self.info().user_state, self.account_address)
-        price = self.btc_mid_price()
+        price = self.mid_price()
         summary = (state or {}).get("marginSummary") or {}
         position = None
         for entry in (state or {}).get("assetPositions") or []:
             item = entry.get("position") or {}
-            if item.get("coin") != BTC:
+            if item.get("coin") != self.coin:
                 continue
             size = float(item.get("szi") or 0.0)
             if size == 0.0:
@@ -521,6 +573,7 @@ class HyperliquidBroker(ExecutionBroker):
             withdrawable_usd=float((state or {}).get("withdrawable") or 0.0),
             btc_mid_price=price,
             position=position,
+            coin=self.coin,
         )
 
     # -- order parsing ----------------------------------------------------
@@ -567,7 +620,7 @@ class HyperliquidBroker(ExecutionBroker):
             return f"Skipped the native {kind.upper()}: invalid trigger price"
         try:
             response = self.exchange().order(
-                BTC,
+                self.coin,
                 is_buy=(side == "short"),  # closing a long sells, closing a short buys
                 sz=size_btc,
                 limit_px=price,
@@ -584,38 +637,42 @@ class HyperliquidBroker(ExecutionBroker):
                 return f"Native {kind.upper()} order was rejected: {status['error']}"
         return None
 
-    def cancel_btc_triggers(self) -> list[str]:
-        """Cancel resting BTC orders so a closed position leaves nothing armed behind."""
+    def cancel_triggers(self) -> list[str]:
+        """Cancel resting orders for ``self.coin`` so a closed position leaves nothing armed behind."""
         warnings: list[str] = []
         try:
             orders = self.info().open_orders(self.account_address) or []
         except Exception as exc:  # noqa: BLE001
             return [f"Could not list open orders to cancel: {self._safe(exc)}"]
         for order in orders:
-            if order.get("coin") != BTC or order.get("oid") is None:
+            if order.get("coin") != self.coin or order.get("oid") is None:
                 continue
             try:
-                self.exchange().cancel(BTC, int(order["oid"]))
+                self.exchange().cancel(self.coin, int(order["oid"]))
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"Could not cancel order {order['oid']}: {self._safe(exc)}")
         return warnings
+
+    def cancel_btc_triggers(self) -> list[str]:
+        """Alias for :meth:`cancel_triggers` kept for backward compatibility."""
+        return self.cancel_triggers()
 
     def sync_stop_loss(
         self, side: Side, size_btc: float, trigger_px: float, tp_price: float | None = None,
     ) -> list[str]:
         """Ratchet the native reduce-only stop loss of an open position to ``trigger_px``.
 
-        Hyperliquid has no "amend trigger" call, so the resting BTC triggers are cancelled and
-        re-placed. ``tp_price`` is re-placed alongside it, because cancelling clears the take
-        profit too and a tightened stop must never cost the position its native TP.
+        Hyperliquid has no "amend trigger" call, so the resting triggers for this coin are
+        cancelled and re-placed. ``tp_price`` is re-placed alongside it, because cancelling clears
+        the take profit too and a tightened stop must never cost the position its native TP.
         """
-        warnings = self.cancel_btc_triggers()
+        warnings = self.cancel_triggers()
         for level, kind in ((trigger_px, "sl"), (tp_price, "tp")):
             if not level:
                 continue
             warning = self._place_trigger(side, size_btc, level, kind)
             if warning:
-                log.warning("Bot SL sync warning (%s): %s", self.network, warning)
+                log.warning("Bot SL sync warning (%s/%s): %s", self.network, self.coin, warning)
                 warnings.append(warning)
         return warnings
 
@@ -632,17 +689,24 @@ class HyperliquidBroker(ExecutionBroker):
         sl_pct: float | None = None,
         tp_pct: float | None = None,
     ) -> OrderExecutionResult:
-        lev = capped_leverage(leverage)
+        requested_lev = capped_leverage(leverage)
+        venue_max_lev = self.get_max_leverage()
+        lev = min(requested_lev, venue_max_lev)
+        warnings: list[str] = []
+        if lev < requested_lev:
+            warnings.append(
+                f"Clamped {self.coin} leverage from {requested_lev:g}x to venue max {lev:g}x"
+            )
         notional = target_notional(margin_usd, lev, max_position_usd)
-        price = self.btc_mid_price()
-        size = order_size_btc(notional, price, self.get_btc_sz_decimals())
+        price = self.mid_price()
+        size = order_size_btc(notional, price, self.get_sz_decimals())
 
         # Isolated margin only: a bot must never be able to put the whole account at risk.
         self._call("Setting isolated leverage", self.exchange().update_leverage,
-                   int(round(lev)), BTC, is_cross=False)
+                   int(round(lev)), self.coin, is_cross=False)
         response = self._call(
             "Opening the position", self.exchange().market_open,
-            BTC, is_buy=(side == "long"), sz=size, px=None, slippage=slippage_pct / 100.0,
+            self.coin, is_buy=(side == "long"), sz=size, px=None, slippage=slippage_pct / 100.0,
         )
         filled_size, avg_price, oid = self._parse_fill("Opening the position", response)
         filled_size = filled_size or size
@@ -658,18 +722,17 @@ class HyperliquidBroker(ExecutionBroker):
             avg_price * (1.0 + tp_pct / 100.0) if side == "long" else avg_price * (1.0 - tp_pct / 100.0)
         ) if (tp_pct and tp_pct > 0) else tp_price
 
-        warnings: list[str] = []
         if self.sync_native_sl_tp:
             # Clear anything a previous position left resting first: an orphaned reduce-only
             # trigger would otherwise sit under the brand new position and could close it.
-            warnings.extend(self.cancel_btc_triggers())
+            warnings.extend(self.cancel_triggers())
             # Exchange-side protection, so a stop still fires if this process dies. Failures are
             # warnings: the entry is filled and must be recorded either way.
             for level, kind in ((effective_sl, "sl"), (effective_tp, "tp")):
                 if level:
                     warning = self._place_trigger(side, filled_size, level, kind)
                     if warning:
-                        log.warning("Bot order warning (%s): %s", self.network, warning)
+                        log.warning("Bot order warning (%s/%s): %s", self.network, self.coin, warning)
                         warnings.append(warning)
 
         return OrderExecutionResult(
@@ -686,9 +749,9 @@ class HyperliquidBroker(ExecutionBroker):
     def close_position(
         self, slippage_pct: float, position: PositionSnapshot | None = None,
     ) -> OrderExecutionResult:
-        warnings = self.cancel_btc_triggers()
+        warnings = self.cancel_triggers()
         response = self._call("Closing the position", self.exchange().market_close,
-                              BTC, sz=None, px=None, slippage=slippage_pct / 100.0)
+                              self.coin, sz=None, px=None, slippage=slippage_pct / 100.0)
         if response is None:
             # market_close returns None when the venue reports no BTC position at all.
             return OrderExecutionResult(

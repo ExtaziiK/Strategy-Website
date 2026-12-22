@@ -15,6 +15,10 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+# Re-exported so the rule/choice catalogues below all read from one place. The strict Literal on
+# ``StrategyConfigInput.coin`` is checked against it by test_models.test_coin_literal_matches_coins.
+from app.coins import SUPPORTED_COINS  # noqa: F401
+
 COMPARATORS = (">", "<", "crosses_above", "crosses_below")
 DIRECTIONS = ("long", "short", "both")
 EXCHANGES = ("binance", "kraken", "hyperliquid")
@@ -81,6 +85,7 @@ class StrategyConfig(BaseModel):
     short_logic: str = "and"                     # "and" = every short rule, "or" = any short rule
     cover_logic: str = "and"                     # "and" = every cover rule, "or" = any cover rule
     leverage: float = 1.0                        # isolated margin multiplier, 1x = spot
+    coin: str = "BTC"                           # BTC, ETH, SOL, DOGE, HYPE or XMR
     timeframe: str = "1h"                       # any N + h/d/w, e.g. "4h", "3d", "2w"
     initial_balance: float = 10000.0
     exchange: str = "binance"                   # "binance", "kraken", "hyperliquid"
@@ -183,6 +188,7 @@ class StrategyConfigInput(StrategyConfig):
     short_logic: Literal["and", "or"] = "and"
     cover_logic: Literal["and", "or"] = "and"
     leverage: float = Field(1.0, ge=1.0, le=MAX_LEVERAGE)
+    coin: Literal["BTC", "ETH", "SOL", "DOGE", "HYPE", "XMR"] = "BTC"
     exchange: Literal["binance", "kraken", "hyperliquid"] = "binance"
     initial_balance: float = Field(10000.0, ge=1, le=1e12)
     position_size_pct: float = Field(100.0, ge=1, le=100)
@@ -204,6 +210,15 @@ class StrategyConfigInput(StrategyConfig):
     @classmethod
     def _normalize_choice(cls, v):
         return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("coin", mode="before")
+    @classmethod
+    def _normalize_coin(cls, v):
+        # Legacy strategies (every one saved before multi-coin support) carry no coin at all, and
+        # the editor's empty state sends "". Both mean BTC.
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "BTC"
+        return v.strip().upper() if isinstance(v, str) else v
 
     @field_validator("timeframe")
     @classmethod
