@@ -51,6 +51,13 @@ import {
 } from "./drawings/types";
 import { CHART, THIN, baseOptions, emaColor, lowerBound, smaColor } from "./theme";
 import { TradeLines, type TradeSpans } from "./trade-lines";
+import {
+  activeTradeAt,
+  describeActiveTradeLine,
+  findTradeEventsNearX,
+  positionTradeTooltip,
+  renderTradeTooltip,
+} from "./trade-tooltip";
 
 export interface FocusRequest {
   trade: number;
@@ -413,6 +420,7 @@ interface ChartHandle {
   setLogScale(on: boolean): void;
   setMagnet(on: boolean): void;
   setPanEnabled(on: boolean): void;
+  setTooltipEnabled(on: boolean): void;
   setDrawingState(drawings: readonly Drawing[], selectedId: string | null, visible: boolean): void;
   setDrawingDraft(draft: Drawing | null): void;
   setDrawingHovered(hoveredId: string | null): void;
@@ -427,7 +435,14 @@ interface ChartHandle {
   destroy(): void;
 }
 
-function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestResponse, model: Model): ChartHandle {
+function mountChart(
+  host: HTMLElement,
+  legend: HTMLElement,
+  tooltip: HTMLElement,
+  data: BacktestResponse,
+  config: StrategyConfig,
+  model: Model,
+): ChartHandle {
   const { candles: c, indicators } = data;
   const trades = data.result.trades;
   const n = c.time.length;
@@ -641,6 +656,12 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
     }
   };
   let painted = -1;
+  let tooltipEnabled = true;
+  let renderedTooltipKey = "";
+  const hideTooltip = () => {
+    if (tooltip.style.display !== "none") tooltip.style.display = "none";
+    renderedTooltipKey = "";
+  };
   const onMove = (param: MouseEventParams<Time>) => {
     if (!n) return;
     const i = param.logical == null ? n - 1 : Math.min(n - 1, Math.max(0, Math.round(param.logical)));
@@ -648,6 +669,39 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
       painted = i;
       paint(i);
     }
+
+    // Active-trade one-liner in the legend while hovering inside an open trade span.
+    const activeEl = fields.get("active-trade");
+    if (activeEl) {
+      const idx = showTrades && param.logical != null ? activeTradeAt(model.spans, i) : -1;
+      const text = idx >= 0 ? describeActiveTradeLine(trades[idx], idx, config) : "";
+      if (activeEl.textContent !== text) activeEl.textContent = text;
+      activeEl.style.display = text ? "" : "none";
+    }
+
+    // Floating trigger tooltip when hovering over/near any trade entry or exit point.
+    if (!showTrades || !tooltipEnabled || !trades.length || !param.point || param.logical == null) {
+      hideTooltip();
+      return;
+    }
+    const rightW = chart.priceScale("right").width();
+    const plotW = Math.max(0, host.clientWidth - rightW);
+    const plotH = host.clientHeight;
+    if (param.point.x < 0 || param.point.x > plotW || param.point.y < 0 || param.point.y > plotH) {
+      hideTooltip();
+      return;
+    }
+    const hit = findTradeEventsNearX(chart, model.spans, trades, param.point.x);
+    if (!hit) {
+      hideTooltip();
+      return;
+    }
+    if (hit.key !== renderedTooltipKey) {
+      renderTradeTooltip(tooltip, hit, config, model.intraday);
+      renderedTooltipKey = hit.key;
+    }
+    tooltip.style.display = "block";
+    positionTradeTooltip(tooltip, hit.anchorX, param.point.y, plotW, plotH);
   };
   chart.subscribeCrosshairMove(onMove);
   if (n) paint(n - 1);
@@ -662,6 +716,10 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
     },
     setPanEnabled(on) {
       chart.applyOptions({ handleScroll: { pressedMouseMove: on } });
+    },
+    setTooltipEnabled(on) {
+      tooltipEnabled = on;
+      if (!on) hideTooltip();
     },
     setDrawingState(drawings, selectedId, visible) {
       drawingLayer.setState(drawings, selectedId, visible);
@@ -707,6 +765,7 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
         showTrades = show;
         refreshMarkers();
         for (const layer of layers) layer.setVisible(show);
+        if (!show) hideTooltip();
       }
     },
     focusTrade(index) {
@@ -720,6 +779,7 @@ function mountChart(host: HTMLElement, legend: HTMLElement, data: BacktestRespon
       chart.timeScale().fitContent();
     },
     destroy() {
+      hideTooltip();
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRange);
       chart.unsubscribeCrosshairMove(onMove);
       chart.remove();
@@ -774,6 +834,7 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
   const frameRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const legendRef = useRef<HTMLDivElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<ChartHandle | null>(null);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set(["volume"]));
   const hiddenRef = useRef(hidden);
@@ -940,12 +1001,14 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
   useEffect(() => {
     const host = hostRef.current;
     const legend = legendRef.current;
-    if (!host || !legend) return;
-    const handle = mountChart(host, legend, data, model);
+    const tooltip = tooltipRef.current;
+    if (!host || !legend || !tooltip) return;
+    const handle = mountChart(host, legend, tooltip, data, config, model);
     handle.applyVisibility(hiddenRef.current);
     handle.setLogScale(logRef.current);
     handle.setMagnet(magnetRef.current);
     handle.setPanEnabled(toolRef.current === "select");
+    handle.setTooltipEnabled(toolRef.current === "select");
     handle.setDrawingState(drawingsRef.current, selectedIdRef.current, visibleRef.current);
     chartRef.current = handle;
     return () => {
@@ -953,7 +1016,7 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
       handle.destroy();
       chartRef.current = null;
     };
-  }, [data, model]);
+  }, [data, config, model]);
 
   useEffect(() => {
     hiddenRef.current = hidden;
@@ -975,6 +1038,7 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
   useEffect(() => {
     toolRef.current = tool;
     chartRef.current?.setPanEnabled(tool === "select");
+    chartRef.current?.setTooltipEnabled(tool === "select");
     const host = hostRef.current;
     if (host) host.style.cursor = tool === "select" ? "" : "crosshair";
   }, [tool]);
@@ -1550,7 +1614,20 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
                 )}
               </div>
             )}
+            <div
+              data-k="active-trade"
+              style={{ display: "none" }}
+              className="mt-0.5 max-w-full truncate text-[11px] font-medium text-brand/90"
+            />
           </div>
+
+          <div
+            ref={tooltipRef}
+            role="status"
+            aria-live="polite"
+            style={{ display: "none" }}
+            className="pointer-events-none absolute left-0 top-0 z-20 min-w-[235px] max-w-[340px] rounded-lg border border-line-strong/80 bg-panel/95 px-3 py-2.5 text-xs shadow-xl shadow-black/60 backdrop-blur-md"
+          />
 
           {textPrompt && (
             <form

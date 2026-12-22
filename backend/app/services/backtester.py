@@ -90,6 +90,139 @@ MAINT_MARGIN_RATE = 0.005
 
 # Rule-based exits are named after the side they close, so a trade log reads unambiguously.
 RULE_EXIT_REASON = {"long": "sell_rule", "short": "cover_rule"}
+RULE_ENTRY_REASON = {"long": "buy_rule", "short": "short_rule"}
+
+_INDICATOR_NAMES = {
+    "price": "Price",
+    "close": "Price",
+    "ema": "EMA",
+    "sma": "SMA",
+    "rsi": "RSI",
+    "atr": "ATR",
+    "bb_upper": "BB Upper",
+    "bb_middle": "BB Mid",
+    "bb_lower": "BB Lower",
+    "donchian_high": "Donchian High",
+    "donchian_low": "Donchian Low",
+    "stoch_k": "Stoch %K",
+    "stoch_d": "Stoch %D",
+    "macd": "MACD",
+    "macd_signal": "MACD Signal",
+    "macd_hist": "MACD Hist",
+    "adx": "ADX",
+    "roc": "ROC",
+    "volume_ratio": "Volume Ratio",
+    "drawdown": "Drawdown",
+    "fear_greed": "Fear & Greed",
+    "halving_days": "Days from Halving",
+    "days_since_halving": "Days since Halving",
+    "days_to_halving": "Days to Halving",
+    "month_of_year": "Month",
+    "day_of_week": "Day of Week",
+    "day_of_month": "Day of Month",
+}
+_PRICE_LIKE = {"price", "close", "ema", "sma", "atr", "bb_upper", "bb_middle", "bb_lower",
+               "donchian_high", "donchian_low"}
+_PCT_LIKE = {"roc", "drawdown"}
+_CMP_TEXT = {">": ">", "<": "<", "crosses_above": "crossed above", "crosses_below": "crossed below"}
+_MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _fmt_price(val: float) -> str:
+    return f"${val:,.0f}" if abs(val) >= 1000 else f"${val:,.2f}"
+
+
+def _base_indicator(name: str) -> str:
+    low = name.lower()
+    if low in _INDICATOR_NAMES:
+        return low
+    if "_" in low:
+        head, tail = low.rsplit("_", 1)
+        if tail.isdigit() and head in _INDICATOR_NAMES:
+            return head
+    return low
+
+
+def _series_label(indicator: str, params: dict | None = None) -> str:
+    low = indicator.lower()
+    if low in _INDICATOR_NAMES:
+        base = _INDICATOR_NAMES[low]
+        period = (params or {}).get("period")
+        return f"{base}({int(period)})" if period is not None else base
+    if "_" in low:
+        head, tail = low.rsplit("_", 1)
+        if tail.isdigit() and head in _INDICATOR_NAMES:
+            return f"{_INDICATOR_NAMES[head]}({tail})"
+    return indicator
+
+
+def _fmt_metric(ind: str, val: float, *, threshold: bool = False) -> str:
+    if not math.isfinite(val):
+        return "n/a"
+    base = _base_indicator(ind)
+    if base in _PRICE_LIKE:
+        return _fmt_price(val)
+    if base == "halving_days":
+        n = int(round(val))
+        return f"{n:+d}d" if n > 0 else f"{n}d"
+    if base in ("days_since_halving", "days_to_halving"):
+        return f"{int(round(val))}d"
+    if base == "month_of_year":
+        n = int(round(val))
+        if not threshold and 1 <= n <= 12:
+            return f"{n} · {_MONTH_NAMES[n - 1]}"
+        return str(n)
+    if base == "day_of_week":
+        n = int(round(val))
+        if not threshold and 1 <= n <= 7:
+            return f"{n} · {_DAY_NAMES[n - 1]}"
+        return str(n)
+    if base == "day_of_month":
+        return str(int(round(val)))
+    if base in _PCT_LIKE:
+        return f"{val:g}%" if threshold else f"{val:.1f}%"
+    if base == "volume_ratio":
+        return f"{val:g}×" if threshold else f"{val:.2f}×"
+    if base == "fear_greed":
+        return str(int(round(val)))
+    if base in ("macd", "macd_signal", "macd_hist"):
+        return f"{val:g}" if threshold else f"{val:.2f}"
+    return f"{val:g}" if threshold else f"{val:.1f}"
+
+
+def _format_rule_trigger(rule, compiled: _Rule, cols: _Columns, i: int) -> str:
+    lhs_lbl = _series_label(rule.indicator, rule.params)
+    cmp_text = _CMP_TEXT.get(rule.comparator, rule.comparator)
+    delta = float(rule.delta_pct or 0.0)
+    rhs_col = value_column(rule.value)
+    delta_str = ""
+    if delta and rhs_col is not None:
+        sign = "-" if rule.comparator in ("<", "crosses_below") else "+"
+        delta_str = f" ({sign}{delta:g}%)"
+
+    # Intrabar price crossings compare against the shifted prior-bar threshold (zero lookahead).
+    if compiled.threshold is not None:
+        thresh = compiled.threshold[i]
+        if rhs_col is not None:
+            rhs_lbl = _series_label(str(rule.value))
+            lvl = f" @ {_fmt_price(thresh)}" if thresh == thresh else ""
+            return f"{lhs_lbl} {cmp_text} {rhs_lbl}{delta_str}{lvl}"
+        return f"{lhs_lbl} {cmp_text} {_fmt_price(float(rule.value))}"
+
+    lhs_arr = cols.lhs(rule)
+    lhs_val = float(lhs_arr[i]) if 0 <= i < len(lhs_arr) else math.nan
+    lhs_text = _fmt_metric(rule.indicator, lhs_val)
+
+    if rhs_col is not None:
+        rhs_arr = cols.rhs(rule.value)
+        rhs_val = float(rhs_arr[i]) if 0 <= i < len(rhs_arr) else math.nan
+        rhs_lbl = _series_label(str(rule.value))
+        rhs_text = _fmt_metric(str(rule.value), rhs_val)
+        return f"{lhs_lbl} ({lhs_text}) {cmp_text} {rhs_lbl} ({rhs_text}){delta_str}"
+
+    thresh_val = float(rule.value)
+    return f"{lhs_lbl} ({lhs_text}) {cmp_text} {_fmt_metric(rule.indicator, thresh_val, threshold=True)}"
 
 _LEVEL, _CROSS_ABOVE, _CROSS_BELOW = 0, 1, 2
 _EPOCH = pd.Timestamp(0, tz="UTC")
@@ -128,6 +261,8 @@ class _Position:
     entry_fee: float      # already paid out of the margin
     watermark: float      # highest high (long) / lowest low (short) since entry
     liq_price: float | None = None  # isolated liquidation level, None while unleveraged
+    entry_reason: str | None = None
+    entry_detail: str | None = None
 
     @property
     def basis(self) -> float:
@@ -622,6 +757,18 @@ def run_backtest(
         """Compile one rule set. A disabled side compiles to nothing, so it cannot signal."""
         return _Signals([_compile(r, cols) for r in rules] if enabled else [], _logic(logic))
 
+    entry_rule_defs = {
+        "long": list(config.buy_rules) if long_on else [],
+        "short": list(config.short_rules) if short_on else [],
+    }
+    exit_rule_defs = {
+        "long": list(config.sell_rules) if long_on else [],
+        "short": list(config.cover_rules) if short_on else [],
+    }
+    filter_rule_defs = {
+        "long": list(config.filters) if long_on else [],
+        "short": list(config.short_filters) if short_on else [],
+    }
     entries = {
         "long": signals(config.buy_rules, long_on, config.buy_logic),
         "short": signals(config.short_rules, short_on, config.short_logic),
@@ -693,7 +840,70 @@ def run_backtest(
             return False
         return cooldown == 0 or last_exit_index is None or i - last_exit_index > cooldown
 
-    def open_position(side: str, entry_ms: int, price: float) -> _Position | None:
+    def format_rules(rule_defs: list, compiled_rules: list[_Rule], fired: list[int], i: int) -> str:
+        indices = fired if fired else list(range(len(rule_defs)))
+        parts = [
+            _format_rule_trigger(rule_defs[j], compiled_rules[j], cols, i)
+            for j in indices
+            if 0 <= j < len(rule_defs)
+        ]
+        return " & ".join(parts)
+
+    def format_entry_detail(side: str, i: int, fired: list[int], intrabar_fill: bool) -> str:
+        primary = format_rules(entry_rule_defs[side], entries[side].rules, fired, i)
+        f_defs = filter_rule_defs[side]
+        if not f_defs:
+            return primary
+        fi = max(0, i - 1) if intrabar_fill else i
+        filters_text = format_rules(f_defs, gates[side].rules, list(range(len(f_defs))), fi)
+        return f"{primary}\nFilter: {filters_text}" if primary else f"Filter: {filters_text}"
+
+    def format_protective_detail(p: _Position, reason: str, exec_price: float, atr_now: float | None) -> str:
+        long_side = p.side == "long"
+        if reason == "stop_loss":
+            sign = "-" if long_side else "+"
+            return f"Stop loss ({sign}{sl_pct:g}% from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
+        if reason == "take_profit":
+            sign = "+" if long_side else "-"
+            return f"Take profit ({sign}{tp_pct:g}% from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
+        if reason == "trailing_stop":
+            extreme_lbl = "peak" if long_side else "trough"
+            atr_lvl = None
+            if stop_mult and atr_now is not None and atr_now == atr_now:
+                offset = stop_mult * atr_now
+                atr_lvl = p.watermark - offset if long_side else p.watermark + offset
+            pct_lvl = (
+                p.watermark * (1.0 - trail_pct / 100.0) if long_side else p.watermark * (1.0 + trail_pct / 100.0)
+            ) if trail_pct else None
+            use_atr = atr_lvl is not None and (
+                pct_lvl is None or (atr_lvl >= pct_lvl if long_side else atr_lvl <= pct_lvl)
+            )
+            if use_atr:
+                return (
+                    f"Trailing stop ({stop_mult:g}× ATR({config.trailing_stop_atr_period}) "
+                    f"from {extreme_lbl} {_fmt_price(p.watermark)} → {_fmt_price(exec_price)})"
+                )
+            sign = "-" if long_side else "+"
+            return (
+                f"Trailing stop ({sign}{trail_pct:g}% from {extreme_lbl} "
+                f"{_fmt_price(p.watermark)} → {_fmt_price(exec_price)})"
+            )
+        if reason == "max_drawdown":
+            return f"Max drawdown limit (-{max_dd_pct:g}% from equity peak)"
+        if reason == "liquidation":
+            lvl = f" at {_fmt_price(p.liq_price)}" if p.liq_price is not None else ""
+            return f"Isolated margin liquidation ({leverage:g}× leverage{lvl})"
+        if reason == "end_of_data":
+            return "Closed at end of backtest period"
+        return reason
+
+    def open_position(
+        side: str,
+        entry_ms: int,
+        price: float,
+        entry_reason: str | None = None,
+        entry_detail: str | None = None,
+    ) -> _Position | None:
         """Commit isolated margin and open ``side``, or None when there is nothing left to risk."""
         nonlocal balance, total_fees
         margin = balance * size_frac
@@ -711,9 +921,18 @@ def run_backtest(
             side=side, entry_price=price, entry_ms=entry_ms, qty=qty,
             margin=margin, entry_fee=entry_fee, watermark=price,
             liq_price=_liquidation_price(side, price, leverage),
+            entry_reason=entry_reason or RULE_ENTRY_REASON[side],
+            entry_detail=entry_detail,
         )
 
-    def close_position(p: _Position, i: int, exit_ms: int, price: float, reason: str) -> None:
+    def close_position(
+        p: _Position,
+        i: int,
+        exit_ms: int,
+        price: float,
+        reason: str,
+        exit_detail: str | None = None,
+    ) -> None:
         nonlocal balance, total_fees, last_exit_index
         last_exit_index = i
         # Hard invariant: a trade can never exit before it was opened. Entry timestamps are
@@ -738,6 +957,9 @@ def run_backtest(
             pnl_pct=round(pnl / p.margin * 100 if p.margin > 0 else 0.0, 2),
             side=p.side,
             exit_reason=reason,
+            entry_reason=p.entry_reason,
+            entry_detail=p.entry_detail,
+            exit_detail=exit_detail,
         ))
 
     def sub_bar_span(i: int) -> tuple[int, int] | None:
@@ -867,7 +1089,7 @@ def run_backtest(
         p: _Position,
         atr_now: float | None,
         entry_kind: int,
-    ) -> tuple[float | None, str, int]:
+    ) -> tuple[float | None, str, int, list[int]]:
         """Same-candle exit for a position that filled *intrabar* on candle ``i``.
 
         Exit rules are evaluated once so their crossing state stays current, but only the price
@@ -884,10 +1106,10 @@ def run_backtest(
         if exec_price is None and triggered and rule_kind is None:
             # Candle-close exit rule: it fills at the close, which comes after the intrabar entry.
             exec_price, reason, exit_ms = rule_price, RULE_EXIT_REASON[p.side], int(times_ms[i])
-        return exec_price, reason, max(exit_ms, p.entry_ms)
+        return exec_price, reason, max(exit_ms, p.entry_ms), fired
 
-    def try_entry(side: str, i: int, blocked: bool) -> tuple[float | None, int | None]:
-        """Entry signal for ``side`` on candle ``i`` as ``(fill_price, intrabar_kind)``.
+    def try_entry(side: str, i: int, blocked: bool) -> tuple[float | None, int | None, list[int]]:
+        """Entry signal for ``side`` on candle ``i`` as ``(fill_price, intrabar_kind, fired)``.
 
         A candle-close fill is gated by candle ``i``'s own filters (its close is known when the
         order executes), an intrabar fill by candle ``i - 1``'s (candle ``i``'s close has not
@@ -896,17 +1118,17 @@ def run_backtest(
         sig = entries[side]
         if blocked or not (gate_ok[side] or prev_gate_ok[side]):
             sig.sync(i)
-            return None, None
+            return None, None, []
         triggered, fired = sig.evaluate(i)
         if not triggered:
-            return None, None
+            return None, None, []
         fill_price, fill_kind = _fill_info(sig.rules, i, C[i], fired)
         if prev_gate_ok[side] if fill_kind is not None else gate_ok[side]:
-            return fill_price, fill_kind
+            return fill_price, fill_kind, fired
         # Rejected by the filter state this order could actually see: spend the crossing at the
         # candle close instead of leaving a phantom armed trigger.
         sig.sync(i)
-        return None, None
+        return None, None, []
 
     def rides_the_exit(side: str, i: int, exit_price: float, price: float,
                        kind: int | None, exit_at_close: bool) -> bool:
@@ -937,9 +1159,10 @@ def run_backtest(
 
         if pos is None:
             entry_side = entry_price = entry_kind = None
+            entry_fired: list[int] = []
             blocked = not can_open(i)
-            long_px, long_kind = try_entry("long", i, blocked)
-            short_px, short_kind = try_entry("short", i, blocked)
+            long_px, long_kind, long_fired = try_entry("long", i, blocked)
+            short_px, short_kind, short_fired = try_entry("short", i, blocked)
             if long_px is not None and short_px is not None:
                 # Both sides fired on the same candle: the one the price path reaches first takes
                 # the slot, and an exact tie resolves to long deterministically.
@@ -948,12 +1171,18 @@ def run_backtest(
                 else:
                     short_px = None
             if long_px is not None:
-                entry_side, entry_price, entry_kind = "long", long_px, long_kind
+                entry_side, entry_price, entry_kind, entry_fired = "long", long_px, long_kind, long_fired
             elif short_px is not None:
-                entry_side, entry_price, entry_kind = "short", short_px, short_kind
+                entry_side, entry_price, entry_kind, entry_fired = "short", short_px, short_kind, short_fired
 
             if entry_price is not None:
-                pos = open_position(entry_side, c_ms, entry_price)
+                pos = open_position(
+                    entry_side,
+                    c_ms,
+                    entry_price,
+                    entry_reason=RULE_ENTRY_REASON[entry_side],
+                    entry_detail=format_entry_detail(entry_side, i, entry_fired, entry_kind is not None),
+                )
             if pos is None:
                 exits["long"].sync(i)
                 exits["short"].sync(i)
@@ -968,9 +1197,14 @@ def run_backtest(
                 else:
                     # Intrabar entry: protective exits and exit rules act on the remainder of the
                     # candle only, and the entry timestamp is refined to its real sub-bar.
-                    exec_price, reason, exit_ms = exit_after_intrabar_entry(i, pos, atr_now, entry_kind)
+                    exec_price, reason, exit_ms, exit_fired = exit_after_intrabar_entry(i, pos, atr_now, entry_kind)
                     if exec_price is not None:
-                        close_position(pos, i, exit_ms, exec_price, reason)
+                        detail = (
+                            format_rules(exit_rule_defs[pos.side], ex.rules, exit_fired, i)
+                            if reason == RULE_EXIT_REASON[pos.side]
+                            else format_protective_detail(pos, reason, exec_price, atr_now)
+                        )
+                        close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail)
                         pos = None
                         entries["long"].sync(i)
                         entries["short"].sync(i)
@@ -995,9 +1229,10 @@ def run_backtest(
             #    the position after a rule exit and, when this side has no exit rules of its own,
             #    it *is* the exit signal (the cooldown gates the reversal, never the exit).
             flip_px = flip_kind = None
+            flip_fired: list[int] = []
             flip_is_exit = False
             if flip_on:
-                flip_px, flip_kind = try_entry(opp, i, blocked=False)
+                flip_px, flip_kind, flip_fired = try_entry(opp, i, blocked=False)
                 if not ex.rules and flip_px is not None:
                     triggered, rule_price, rule_kind = True, flip_px, flip_kind
                     flip_is_exit = True
@@ -1026,7 +1261,16 @@ def run_backtest(
             #    or drawdown exit the candle is done.
             reused_entry = False
             if exec_price is not None:
-                close_position(pos, i, exit_ms, exec_price, reason)
+                if reason == rule_reason:
+                    if flip_is_exit:
+                        opp_label = "Short" if opp == "short" else "Long"
+                        opp_text = format_entry_detail(opp, i, flip_fired, flip_kind is not None)
+                        detail = f"Reversed to {opp_label}: {opp_text}"
+                    else:
+                        detail = format_rules(exit_rule_defs[cur], ex.rules, fired, i)
+                else:
+                    detail = format_protective_detail(pos, reason, exec_price, atr_now)
+                close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail)
                 pos = None
                 if reason == "max_drawdown":
                     halted = True
@@ -1036,7 +1280,13 @@ def run_backtest(
                     if flip_is_exit:
                         # The opposite entry signal is what closed this position: reverse into it
                         # at the very same price and instant.
-                        pos = open_position(opp, max(c_ms, exit_ms), exec_price)
+                        pos = open_position(
+                            opp,
+                            max(c_ms, exit_ms),
+                            exec_price,
+                            entry_reason=RULE_ENTRY_REASON[opp],
+                            entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
+                        )
                     else:
                         # Re-entry on the side just closed (its rules are re-judged from the exit
                         # price, so a level it already sits beyond cannot fire a phantom entry),
@@ -1046,10 +1296,16 @@ def run_backtest(
                             reused_entry = True
                             sig = entries[cur]
                             sig.states = _states_at_price(sig.rules, sig.states, i, exec_price)
-                            re_px, re_kind = try_entry(cur, i, blocked=False)
+                            re_px, re_kind, re_fired = try_entry(cur, i, blocked=False)
                             if re_px is not None:
                                 if rides_the_exit(cur, i, exec_price, re_px, re_kind, at_close):
-                                    pos = open_position(cur, max(c_ms, exit_ms), re_px)
+                                    pos = open_position(
+                                        cur,
+                                        max(c_ms, exit_ms),
+                                        re_px,
+                                        entry_reason=RULE_ENTRY_REASON[cur],
+                                        entry_detail=format_entry_detail(cur, i, re_fired, re_kind is not None),
+                                    )
                                 if pos is None:
                                     sig.sync(i)
                         if pos is None and flip_px is not None and (
@@ -1059,7 +1315,13 @@ def run_backtest(
                             # Close-to-close reversal: both fills are the very same price, so the
                             # candle's own direction is irrelevant — there is no distance left to
                             # travel between the exit and the entry.
-                            pos = open_position(opp, max(c_ms, exit_ms), flip_px)
+                            pos = open_position(
+                                opp,
+                                max(c_ms, exit_ms),
+                                flip_px,
+                                entry_reason=RULE_ENTRY_REASON[opp],
+                                entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
+                            )
                 if pos is not None:
                     # A fresh position cannot be closed again by this candle's exit rules.
                     exits[pos.side].sync(i)
@@ -1076,7 +1338,14 @@ def run_backtest(
         if max_dd_pct and not halted and peak_equity > 0 \
                 and (peak_equity - equity[i]) / peak_equity * 100.0 >= max_dd_pct:
             if pos is not None:
-                close_position(pos, i, c_ms, price, "max_drawdown")
+                close_position(
+                    pos,
+                    i,
+                    c_ms,
+                    price,
+                    "max_drawdown",
+                    exit_detail=format_protective_detail(pos, "max_drawdown", price, atr_now),
+                )
                 pos = None
                 entries["long"].sync(i)
                 entries["short"].sync(i)
@@ -1089,7 +1358,14 @@ def run_backtest(
 
     # Close anything still open at the last close.
     if pos is not None:
-        close_position(pos, n - 1, int(times_ms[n - 1]), C[n - 1], "end_of_data")
+        close_position(
+            pos,
+            n - 1,
+            int(times_ms[n - 1]),
+            C[n - 1],
+            "end_of_data",
+            exit_detail=format_protective_detail(pos, "end_of_data", C[n - 1], None),
+        )
         pos = None
         equity[n - 1] = balance
 

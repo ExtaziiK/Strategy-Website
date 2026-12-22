@@ -274,6 +274,10 @@ class TradeRecord(BaseModel):
     # short. The rest are "trailing_stop", "stop_loss", "take_profit", "max_drawdown",
     # "liquidation" (isolated margin wiped out) and "end_of_data".
     exit_reason: Optional[str] = None
+    # Human-readable trigger context shown when hovering trade points on the chart.
+    entry_reason: Optional[str] = None
+    entry_detail: Optional[str] = None
+    exit_detail: Optional[str] = None
 
 
 class EquityPoint(BaseModel):

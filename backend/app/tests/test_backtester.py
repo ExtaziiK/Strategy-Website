@@ -1897,3 +1897,79 @@ def test_hybrid_technical_and_event_timeframe_strategy(no_fees):
     assert [(t.side, t.entry_date[:10], t.exit_date[:10], t.exit_reason) for t in trades] == [
         ("long", "2023-10-24", "2023-11-01", "sell_rule"),
     ]
+
+
+# ── Trade trigger details (chart hover explanations) ─────────────────────────
+
+def test_trade_trigger_details_pinpoint_or_rules_filters_and_stops(no_fees):
+    """Under OR exit logic only the rule that actually fired is named; stops report levels."""
+    df = frame(
+        [
+            (100, 100, 100, 100),  # 0: enters long on RSI < 30 with price > ema_50 filter
+            (100, 100, 100, 100),  # 1: exits via MACD < 0 (RSI is still 50, not > 70!)
+            (100, 100, 100, 100),  # 2: re-enters long
+            (100, 100, 90, 92),    # 3: hits 5% stop loss @ 95
+        ],
+        rsi_14=[25.0, 50.0, 22.0, 50.0],
+        ema_50=[90.0, 90.0, 90.0, 90.0],
+        macd=[1.0, -2.5, 1.0, 1.0],
+    )
+    config = StrategyConfig(
+        direction="long",
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14), rule("macd", "<", 0)],
+        sell_logic="or",
+        filters=[rule("price", ">", "ema_50")],
+        stop_loss_pct=5.0,
+        exchange=no_fees,
+    )
+    t1, t2 = run_backtest(df, config).result.trades
+
+    assert t1.entry_reason == "buy_rule"
+    assert "RSI(14) (25.0) < 30" in t1.entry_detail
+    assert "Filter: Price ($100.00) > EMA(50) ($90.00)" in t1.entry_detail
+    # Only the MACD rule fired on candle 1 — RSI > 70 must not appear in exit_detail.
+    assert t1.exit_reason == "sell_rule"
+    assert "MACD (-2.50) < 0" in t1.exit_detail
+    assert "RSI" not in t1.exit_detail
+
+    assert t2.exit_reason == "stop_loss"
+    assert "Stop loss (-5% from $100.00 → $95.00)" == t2.exit_detail
+
+
+def test_trade_trigger_details_cover_reversals_trailing_stops_and_liquidation(no_fees):
+    """Opposite-entry reversals, trailing stops, and liquidations all record clear explanations."""
+    # 1. Reversal without exit rules
+    df_rev = frame([(100, 100, 100, 100)] * 3, rsi_14=[20.0, 80.0, 50.0])
+    cfg_rev = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[],
+        exchange=no_fees,
+    )
+    t_long, t_short = run_backtest(df_rev, cfg_rev).result.trades
+    assert t_long.exit_detail.startswith("Reversed to Short:")
+    assert "RSI(14) (80.0) > 70" in t_long.exit_detail
+    assert t_short.entry_reason == "short_rule"
+    assert "RSI(14) (80.0) > 70" in t_short.entry_detail
+    assert t_short.exit_detail == "Closed at end of backtest period"
+
+    # 2. Percentage trailing stop reports peak watermark and trigger price
+    df_trail = buy_then_hold([(100, 100, 100, 100), (100, 120, 105, 106)])
+    cfg_trail = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        trailing_stop_pct=10.0,
+        exchange=no_fees,
+    )
+    (t_trail,) = run_backtest(df_trail, cfg_trail).result.trades
+    assert t_trail.exit_reason == "trailing_stop"
+    assert "Trailing stop (-10% from peak $120.00 → $108.00)" == t_trail.exit_detail
+
+    # 3. Liquidation reports leverage and liq price
+    df_liq = buy_then_hold([(100, 100, 100, 100), (100, 100, 70, 75)])
+    (t_liq,) = run_backtest(df_liq, leveraged_config(no_fees, "long", 5.0)).result.trades
+    assert t_liq.exit_reason == "liquidation"
+    assert "5× leverage" in t_liq.exit_detail and "$80.10" in t_liq.exit_detail

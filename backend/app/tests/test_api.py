@@ -473,3 +473,13 @@ def test_event_and_calendar_timeframe_series_reach_the_chart_and_round_trip(api)
     assert body["indicators"]["month_of_year"][0] == 1.0
     assert body["indicators"]["day_of_week"][0] == 1.0
     assert body["indicators"]["day_of_month"][0] == 1.0
+
+
+def test_backtest_trades_include_entry_and_exit_trigger_details(api):
+    body = api.post("/backtest/", json={"config": RSI_CONFIG}).json()
+    trades = body["result"]["trades"]
+    assert len(trades) > 0
+    for t in trades:
+        assert t["entry_reason"] == "buy_rule"
+        assert isinstance(t["entry_detail"], str) and "RSI(14)" in t["entry_detail"]
+        assert isinstance(t["exit_detail"], str) and len(t["exit_detail"]) > 0

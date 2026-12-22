@@ -25,10 +25,41 @@ const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn"
   end_of_data: { label: "End of data", tone: "warn" },
 };
 
+function csvCell(value: unknown): string {
+  const s = String(value ?? "").replace(/\r?\n/g, " | ");
+  return /[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
 export function downloadTradesCsv(trades: TradeRecord[], filename: string): void {
-  const header = ["trade", "side", "entry_time_utc", "exit_time_utc", "entry_price", "exit_price", "pnl_usd", "pnl_pct", "exit_reason"];
+  const header = [
+    "trade",
+    "side",
+    "entry_time_utc",
+    "exit_time_utc",
+    "entry_price",
+    "exit_price",
+    "pnl_usd",
+    "pnl_pct",
+    "exit_reason",
+    "entry_detail",
+    "exit_detail",
+  ];
   const lines = trades.map((t, i) =>
-    [i + 1, t.side ?? "long", t.entry_date, t.exit_date, t.entry_price, t.exit_price, t.pnl, t.pnl_pct, t.exit_reason ?? ""].join(","),
+    [
+      i + 1,
+      t.side ?? "long",
+      t.entry_date,
+      t.exit_date,
+      t.entry_price,
+      t.exit_price,
+      t.pnl,
+      t.pnl_pct,
+      t.exit_reason ?? "",
+      t.entry_detail ?? "",
+      t.exit_detail ?? "",
+    ]
+      .map(csvCell)
+      .join(","),
   );
   const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -164,14 +195,20 @@ export function TradeTable({
                       {t.side === "short" ? <Badge tone="short">Short</Badge> : <Badge tone="buy">Long</Badge>}
                     </td>
                   )}
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.entry_date, showTime)}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90">{formatDateUTC(t.exit_date, showTime)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90" title={t.entry_detail ? `Entry trigger: ${t.entry_detail.replace(/\n/g, " · ")}` : undefined}>
+                    {formatDateUTC(t.entry_date, showTime)}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-fg/90" title={t.exit_detail ? `Exit trigger: ${t.exit_detail.replace(/\n/g, " · ")}` : undefined}>
+                    {formatDateUTC(t.exit_date, showTime)}
+                  </td>
                   <td className="px-3 py-2 text-right text-muted">{formatDuration(t.duration)}</td>
                   <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.entry_price)}</td>
                   <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.exit_price)}</td>
                   <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatSignedUsd(t.pnl)}</td>
                   <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatPct(t.pnl_pct)}</td>
-                  <td className="px-3 py-2">{reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}</td>
+                  <td className="px-3 py-2" title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : undefined}>
+                    {reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}
+                  </td>
                 </tr>
               );
             })}

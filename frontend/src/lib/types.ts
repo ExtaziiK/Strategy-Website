@@ -91,6 +91,10 @@ export interface TradeRecord {
   /** Absent on results produced before engine v3; those runs are long-only. */
   side?: "long" | "short";
   exit_reason?: ExitReason | string | null;
+  /** Entry signal type and human-readable trigger descriptions for chart hover tooltips. */
+  entry_reason?: string | null;
+  entry_detail?: string | null;
+  exit_detail?: string | null;
 }
 
 export interface BacktestResult {
