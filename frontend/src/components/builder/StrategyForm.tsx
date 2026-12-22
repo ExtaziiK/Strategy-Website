@@ -467,6 +467,49 @@ export function StrategyForm({
           </RiskRow>
 
           <RiskRow
+            label="Profit-lock / breakeven stop (%)"
+            hint="Once price moves this far in your favour, lock the stop at or above entry"
+            checked={c.breakeven_trigger_pct !== null}
+            onToggle={(on) =>
+              setConfig(
+                on
+                  ? { breakeven_trigger_pct: 5, breakeven_offset_pct: 1 }
+                  : { breakeven_trigger_pct: null, breakeven_offset_pct: 0 },
+              )
+            }
+            error={errors.breakeven_trigger_pct ?? errors.breakeven_offset_pct}
+          >
+            {c.breakeven_trigger_pct !== null && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Arm after gain">
+                  <NumberInput
+                    aria-label="Gain in percent that arms the profit-lock stop"
+                    prefix="+"
+                    suffix="%"
+                    min={0.1}
+                    max={1000}
+                    step={0.5}
+                    value={c.breakeven_trigger_pct}
+                    onChange={(breakeven_trigger_pct) => setConfig({ breakeven_trigger_pct })}
+                  />
+                </Field>
+                <Field label="Lock stop at">
+                  <NumberInput
+                    aria-label="Profit in percent from entry where the armed stop sits"
+                    prefix="+"
+                    suffix="%"
+                    min={0}
+                    max={999}
+                    step={0.5}
+                    value={c.breakeven_offset_pct}
+                    onChange={(breakeven_offset_pct) => setConfig({ breakeven_offset_pct })}
+                  />
+                </Field>
+              </div>
+            )}
+          </RiskRow>
+
+          <RiskRow
             label="Trailing stop (ATR)"
             hint="Exit when price falls a multiple of ATR below its highest point since entry"
             checked={c.trailing_stop_atr !== null}

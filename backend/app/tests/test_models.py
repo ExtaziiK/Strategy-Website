@@ -93,6 +93,44 @@ def test_out_of_range_risk_settings_are_rejected(patch):
         config(**patch)
 
 
+# ── Breakeven / profit-lock stop ─────────────────────────────────────────────
+
+def test_breakeven_defaults_to_off():
+    cfg = config()
+    assert cfg.breakeven_trigger_pct is None and cfg.breakeven_offset_pct == 0.0
+
+
+@pytest.mark.parametrize("trigger, offset", [(5, 1), (2.5, 0.5), (100, 99), (1000, 998)])
+def test_valid_breakeven_pairs_are_accepted(trigger, offset):
+    cfg = config(breakeven_trigger_pct=trigger, breakeven_offset_pct=offset)
+    assert cfg.breakeven_trigger_pct == float(trigger)
+    assert cfg.breakeven_offset_pct == float(offset)
+
+
+def test_a_zero_offset_is_a_plain_breakeven_stop():
+    cfg = config(breakeven_trigger_pct=4)
+    assert cfg.breakeven_trigger_pct == 4.0 and cfg.breakeven_offset_pct == 0.0
+
+
+@pytest.mark.parametrize("trigger", [0, -3])
+def test_a_non_positive_breakeven_trigger_means_off(trigger):
+    """A disabled trigger also disarms the offset check, so an old offset cannot 422 a save."""
+    cfg = config(breakeven_trigger_pct=trigger, breakeven_offset_pct=2)
+    assert cfg.breakeven_trigger_pct is None
+
+
+@pytest.mark.parametrize("patch", [
+    {"breakeven_trigger_pct": 5, "breakeven_offset_pct": 5},      # equal: fires on arming
+    {"breakeven_trigger_pct": 5, "breakeven_offset_pct": 7},      # beyond the trigger
+    {"breakeven_trigger_pct": 5, "breakeven_offset_pct": -1},     # negative lock
+    {"breakeven_trigger_pct": 1001},                              # out of range
+    {"breakeven_trigger_pct": 1000, "breakeven_offset_pct": 1000},
+])
+def test_invalid_breakeven_settings_are_rejected(patch):
+    with pytest.raises(ValidationError):
+        config(**patch)
+
+
 def test_logic_modes_are_normalised():
     cfg = config(buy_logic="  OR  ", sell_logic="And")
     assert (cfg.buy_logic, cfg.sell_logic) == ("or", "and")
@@ -107,6 +145,7 @@ def test_stored_configs_without_risk_settings_still_load():
     cfg = StrategyConfig.model_validate({"buy_rules": [], "sell_rules": []})
     assert cfg.buy_logic == "and" and cfg.cooldown_candles == 0
     assert cfg.stop_loss_pct is None and cfg.max_drawdown_pct is None
+    assert cfg.breakeven_trigger_pct is None and cfg.breakeven_offset_pct == 0.0
 
 
 # ── Direction & leverage ─────────────────────────────────────────────────────

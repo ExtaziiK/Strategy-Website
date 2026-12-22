@@ -28,6 +28,7 @@ const EXIT_REASON_LABELS: Record<string, { label: string; color: string }> = {
   trailing_stop: { label: "Trailing stop", color: CHART.stop },
   stop_loss: { label: "Stop loss", color: CHART.stopLoss },
   take_profit: { label: "Take profit", color: CHART.takeProfit },
+  breakeven_stop: { label: "Profit lock", color: CHART.breakevenStop },
   max_drawdown: { label: "Max drawdown", color: CHART.stop },
   liquidation: { label: "Liquidation", color: CHART.stopLoss },
   end_of_data: { label: "End of data", color: CHART.text },
@@ -59,6 +60,11 @@ function fallbackExitDetail(trade: TradeRecord, config: StrategyConfig): string 
     if (config.trailing_stop_pct) return `Trailing stop (${config.trailing_stop_pct}% from extreme)`;
     if (config.trailing_stop_atr) return `Trailing stop (${config.trailing_stop_atr}× ATR(${config.trailing_stop_atr_period}))`;
     return "Trailing stop triggered";
+  }
+  if (reason === "breakeven_stop" && config.breakeven_trigger_pct) {
+    return config.breakeven_offset_pct
+      ? `Profit-lock stop (+${config.breakeven_offset_pct}% from entry; armed at +${config.breakeven_trigger_pct}%)`
+      : `Breakeven stop (entry price; armed at +${config.breakeven_trigger_pct}%)`;
   }
   if (reason === "max_drawdown" && config.max_drawdown_pct) return `Max drawdown limit (-${config.max_drawdown_pct}%)`;
   if (reason === "liquidation") return "Isolated margin liquidation";

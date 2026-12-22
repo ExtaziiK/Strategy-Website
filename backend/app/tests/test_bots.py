@@ -487,64 +487,102 @@ def test_evaluation_requires_a_closed_candle():
         evaluate_live_signal(df, config(), None, None, None, None, now_ms=0)
 
 
-def test_drawdown_regime_flagship_warmup_and_live_signals():
-    """The flagship 4H EMA 210/100 + Drawdown(240) preset, end to end on synthetic candles.
+# The two flagship 2x bot presets, mirrored from ``frontend/src/lib/templates.ts``. Both beat BTC
+# Buy & Hold 9/9 years (2018-2026); they differ in timeframe, band width and profit-lock distance.
+PROFIT_LOCK_FLAGSHIPS = {
+    "8h": dict(timeframe="8h", trend_period=105, regime_period=60, buy_delta=1.0, sell_delta=1.0,
+               drawdown_period=120, stop_loss_pct=22.0, breakeven_trigger_pct=5.0,
+               breakeven_offset_pct=2.0, cooldown_candles=6, warmup=410, min_lookback_days=137),
+    "4h": dict(timeframe="4h", trend_period=220, regime_period=100, buy_delta=4.0, sell_delta=2.0,
+               drawdown_period=240, stop_loss_pct=18.0, breakeven_trigger_pct=7.0,
+               breakeven_offset_pct=2.0, cooldown_candles=3, warmup=770, min_lookback_days=129),
+}
 
-    The drawdown gate is what makes this preset a long-biased strategy rather than a trend
-    flipper: a long exits on any break of EMA 210, but a short only opens once price is also
-    more than 30% below the 240-candle (40-day) high, so ordinary pullbacks sit in cash.
-    """
-    cfg = config(
-        timeframe="4h",
+
+def flagship_config(preset: dict) -> StrategyConfigInput:
+    return config(
+        timeframe=preset["timeframe"],
         direction="both",
         leverage=2.0,
-        buy_rules=[rule("price", ">", "ema_210", delta_pct=1.0)],
-        sell_rules=[rule("price", "<", "ema_210", delta_pct=1.0)],
-        short_rules=[rule("price", "<", "ema_100", delta_pct=1.0)],
-        cover_rules=[rule("price", ">", "ema_100", delta_pct=1.0)],
-        short_filters=[rule("drawdown", ">", 30.0, period=240)],
-        stop_loss_pct=18.0,
+        buy_rules=[rule("price", ">", f"ema_{preset['trend_period']}", delta_pct=preset["buy_delta"])],
+        sell_rules=[rule("price", "<", f"ema_{preset['trend_period']}", delta_pct=preset["sell_delta"])],
+        short_rules=[rule("price", "<", f"ema_{preset['regime_period']}", delta_pct=1.0)],
+        cover_rules=[rule("price", ">", f"ema_{preset['regime_period']}", delta_pct=1.0)],
+        short_filters=[rule("drawdown", ">", 30.0, period=preset["drawdown_period"])],
+        stop_loss_pct=preset["stop_loss_pct"],
+        breakeven_trigger_pct=preset["breakeven_trigger_pct"],
+        breakeven_offset_pct=preset["breakeven_offset_pct"],
+        cooldown_candles=preset["cooldown_candles"],
     )
-    # The 240-candle drawdown window is the slowest indicator, so warm-up is driven by it.
-    assert live_signals.required_warmup_candles(cfg) == 240 * WARMUP_MULTIPLIER + WARMUP_BUFFER == 770
-    # 770 4H candles is 128.3 days of history; the fetch window has to cover at least that.
-    assert bot_runner.lookback_days(cfg) >= 129
+
+
+@pytest.mark.parametrize("key", list(PROFIT_LOCK_FLAGSHIPS))
+def test_profit_lock_flagship_warmup_and_live_signals(key):
+    """Both flagship Profit-Lock presets, end to end on synthetic candles.
+
+    The drawdown gate is what makes these long-biased strategies rather than trend flippers: a
+    long exits on any break of the trend EMA, but a short only opens once price is also more than
+    30% below the 40-day high, so ordinary pullbacks sit in cash. The profit-lock stop then turns
+    a long that already ran into a trade that can no longer give the gain back.
+    """
+    preset = PROFIT_LOCK_FLAGSHIPS[key]
+    cfg = flagship_config(preset)
+    # The 40-day drawdown window is the slowest indicator, so warm-up is driven by it.
+    assert preset["drawdown_period"] * WARMUP_MULTIPLIER + WARMUP_BUFFER == preset["warmup"]
+    assert live_signals.required_warmup_candles(cfg) == preset["warmup"]
+    assert bot_runner.lookback_days(cfg) >= preset["min_lookback_days"]
 
     def ramp(start, end, n):
         return [start + (end - start) * (i + 1) / n for i in range(n)]
 
-    # 200 flat candles seed EMA 210 at ~100, then a rally, a mild dip, and a deep bear leg.
+    # 300 flat candles seed the trend EMA at ~100, then a rally, a mild dip, and a deep bear leg.
     df = candles(
-        [100.0] * 200 + ramp(100.0, 112.0, 20) + ramp(112.0, 95.2, 20) + ramp(95.2, 69.4, 60),
-        freq="4h",
+        [100.0] * 300 + ramp(100.0, 112.0, 20) + ramp(112.0, 95.2, 20) + ramp(95.2, 69.4, 60),
+        freq=preset["timeframe"],
     )
-    four_hours = 4 * HOUR_MS
+    tf_ms = int(preset["timeframe"].removesuffix("h")) * HOUR_MS
+    drawdown_col = f"drawdown_{preset['drawdown_period']}"
+    sl_frac = preset["stop_loss_pct"] / 100.0
 
     def at(index: int, side=None, entry=None):
         """Evaluate as of the close of candle ``index`` (everything after it is still unseen)."""
         return evaluate_live_signal(df, cfg, side, entry, entry, None,
-                                    now_ms=candle_ms(df, index) + four_hours)
+                                    now_ms=candle_ms(df, index) + tf_ms)
 
-    # 1. Rally: price clears EMA 210 by more than the 1% buffer, so the long opens.
-    opened = at(219)
+    # 1. Rally: price clears the trend EMA by more than the entry buffer, so the long opens.
+    opened = at(319)
     assert opened.action == "open_long" and opened.reason == "buy_rule"
     assert opened.reference_price == pytest.approx(112.0)
-    assert opened.stop_loss_price == pytest.approx(112.0 * 0.82)      # 18% below the fill
+    assert opened.stop_loss_price == pytest.approx(112.0 * (1 - sl_frac))
 
-    # 2. Mild dip: the long exits on the EMA 210 break but does *not* flip, because the 40-day
+    # 2. Mild dip: the long exits on the trend-EMA break but does *not* flip, because the 40-day
     #    drawdown is only ~15% and the short's gate needs more than 30%.
-    dipped = at(239, side="long", entry=112.0)
+    dipped = at(339, side="long", entry=112.0)
     assert dipped.action == "close_long" and dipped.reason == "sell_rule"
-    assert dipped.indicators_snapshot["drawdown_240"] < 30.0
+    assert dipped.indicators_snapshot[drawdown_col] < 30.0
 
-    # 3. Bear leg: more than 35% off the 240-candle high opens the short at an 18% inverted stop.
-    shorted = at(299)
+    # 3. The profit-lock stop is armed off the watermark, not the close: once the long has run
+    #    past the trigger it can only exit at or above the locked level.
+    entry = 112.0
+    armed_watermark = entry * (1 + preset["breakeven_trigger_pct"] / 100.0)
+    locked = entry * (1 + preset["breakeven_offset_pct"] / 100.0)
+    assert live_signals.protective_exit_reason(
+        cfg, "long", entry, armed_watermark, locked - 0.01) == "breakeven_stop"
+    assert live_signals.protective_exit_reason(
+        cfg, "long", entry, armed_watermark, locked + 0.01) is None
+    # Below the trigger the stop does not exist yet, so the same price is simply held.
+    assert live_signals.protective_exit_reason(
+        cfg, "long", entry, armed_watermark - 0.01, locked - 0.01) is None
+
+    # 4. Bear leg: more than 35% off the 40-day high opens the short at an inverted stop.
+    shorted = at(399)
     assert shorted.action == "open_short" and shorted.reason == "short_rule"
     assert shorted.reference_price == pytest.approx(69.4)
-    assert shorted.stop_loss_price == pytest.approx(69.4 * 1.18)      # 18% above the fill
+    assert shorted.stop_loss_price == pytest.approx(69.4 * (1 + sl_frac))
     snapshot = shorted.indicators_snapshot
-    assert snapshot["drawdown_240"] > 35.0
-    assert snapshot["ema_100"] > 69.4 and snapshot["ema_210"] > 69.4
+    assert snapshot[drawdown_col] > 35.0
+    assert snapshot[f"ema_{preset['regime_period']}"] > 69.4
+    assert snapshot[f"ema_{preset['trend_period']}"] > 69.4
 
 
 # ── Cooldown parity with the backtester ──────────────────────────────────────
@@ -1392,6 +1430,97 @@ def test_runner_enforces_cooldown_after_stop_and_reconcile(
     live_open = bot_runner.tick_bot_sync(live_id, store, now_ms=candle_ms(df, 304) + HOUR_MS)
     assert live_open.decision.action == "open_long"
     assert store.get_bot(live_id)["position_side"] == "long"
+
+
+def test_runner_arms_the_profit_lock_then_closes_a_long_on_the_pullback(
+        api, store, fake_price, fake_candles):
+    """Tick 1 only advances the watermark; the tick that dips to the locked level closes."""
+    df = candles(COOLDOWN_CLOSES)
+    fake_candles["df"] = df
+
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "profit-lock-long", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(value=100.0)], breakeven_trigger_pct=5.0,
+                                  breakeven_offset_pct=1.0, cooldown_candles=2).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert opened.decision.action == "open_long"
+    assert store.get_bot(bot_id)["entry_price"] == pytest.approx(90.0)
+
+    # +5.6%: past the +5% trigger (94.50), so the stop arms at +1% (90.90) — but nothing closes,
+    # because price is still well above it.
+    fake_price["price"] = 95.0
+    armed = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 60_000)
+    assert armed.decision.action == "hold"
+    assert store.get_bot(bot_id)["position_side"] == "long"
+    assert store.get_bot(bot_id)["watermark"] == pytest.approx(95.0)
+
+    # The pullback through the locked level closes the trade in profit.
+    fake_price["price"] = 90.5
+    locked = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 120_000)
+    assert locked.decision.action == "close_long" and locked.decision.reason == "breakeven_stop"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+    # The exit is stamped with the candle that was forming, so the cooldown counts from it.
+    closed_event = next(e for e in store.list_events(bot_id) if e["kind"] == "position_closed")
+    assert closed_event["data"]["reason"] == "breakeven_stop"
+    assert closed_event["data"]["exit_candle_ms"] == candle_ms(df, 300)
+
+    fake_price["price"] = 90.0
+    held = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 301))
+    assert held.decision.action == "hold" and held.decision.reason == "cooldown (3 candles left)"
+    reopened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 304))
+    assert reopened.decision.action == "open_long" and reopened.decision.reason == "buy_rule"
+
+
+def test_runner_arms_the_profit_lock_then_closes_a_short_on_the_bounce(
+        api, store, fake_price, fake_candles):
+    """The short mirror: the lock sits *below* the entry and fires on a bounce back up to it."""
+    df = candles([100.0] * 299 + [200.0] * 6)
+    fake_candles["df"] = df
+
+    fake_price["price"] = 200.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "profit-lock-short", "capital_usd": 1000.0, "leverage": 1.0,
+        "max_daily_loss_pct": None,
+        "strategy_config": config(direction="short",
+                                  short_rules=[rule(comparator=">", value=150.0)],
+                                  cover_rules=[rule(comparator="<", value=10.0)],
+                                  breakeven_trigger_pct=5.0, breakeven_offset_pct=1.0,
+                                  cooldown_candles=2).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert opened.decision.action == "open_short"
+    assert store.get_bot(bot_id)["entry_price"] == pytest.approx(200.0)
+
+    # -5.5%: past the -5% trigger (190.00), arming the stop 1% below the entry, at 198.00.
+    fake_price["price"] = 189.0
+    armed = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 60_000)
+    assert armed.decision.action == "hold"
+    assert store.get_bot(bot_id)["position_side"] == "short"
+    assert store.get_bot(bot_id)["watermark"] == pytest.approx(189.0)
+
+    fake_price["price"] = 198.5
+    locked = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 120_000)
+    assert locked.decision.action == "close_short" and locked.decision.reason == "breakeven_stop"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+    closed_event = next(e for e in store.list_events(bot_id) if e["kind"] == "position_closed")
+    assert closed_event["data"]["reason"] == "breakeven_stop"
+    assert closed_event["data"]["exit_candle_ms"] == candle_ms(df, 300)
+    assert closed_event["data"]["realized_pnl_usd"] > 0
+
+    fake_price["price"] = 200.0
+    held = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 301))
+    assert held.decision.action == "hold" and held.decision.reason == "cooldown (3 candles left)"
+    reopened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 304))
+    assert reopened.decision.action == "open_short" and reopened.decision.reason == "short_rule"
 
 
 def test_hyperliquid_trigger_price_respects_five_sig_figs(monkeypatch):

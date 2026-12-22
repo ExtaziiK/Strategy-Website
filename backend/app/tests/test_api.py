@@ -232,6 +232,22 @@ def test_stop_loss_and_take_profit_series(api):
         "stop_loss", "take_profit", "sell_rule", "end_of_data"}
 
 
+def test_breakeven_stop_series_is_emitted_only_when_armed(api):
+    """The profit-lock series exists once a trade arms it, and is absent when the feature is off."""
+    config = {**SHORT_CONFIG, "cover_rules": [],
+              "breakeven_trigger_pct": 2, "breakeven_offset_pct": 0.5}
+    body = api.post("/backtest/", json={"config": config}).json()
+    levels = body["breakeven_stop"]
+    assert len(levels) == len(body["candles"]["time"])
+    # null while the trigger has not been cleared, the locked price once it has.
+    assert any(v is None for v in levels) and any(isinstance(v, float) for v in levels)
+    assert {t["exit_reason"] for t in body["result"]["trades"]} <= {
+        "breakeven_stop", "cover_rule", "end_of_data"}
+
+    off = api.post("/backtest/", json={"config": {**SHORT_CONFIG, "cover_rules": []}}).json()
+    assert "breakeven_stop" not in off
+
+
 def test_max_drawdown_halt_is_reported(api):
     body = api.post("/backtest/", json={"config": {**RSI_CONFIG, "max_drawdown_pct": 1}}).json()
     result = body["result"]
@@ -351,7 +367,7 @@ def test_short_only_strategy_round_trips_without_buy_rules(api):
 
 def test_short_backtest_reports_engine_v3_and_short_trades(api):
     body = api.post("/backtest/", json={"config": SHORT_CONFIG}).json()
-    assert body["engine_version"] == 3
+    assert body["engine_version"] == 4
     result = body["result"]
     assert result["total_trades"] > 0
     assert (result["long_trades"], result["short_trades"]) == (0, result["total_trades"])

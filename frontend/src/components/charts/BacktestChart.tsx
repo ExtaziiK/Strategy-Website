@@ -403,6 +403,7 @@ function buildModel(data: BacktestResponse, config: StrategyConfig): Model {
   if (data.trailing_stop) levels.push({ key: "stop", label: "Trailing stop", color: CHART.stop, values: data.trailing_stop });
   if (data.stop_loss) levels.push({ key: "stop_loss", label: "Stop loss", color: CHART.stopLoss, values: data.stop_loss });
   if (data.take_profit) levels.push({ key: "take_profit", label: "Take profit", color: CHART.takeProfit, values: data.take_profit });
+  if (data.breakeven_stop) levels.push({ key: "breakeven_stop", label: "Profit lock", color: CHART.breakevenStop, values: data.breakeven_stop });
   const panes = subPanes(data, config);
   return {
     intraday: isIntraday(config.timeframe),

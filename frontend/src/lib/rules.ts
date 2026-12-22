@@ -483,6 +483,11 @@ function protectiveExits(config: StrategyConfig): string[] {
     config.trailing_stop_pct ? `trailing stop ${formatNumber(config.trailing_stop_pct)}%` : "",
     config.stop_loss_pct ? `stop loss ${formatNumber(config.stop_loss_pct)}%` : "",
     config.take_profit_pct ? `take profit ${formatNumber(config.take_profit_pct)}%` : "",
+    config.breakeven_trigger_pct
+      ? config.breakeven_offset_pct
+        ? `profit-lock +${formatNumber(config.breakeven_trigger_pct)}% → +${formatNumber(config.breakeven_offset_pct)}%`
+        : `breakeven at +${formatNumber(config.breakeven_trigger_pct)}%`
+      : "",
   ].filter(Boolean);
 }
 
@@ -520,6 +525,13 @@ export function riskBadges(config: StrategyConfig): string[] {
   if (config.take_profit_pct) badges.push(`TP ${formatNumber(config.take_profit_pct)}%`);
   if (config.trailing_stop_atr) badges.push(`Trail ${formatNumber(config.trailing_stop_atr)}× ATR`);
   if (config.trailing_stop_pct) badges.push(`Trail ${formatNumber(config.trailing_stop_pct)}%`);
+  if (config.breakeven_trigger_pct) {
+    badges.push(
+      config.breakeven_offset_pct
+        ? `Lock +${formatNumber(config.breakeven_trigger_pct)}%→+${formatNumber(config.breakeven_offset_pct)}%`
+        : `BE +${formatNumber(config.breakeven_trigger_pct)}%`,
+    );
+  }
   if (config.max_drawdown_pct) badges.push(`Max DD ${formatNumber(config.max_drawdown_pct)}%`);
   if (config.cooldown_candles) badges.push(`Cooldown ${config.cooldown_candles}`);
   return badges;
@@ -546,7 +558,9 @@ type DraftOnly =
   | "take_profit_pct"
   | "trailing_stop_pct"
   | "max_drawdown_pct"
-  | "cooldown_candles";
+  | "cooldown_candles"
+  | "breakeven_trigger_pct"
+  | "breakeven_offset_pct";
 
 /** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
 export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
@@ -567,6 +581,8 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   trailing_stop_pct: number | null;
   max_drawdown_pct: number | null;
   cooldown_candles: number;
+  breakeven_trigger_pct: number | null;
+  breakeven_offset_pct: number;
 }
 
 export interface Draft {
@@ -623,6 +639,14 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
       trailing_stop_pct: positive(config.trailing_stop_pct),
       max_drawdown_pct: positive(config.max_drawdown_pct),
       cooldown_candles: count(config.cooldown_candles),
+      breakeven_trigger_pct: positive(config.breakeven_trigger_pct),
+      // 0 is a valid lock level (a plain breakeven stop), so `positive` is the wrong filter here.
+      breakeven_offset_pct:
+        typeof config.breakeven_offset_pct === "number" &&
+        Number.isFinite(config.breakeven_offset_pct) &&
+        config.breakeven_offset_pct >= 0
+          ? config.breakeven_offset_pct
+          : 0,
     },
   };
 }
@@ -671,6 +695,9 @@ export function fromDraft(draft: Draft): StrategyConfig {
     trailing_stop_pct: c.trailing_stop_pct,
     max_drawdown_pct: c.max_drawdown_pct,
     cooldown_candles: c.cooldown_candles,
+    breakeven_trigger_pct: c.breakeven_trigger_pct,
+    // The backend rejects an offset >= the trigger, so a disabled trigger always sends 0.
+    breakeven_offset_pct: c.breakeven_trigger_pct !== null ? c.breakeven_offset_pct : 0,
   };
 }
 

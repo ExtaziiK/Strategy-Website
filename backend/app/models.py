@@ -97,6 +97,8 @@ class StrategyConfig(BaseModel):
     trailing_stop_pct: Optional[float] = None    # % below the high watermark since entry
     max_drawdown_pct: Optional[float] = None     # portfolio circuit breaker: stop trading below it
     cooldown_candles: int = 0                    # candles to wait after an exit before re-entering
+    breakeven_trigger_pct: Optional[float] = None  # % move in favour before arming profit-lock stop
+    breakeven_offset_pct: float = 0.0            # % profit from entry where the armed stop sits (0 = breakeven)
 
 
 # ── Validated input (strict) ─────────────────────────────────────────────────
@@ -194,6 +196,8 @@ class StrategyConfigInput(StrategyConfig):
     trailing_stop_pct: Optional[float] = Field(None, le=99)
     max_drawdown_pct: Optional[float] = Field(None, le=99)
     cooldown_candles: int = Field(0, ge=0, le=500)
+    breakeven_trigger_pct: Optional[float] = Field(None, le=1000)
+    breakeven_offset_pct: float = Field(0.0, ge=0.0, le=999.0)
 
     @field_validator("exchange", "buy_logic", "sell_logic",
                      "direction", "short_logic", "cover_logic", mode="before")
@@ -210,7 +214,7 @@ class StrategyConfigInput(StrategyConfig):
         return f"{int(match.group(1))}{match.group(2)}"
 
     @field_validator("trailing_stop_atr", "stop_loss_pct", "take_profit_pct",
-                     "trailing_stop_pct", "max_drawdown_pct")
+                     "trailing_stop_pct", "max_drawdown_pct", "breakeven_trigger_pct")
     @classmethod
     def _off_when_not_positive(cls, v: Optional[float]) -> Optional[float]:
         # 0 / negative used to mean "off" in older saved configs (and in the editor's empty state).
@@ -229,6 +233,11 @@ class StrategyConfigInput(StrategyConfig):
         if self.start_date and self.end_date:
             if _parse_date(self.end_date) < _parse_date(self.start_date):
                 raise ValueError("end_date must be on or after start_date")
+        # The armed profit-lock stop has to sit *behind* the price that arms it, or it would fire
+        # on the very tick that armed it.
+        if self.breakeven_trigger_pct is not None \
+                and self.breakeven_offset_pct >= self.breakeven_trigger_pct:
+            raise ValueError("breakeven_offset_pct must be strictly less than breakeven_trigger_pct")
         return self
 
 
@@ -271,8 +280,9 @@ class TradeRecord(BaseModel):
     pnl_pct: float
     side: Literal["long", "short"] = "long"
     # Rule exits are named after the side they close: "sell_rule" for a long, "cover_rule" for a
-    # short. The rest are "trailing_stop", "stop_loss", "take_profit", "max_drawdown",
-    # "liquidation" (isolated margin wiped out) and "end_of_data".
+    # short. The rest are "trailing_stop", "stop_loss", "take_profit", "breakeven_stop"
+    # (armed profit-lock stop), "max_drawdown", "liquidation" (isolated margin wiped out) and
+    # "end_of_data".
     exit_reason: Optional[str] = None
     # Human-readable trigger context shown when hovering trade points on the chart.
     entry_reason: Optional[str] = None

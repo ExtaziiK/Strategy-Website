@@ -96,7 +96,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
         if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS
     }
     payload = {
-        "engine_version": 3,
+        "engine_version": 4,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
             "time": times_ms // 1000,
@@ -111,7 +111,8 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput) -> dict:
     }
     for key, series in (("trailing_stop", output.stop_level),
                         ("stop_loss", output.stop_loss_level),
-                        ("take_profit", output.take_profit_level)):
+                        ("take_profit", output.take_profit_level),
+                        ("breakeven_stop", output.breakeven_level)):
         if np.isfinite(series).any():
             payload[key] = np.round(series, 2)
     return payload
@@ -161,6 +162,7 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         or config.trailing_stop_pct
         or config.trailing_stop_atr
         or config.max_drawdown_pct
+        or config.breakeven_trigger_pct
         or config.leverage > 1.0
         or any(r.indicator == "price" and r.comparator in ("crosses_above", "crosses_below")
                for r in rules)

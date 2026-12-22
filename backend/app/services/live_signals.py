@@ -4,7 +4,7 @@ A live bot must agree with the backtest that convinced its owner to run it, so n
 re-implements the strategy logic: the indicator columns come from :mod:`app.services.indicators`
 and the rule compilation, crossing state machine and protective-stop levels come straight from
 :mod:`app.services.backtester` (``_Columns``, ``_compile``, ``_Signals``, ``_logic``,
-``_trailing_level``, ``_liquidation_price``).
+``_trailing_level``, ``_breakeven_level``, ``_liquidation_price``).
 
 Three rules keep live trading honest:
 
@@ -17,9 +17,9 @@ Three rules keep live trading honest:
    entry/exit rules were evaluated. A tick that sees the same candle again (a restart, a manual
    ``/tick``, a 15 s poll inside a 1 h candle) does not re-judge the rules, so a candle can never
    double-fire an order.
-3. **Protective stops never sleep.** Stop loss, take profit, both trailing stops, the
-   isolated-margin liquidation and the drawdown cap are checked against the *live* price on every
-   tick, including an idempotent one.
+3. **Protective stops never sleep.** Stop loss, take profit, both trailing stops, the armed
+   breakeven / profit-lock stop, the isolated-margin liquidation and the drawdown cap are checked
+   against the *live* price on every tick, including an idempotent one.
 
 Granularity: stops are evaluated at the poll interval (15 s by default), not tick by tick, and the
 watermark only ever advances with a price this process actually observed — never with a historical
@@ -37,6 +37,7 @@ import pandas as pd
 
 from app.models import StrategyConfig
 from app.services.backtester import (
+    _breakeven_level,
     _Columns,
     _compile,
     _direction,
@@ -71,7 +72,7 @@ WARMUP_MULTIPLIER = 3
 _OHLCV = ("timestamp", "open", "high", "low", "close", "volume")
 
 # Same tie-break as the backtester's ``_adverse_stop``.
-_ADVERSE_PRIORITY = ("liquidation", "stop_loss", "trailing_stop", "max_drawdown")
+_ADVERSE_PRIORITY = ("liquidation", "stop_loss", "breakeven_stop", "trailing_stop", "max_drawdown")
 
 
 @dataclass
@@ -176,7 +177,7 @@ def _adverse_level(
 
     Mirrors the backtester's ``_adverse_stop``: price reaches the nearest level first, so the
     highest wins for a long and the lowest for a short, with ties resolved
-    ``liquidation`` > ``stop_loss`` > ``trailing_stop`` > ``max_drawdown``.
+    ``liquidation`` > ``stop_loss`` > ``breakeven_stop`` > ``trailing_stop`` > ``max_drawdown``.
 
     The drawdown cap has no equity curve to watch live, so it is expressed as the price at which
     the open position's unrealised loss reaches ``max_drawdown_pct`` of its own isolated margin —
@@ -187,6 +188,12 @@ def _adverse_level(
     levels: dict[str, float | None] = {
         "liquidation": _liquidation_price(side, entry_price, leverage),
         "stop_loss": stop_loss_price(config, side, entry_price),
+        # The watermark is persisted on every tick, so the armed level survives restarts exactly
+        # as the backtester's in-memory one does.
+        "breakeven_stop": _breakeven_level(
+            entry_price, watermark, config.breakeven_trigger_pct or 0.0,
+            float(config.breakeven_offset_pct or 0.0), side,
+        ),
         "trailing_stop": _trailing_level(
             watermark, atr_now, config.trailing_stop_atr or 0.0,
             config.trailing_stop_pct or 0.0, side,

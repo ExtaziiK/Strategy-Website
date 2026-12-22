@@ -373,6 +373,96 @@ def test_a_tighter_trailing_stop_beats_a_wide_stop_loss(no_fees):
     assert (trade.exit_price, trade.exit_reason) == (pytest.approx(104.5), "trailing_stop")
 
 
+# ── Breakeven / profit-lock stop ─────────────────────────────────────────────
+
+def test_long_profit_lock_arms_intrabar_and_fires_on_the_pullback(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 106, 100, 104), (104, 104, 100, 100.5)])
+    out = run_backtest(df, risk_config(no_fees, breakeven_trigger_pct=5.0,
+                                       breakeven_offset_pct=1.0))
+    (trade,) = out.result.trades
+    # Entry 100: candle 1's high of 106 clears the +5% trigger and arms the stop at +1% = 101,
+    # which candle 2 trades down through.
+    assert (trade.exit_date, trade.exit_price, trade.exit_reason) == (
+        iso(df, 2), pytest.approx(101.0), "breakeven_stop")
+    assert trade.pnl_pct == pytest.approx(1.0)
+    assert np.isnan(out.breakeven_level[0])                 # unarmed on the entry candle
+    assert out.breakeven_level[1] == pytest.approx(101.0)
+    assert out.breakeven_level[2] == pytest.approx(101.0)
+    assert trade.exit_detail == "Profit-lock stop (+1% from $100.00 → $101.00; armed at +5%)"
+
+
+def test_a_zero_offset_locks_the_stop_at_the_entry_price(no_fees):
+    df = buy_then_hold([(100, 100, 100, 100), (100, 106, 100, 104), (104, 104, 99, 99.5)])
+    out = run_backtest(df, risk_config(no_fees, breakeven_trigger_pct=5.0))
+    (trade,) = out.result.trades
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(100.0), "breakeven_stop")
+    assert out.breakeven_level[1] == pytest.approx(100.0)
+    assert trade.exit_detail == "Breakeven stop (entry $100.00 → $100.00; armed at +5%)"
+
+
+def test_short_profit_lock_mirrors_the_long_side(no_fees):
+    df = short_then_hold([(100, 100, 100, 100), (100, 100, 94, 96), (96, 100, 96, 99.5)])
+    out = run_backtest(df, short_risk_config(no_fees, breakeven_trigger_pct=5.0,
+                                             breakeven_offset_pct=1.0))
+    (trade,) = out.result.trades
+    # A short arms once price falls 5% (to 95) and locks the stop 1% *below* the entry, at 99.
+    assert (trade.side, trade.exit_date, trade.exit_reason) == (
+        "short", iso(df, 2), "breakeven_stop")
+    assert trade.exit_price == pytest.approx(99.0)
+    assert trade.pnl_pct == pytest.approx(1.0)
+    assert np.isnan(out.breakeven_level[0])
+    assert out.breakeven_level[1] == pytest.approx(99.0)
+    assert trade.exit_detail == "Profit-lock stop (-1% from $100.00 → $99.00; armed at -5%)"
+
+
+def test_a_low_printed_before_the_arming_high_cannot_fire_the_profit_lock(no_fees):
+    """Zero lookahead: the stop only exists from the leg that armed it onwards.
+
+    Candle 1 is bullish, so its path is open -> low -> high -> close: the 99 low prints *before*
+    the 106 high that arms the +1% lock at 101. The lock did not exist yet at that low.
+    """
+    df = buy_then_hold([(100, 100, 100, 100), (100, 106, 99, 105), (105, 105, 100, 100.5)])
+    config = risk_config(no_fees, breakeven_trigger_pct=5.0, breakeven_offset_pct=1.0)
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.exit_date == iso(df, 2)                    # not candle 1's earlier 99 low
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(101.0), "breakeven_stop")
+
+    # The same two extremes in the opposite order (a bearish bar: open -> high -> low -> close)
+    # arm the lock first, so the very same low does fire it.
+    bearish = buy_then_hold([(100, 100, 100, 100), (100, 106, 99, 99.5)])
+    (same_bar,) = run_backtest(bearish, config).result.trades
+    assert same_bar.exit_date == iso(bearish, 1)
+    assert (same_bar.exit_price, same_bar.exit_reason) == (pytest.approx(101.0), "breakeven_stop")
+
+
+@pytest.mark.parametrize("rows, trail_pct, price, reason", [
+    # Watermark 106: the lock at 101 is tighter than the 10% trail at 95.4.
+    ([(100, 100, 100, 100), (100, 106, 100, 105), (105, 105, 100, 100.5)],
+     10.0, 101.0, "breakeven_stop"),
+    # Watermark 110: the 2% trail at 107.8 is tighter than the lock at 101.
+    ([(100, 100, 100, 100), (100, 110, 100, 109), (109, 109, 100, 101)],
+     2.0, 107.8, "trailing_stop"),
+])
+def test_the_tighter_of_the_profit_lock_and_the_trailing_stop_wins(
+        no_fees, rows, trail_pct, price, reason):
+    df = buy_then_hold(rows)
+    config = risk_config(no_fees, breakeven_trigger_pct=5.0, breakeven_offset_pct=1.0,
+                         trailing_stop_pct=trail_pct)
+    (trade,) = run_backtest(df, config).result.trades
+    assert (trade.exit_price, trade.exit_reason) == (pytest.approx(price), reason)
+
+
+def test_a_disabled_profit_lock_changes_nothing(no_fees):
+    """``None`` and ``0`` leave every trade bit-for-bit identical to the feature not existing."""
+    df = buy_then_hold([(100, 100, 100, 100), (100, 106, 100, 104), (104, 104, 95, 96)])
+    baseline = run_backtest(df, risk_config(no_fees, stop_loss_pct=5.0)).result
+    for patch in ({"breakeven_trigger_pct": None}, {"breakeven_trigger_pct": 0.0},
+                  {"breakeven_trigger_pct": 0.0, "breakeven_offset_pct": 2.0}):
+        out = run_backtest(df, risk_config(no_fees, stop_loss_pct=5.0, **patch))
+        assert out.result.trades == baseline.trades
+        assert not np.isfinite(out.breakeven_level).any()
+
+
 def test_intrabar_stop_beats_close_only_sell_rule(no_fees):
     df = frame([(100, 100, 100, 100), (100, 100, 90, 92)], rsi_14=[20, 80])
     config = StrategyConfig(

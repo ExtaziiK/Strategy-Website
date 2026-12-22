@@ -43,7 +43,7 @@ export function CreateBotPanel({
       return `saved:${initialStrategyId}`;
     }
     if (strategies.length > 0) return `saved:${strategies[0].id}`;
-    return `template:${TEMPLATES.find((t) => t.key === "ema-4h-regime-ls")?.key ?? TEMPLATES[0].key}`;
+    return `template:${TEMPLATES.find((t) => t.key === "ema-8h-drawdown-regime-ls")?.key ?? TEMPLATES[0].key}`;
   }, [initialStrategyId, strategies]);
 
   const [manualSource, setManualSource] = useState<string | null>(null);

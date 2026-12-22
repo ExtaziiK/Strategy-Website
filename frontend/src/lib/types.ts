@@ -51,6 +51,10 @@ export interface StrategyConfig {
   max_drawdown_pct?: number | null;
   /** Candles to wait after closing a trade before re-entering. */
   cooldown_candles?: number;
+  /** % move in favour that arms the profit-lock stop (engine v4); `null` = off. */
+  breakeven_trigger_pct?: number | null;
+  /** % profit from entry the armed stop sits at; 0 = plain breakeven. */
+  breakeven_offset_pct?: number;
 }
 
 export interface StrategySummary {
@@ -77,6 +81,7 @@ export type ExitReason =
   | "trailing_stop"
   | "stop_loss"
   | "take_profit"
+  | "breakeven_stop"
   | "max_drawdown"
   | "liquidation"
   | "end_of_data";
@@ -135,7 +140,10 @@ export interface Candles {
 }
 
 export interface BacktestResponse {
-  /** Backend engine schema version (>= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown, OR logic). */
+  /**
+   * Backend engine schema version: >= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown
+   * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop.
+   */
   engine_version?: number;
   result: BacktestResult;
   candles: Candles;
@@ -147,6 +155,7 @@ export interface BacktestResponse {
   trailing_stop?: (number | null)[];
   stop_loss?: (number | null)[];
   take_profit?: (number | null)[];
+  breakeven_stop?: (number | null)[];
 }
 
 export const DIRECTIONS = [
@@ -215,5 +224,7 @@ export function defaultConfig(): StrategyConfig {
     trailing_stop_pct: null,
     max_drawdown_pct: null,
     cooldown_candles: 0,
+    breakeven_trigger_pct: null,
+    breakeven_offset_pct: 0,
   };
 }

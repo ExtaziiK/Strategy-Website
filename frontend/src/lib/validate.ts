@@ -32,6 +32,8 @@ export function validateDraft(draft: Draft): FormErrors {
   const errors: FormErrors = {};
   const c = draft.config;
   const dir = c.direction ?? "long";
+  // A profit-lock stop is conditional on first reaching its trigger, so it is deliberately not
+  // counted here: on its own it is not an unconditional way out of a position.
   const hasProt = Boolean(c.trailing_stop_atr || c.trailing_stop_pct || c.stop_loss_pct || c.take_profit_pct);
   const rules: DraftRule[] = [];
 
@@ -64,10 +66,18 @@ export function validateDraft(draft: Draft): FormErrors {
     ["take_profit_pct", 10_000],
     ["trailing_stop_pct", 99],
     ["max_drawdown_pct", 99],
+    ["breakeven_trigger_pct", 1000],
   ];
   for (const [key, max] of bounds) {
     const message = rangeError(c[key] as number | null, max);
     if (message) errors[key] = message;
+  }
+  // The armed stop has to sit behind the price that arms it, or it would fire on that very tick.
+  if (c.breakeven_trigger_pct !== null) {
+    const lock = c.breakeven_offset_pct;
+    if (!(Number.isFinite(lock) && lock >= 0 && lock < c.breakeven_trigger_pct)) {
+      errors.breakeven_offset_pct = "Lock level must be at least 0% and strictly less than the trigger gain.";
+    }
   }
   if (!(Number.isInteger(c.cooldown_candles) && c.cooldown_candles >= 0 && c.cooldown_candles <= 500)) {
     errors.cooldown_candles = "Cooldown must be a whole number of candles from 0 to 500.";

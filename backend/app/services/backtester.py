@@ -1,9 +1,9 @@
 """Backtesting engine (long and/or short, one position at a time).
 
 Signals are evaluated once per candle, while price-based protective exits (stop loss, take profit,
-ATR and percentage trailing stops, the isolated-margin liquidation and the max-drawdown circuit
-breaker) execute **intrabar** at the exact trigger price — never waiting for the strategy candle
-to close.
+ATR and percentage trailing stops, the armed breakeven / profit-lock stop, the isolated-margin
+liquidation and the max-drawdown circuit breaker) execute **intrabar** at the exact trigger price —
+never waiting for the strategy candle to close.
 
 Direction
 ``config.direction`` selects which sides trade: ``"long"`` uses ``buy_rules``/``sell_rules``
@@ -236,6 +236,7 @@ class BacktestOutput:
     stop_level: np.ndarray         # trailing stop level while in a position, NaN otherwise
     stop_loss_level: np.ndarray    # fixed stop loss level while in a position, NaN otherwise
     take_profit_level: np.ndarray  # take profit level while in a position, NaN otherwise
+    breakeven_level: np.ndarray    # armed profit-lock stop level, NaN while unarmed or flat
 
 
 @dataclass(slots=True)
@@ -552,6 +553,25 @@ def _trailing_level(
     return level
 
 
+def _breakeven_level(
+    entry_price: float,
+    watermark: float,
+    trigger_pct: float,
+    offset_pct: float,
+    side: str = "long",
+) -> float | None:
+    """Armed breakeven / profit-lock stop level once ``watermark`` clears ``trigger_pct`` in favour."""
+    if not (trigger_pct and trigger_pct > 0 and entry_price > 0):
+        return None
+    long_side = side == "long"
+    sign = 1.0 if long_side else -1.0
+    trigger_price = entry_price * (1.0 + sign * trigger_pct / 100.0)
+    armed = (watermark >= trigger_price) if long_side else (watermark <= trigger_price)
+    if not armed:
+        return None
+    return entry_price * (1.0 + sign * max(offset_pct, 0.0) / 100.0)
+
+
 def _adverse_stop(
     pos: _Position,
     atr_now: float | None,
@@ -561,17 +581,23 @@ def _adverse_stop(
     max_dd_pct: float,
     balance: float,
     peak_equity: float,
-) -> tuple[float | None, str, float | None, float | None]:
-    """Compute ``(first_adverse_price, reason, sl_level, trail_level)``.
+    be_trigger_pct: float = 0.0,
+    be_offset_pct: float = 0.0,
+) -> tuple[float | None, str, float | None, float | None, float | None]:
+    """Compute ``(first_adverse_price, reason, sl_level, trail_level, be_level)``.
 
     "Adverse" is down for a long and up for a short. Price reaches the nearest level first, so
     the highest active level wins for a long and the lowest one for a short. Ties resolve in
-    priority order: ``liquidation`` > ``stop_loss`` > ``trailing_stop`` > ``max_drawdown``.
+    priority order: ``liquidation`` > ``stop_loss`` > ``breakeven_stop`` > ``trailing_stop`` >
+    ``max_drawdown``.
     """
     long_side = pos.side == "long"
     sign = 1.0 if long_side else -1.0
     sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
+    be_level = _breakeven_level(
+        pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+    )
 
     dd_level = None
     if max_dd_pct and peak_equity > 0 and pos.qty > 0:
@@ -585,6 +611,7 @@ def _adverse_stop(
     for level, reason in (
         (pos.liq_price, "liquidation"),
         (sl_level, "stop_loss"),
+        (be_level, "breakeven_stop"),
         (trail_level, "trailing_stop"),
         (dd_level, "max_drawdown"),
     ):
@@ -592,7 +619,7 @@ def _adverse_stop(
             continue
         if best_price is None or ((level > best_price) if long_side else (level < best_price)):
             best_price, best_reason = level, reason
-    return best_price, best_reason, sl_level, trail_level
+    return best_price, best_reason, sl_level, trail_level, be_level
 
 
 def _bar_legs(
@@ -658,10 +685,12 @@ def _eval_protective_bar(
     balance: float,
     peak_equity: float,
     entry_kind: int | None = None,
-) -> tuple[float | None, str, float, float | None, float | None, float | None]:
+    be_trigger_pct: float = 0.0,
+    be_offset_pct: float = 0.0,
+) -> tuple[float | None, str, float, float | None, float | None, float | None, float | None]:
     """Walk one OHLC bar sequentially for protective stops, take profit, and max drawdown.
 
-    Returns ``(exec_price, reason, updated_peak_equity, sl_level, tp_level, trail_level)``.
+    Returns ``(exec_price, reason, updated_peak_equity, sl_level, tp_level, trail_level, be_level)``.
     When ``entry_kind`` is set, the position opened intrabar on this same bar, so only the legs
     remaining *after* the entry price are evaluated. Long and short walk the same path; only
     which direction counts as adverse differs.
@@ -671,11 +700,15 @@ def _eval_protective_bar(
     tp_level = pos.entry_price * (1.0 + sign * tp_pct / 100.0) if tp_pct else None
     sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
+    be_level = _breakeven_level(
+        pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+    )
 
     def check_adverse(target: float, gap_open: bool = False) -> tuple[float | None, str]:
-        nonlocal sl_level, trail_level
-        level, reason, sl_level, trail_level = _adverse_stop(
+        nonlocal sl_level, trail_level, be_level
+        level, reason, sl_level, trail_level, be_level = _adverse_stop(
             pos, atr_now, sl_pct, stop_mult, trail_pct, max_dd_pct, balance, peak_equity,
+            be_trigger_pct, be_offset_pct,
         )
         if level is None or not ((target <= level) if long_side else (target >= level)):
             return None, ""
@@ -687,12 +720,17 @@ def _eval_protective_bar(
         return (bar_o if gap_open else level), reason
 
     def check_favorable(target: float, gap_open: bool = False) -> tuple[float | None, str]:
-        nonlocal peak_equity, trail_level
+        nonlocal peak_equity, trail_level, be_level
         if tp_level is not None and ((target >= tp_level) if long_side else (target <= tp_level)):
             return (bar_o if gap_open else tp_level), "take_profit"
         if (target > pos.watermark) if long_side else (target < pos.watermark):
             pos.watermark = target
             trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
+            # Strictly chronological: the profit-lock stop only exists from the leg that armed it
+            # onwards, never against a low that printed before the high reached the trigger.
+            be_level = _breakeven_level(
+                pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+            )
         best_eq = balance + _mtm_value(pos, target)
         if best_eq > peak_equity:
             peak_equity = best_eq
@@ -703,14 +741,14 @@ def _eval_protective_bar(
         for check in (check_adverse, check_favorable):
             fill, reason = check(bar_o, gap_open=True)
             if fill is not None:
-                return fill, reason, peak_equity, sl_level, tp_level, trail_level
+                return fill, reason, peak_equity, sl_level, tp_level, trail_level, be_level
 
     for target, up in _bar_legs(bar_o, bar_h, bar_l, bar_c, entry_kind):
         fill, reason = (check_favorable if up == long_side else check_adverse)(target)
         if fill is not None:
-            return fill, reason, peak_equity, sl_level, tp_level, trail_level
+            return fill, reason, peak_equity, sl_level, tp_level, trail_level, be_level
 
-    return None, "", peak_equity, sl_level, tp_level, trail_level
+    return None, "", peak_equity, sl_level, tp_level, trail_level, be_level
 
 
 def _direction(value) -> str:
@@ -799,10 +837,12 @@ def run_backtest(
     tp_pct = config.take_profit_pct or 0.0
     trail_pct = config.trailing_stop_pct or 0.0
     max_dd_pct = config.max_drawdown_pct or 0.0
+    be_trigger_pct = config.breakeven_trigger_pct or 0.0
+    be_offset_pct = float(config.breakeven_offset_pct or 0.0)
     cooldown = max(int(config.cooldown_candles or 0), 0)
     # Leverage always needs intrabar stepping: a liquidation can print long before a candle closes.
     has_protective = bool(sl_pct or tp_pct or trail_pct or (stop_mult and atr is not None)
-                          or max_dd_pct or leverage > 1.0)
+                          or max_dd_pct or be_trigger_pct or leverage > 1.0)
 
     # Optional finer-resolution sub-bars ("bar magnifier") for real-price intrabar execution.
     sub_ms: np.ndarray | None = None
@@ -824,6 +864,7 @@ def run_backtest(
     stop_levels = np.full(n, np.nan)
     stop_loss_levels = np.full(n, np.nan)
     take_profit_levels = np.full(n, np.nan)
+    breakeven_levels = np.full(n, np.nan)
 
     last_exit_index: int | None = None
     peak_equity = initial
@@ -887,6 +928,17 @@ def run_backtest(
             return (
                 f"Trailing stop ({sign}{trail_pct:g}% from {extreme_lbl} "
                 f"{_fmt_price(p.watermark)} → {_fmt_price(exec_price)})"
+            )
+        if reason == "breakeven_stop":
+            sign = "+" if long_side else "-"
+            if be_offset_pct > 0:
+                return (
+                    f"Profit-lock stop ({sign}{be_offset_pct:g}% from {_fmt_price(p.entry_price)} "
+                    f"→ {_fmt_price(exec_price)}; armed at {sign}{be_trigger_pct:g}%)"
+                )
+            return (
+                f"Breakeven stop (entry {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)}; "
+                f"armed at {sign}{be_trigger_pct:g}%)"
             )
         if reason == "max_drawdown":
             return f"Max drawdown limit (-{max_dd_pct:g}% from equity peak)"
@@ -1025,17 +1077,18 @@ def run_backtest(
         """
         nonlocal peak_equity
         c_ms = int(times_ms[i])
-        sl_lvl = tp_lvl = trail_lvl = None
+        sl_lvl = tp_lvl = trail_lvl = be_lvl = None
         idle = not has_protective and rule_price is None  # nothing on this candle can exit
 
         def walk(bar_o: float, bar_h: float, bar_l: float, bar_c: float,
                  kind: int | None) -> tuple[float | None, str]:
             """Resolve one bar: the earlier of a protective exit and the exit-rule level."""
-            nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl
-            fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl = _eval_protective_bar(
+            nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl
+            fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl = _eval_protective_bar(
                 p, bar_o, bar_h, bar_l, bar_c,
                 atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
                 balance, peak_equity, entry_kind=kind,
+                be_trigger_pct=be_trigger_pct, be_offset_pct=be_offset_pct,
             )
             if rule_price is not None:
                 high_px, low_px = _post_entry_extremes(bar_o, bar_h, bar_l, bar_c, kind)
@@ -1052,6 +1105,8 @@ def run_backtest(
                 take_profit_levels[i] = tp_lvl
             if trail_lvl is not None:
                 stop_levels[i] = trail_lvl
+            if be_lvl is not None:
+                breakeven_levels[i] = be_lvl
 
         # Use finer sub-bars when available for real intrabar chronology & timestamps.
         span = sub_bar_span(i)
@@ -1408,4 +1463,5 @@ def run_backtest(
         stop_level=stop_levels,
         stop_loss_level=stop_loss_levels,
         take_profit_level=take_profit_levels,
+        breakeven_level=breakeven_levels,
     )

@@ -26,6 +26,7 @@ export const CHART = {
   stop: "#fb923c",
   stopLoss: "#f0525a",
   takeProfit: "#22c55e",
+  breakevenStop: "#38bdf8",
   rsi: ["#a78bfa", "#2dd4bf", "#facc15"],
   macd: "#60a5fa",
   signal: "#fbbf24",
