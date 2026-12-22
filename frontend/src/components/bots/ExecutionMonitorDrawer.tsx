@@ -67,9 +67,9 @@ function StatCard({
   const headlineColor = { up: "text-up", warn: "text-warn", down: "text-down", neutral: "text-fg" }[tone];
   return (
     <div className={cn("rounded-lg border px-2.5 py-2", ring)}>
-      <p className="text-[10px] uppercase tracking-wide text-faint">{title}</p>
-      <p className={cn("mt-0.5 text-[12px] font-semibold", headlineColor)}>{headline}</p>
-      {children && <div className="mt-1 space-y-0.5 text-[11px] tabular-nums text-muted">{children}</div>}
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{title}</p>
+      <p className={cn("mt-0.5 text-[13px] font-semibold", headlineColor)}>{headline}</p>
+      {children && <div className="mt-1 space-y-0.5 text-xs tabular-nums text-muted">{children}</div>}
     </div>
   );
 }
@@ -80,12 +80,12 @@ function AlertCard({ alert }: { alert: MonitorAlert }) {
     <li className={cn("rounded-lg border px-2.5 py-2", severity.ring)}>
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={severity.tone}>{severity.label}</Badge>
-        <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">{alert.title}</span>
+        <span className="min-w-0 flex-1 text-[13px] font-medium leading-5 text-fg">{alert.title}</span>
         {alert.timestamp && (
-          <span className="text-[10px] tabular-nums text-faint">{formatDateUTC(alert.timestamp, true)}</span>
+          <span className="text-[11px] tabular-nums text-faint">{formatDateUTC(alert.timestamp, true)}</span>
         )}
       </div>
-      <p className="mt-1 text-[11px] text-muted">{alert.detail}</p>
+      <p className="mt-1 text-xs leading-5 text-muted">{alert.detail}</p>
     </li>
   );
 }
@@ -129,7 +129,7 @@ export function ExecutionMonitorDrawer({
         <Button size="xs" variant={tab === "monitor" ? "primary" : "ghost"} onClick={() => onTabChange("monitor")}>
           Monitor
           {alertCount > 0 && (
-            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-down px-1 text-[10px] font-bold text-white">
+            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-down px-1 text-[11px] font-bold tabular-nums text-white">
               {alertCount}
             </span>
           )}
@@ -151,7 +151,7 @@ export function ExecutionMonitorDrawer({
         </div>
       ) : tab === "monitor" ? (
         !monitor ? (
-          <p className="py-3 text-xs text-faint">Execution monitor unavailable for this bot.</p>
+          <p className="py-3 text-xs text-muted">Execution monitor unavailable for this bot.</p>
         ) : (
           <div className="space-y-2.5">
             <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
@@ -255,9 +255,9 @@ export function ExecutionMonitorDrawer({
             {alertCount === 0 ? (
               <div className="flex items-start gap-2 rounded-lg border border-up/25 bg-up/[0.05] px-2.5 py-2">
                 <Icon name="check" size={14} className="mt-0.5 shrink-0 text-up" />
-                <p className="text-[12px] text-up">
+                <p className="text-[13px] leading-5 text-up">
                   Zero missing trades, zero missed candles, and full strategy parity verified
-                  <span className="ml-1 text-[11px] text-muted">
+                  <span className="ml-1 text-xs text-muted">
                     against a shadow backtest of the last {parity?.window_candles ?? 0} candles.
                   </span>
                 </p>
@@ -270,7 +270,7 @@ export function ExecutionMonitorDrawer({
               </ul>
             )}
 
-            {parity?.detail && <p className="text-[11px] text-faint">{parity.detail}</p>}
+            {parity?.detail && <p className="text-xs text-muted">{parity.detail}</p>}
 
             {missedTrades.length > 0 && (
               <div>
@@ -279,7 +279,7 @@ export function ExecutionMonitorDrawer({
                   Missed Trades ({missedTrades.length})
                 </h5>
                 <div className="overflow-x-auto rounded-lg border border-down/30">
-                  <table className="w-full min-w-[460px] text-[11px] tabular-nums">
+                  <table className="w-full min-w-[460px] text-xs tabular-nums">
                     <thead className="bg-down/[0.07] text-faint">
                       <tr>
                         <th className="px-2.5 py-1.5 text-left font-medium">Time (UTC)</th>
@@ -312,7 +312,7 @@ export function ExecutionMonitorDrawer({
         )
       ) : tab === "orders" ? (
         orders.length === 0 ? (
-          <p className="py-3 text-xs text-faint">No orders executed yet.</p>
+          <p className="py-3 text-xs text-muted">No orders executed yet.</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] text-xs tabular-nums">
@@ -359,7 +359,7 @@ export function ExecutionMonitorDrawer({
                     <td className="px-2.5 py-1.5 text-muted">{o.reason ?? "—"}</td>
                     <td className="px-2.5 py-1.5">
                       <Badge tone={o.status === "reconciled" ? "warn" : "neutral"}>{o.status}</Badge>
-                      {o.order_ref && <span className="ml-1 text-[10px] text-faint">#{o.order_ref}</span>}
+                      {o.order_ref && <span className="ml-1 text-[11px] text-faint">#{o.order_ref}</span>}
                     </td>
                   </tr>
                 ))}
@@ -381,7 +381,7 @@ export function ExecutionMonitorDrawer({
             className="mb-2"
           />
           {filteredEvents.length === 0 ? (
-            <p className="py-3 text-xs text-faint">
+            <p className="py-3 text-xs text-muted">
               {events.length === 0 ? "No events logged yet." : "No events match this filter."}
             </p>
           ) : (
@@ -398,7 +398,7 @@ export function ExecutionMonitorDrawer({
                         : "border-line/60 bg-canvas/40",
                   )}
                 >
-                  <span className="whitespace-nowrap text-[11px] tabular-nums text-faint">
+                  <span className="whitespace-nowrap text-xs tabular-nums text-faint">
                     {ev.created_at ? formatDateUTC(ev.created_at, true) : "—"}
                   </span>
                   <Badge

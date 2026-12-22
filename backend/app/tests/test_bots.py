@@ -2332,6 +2332,28 @@ def test_monitor_flags_a_stale_heartbeat_and_candle_lag(api, store, fake_price, 
     assert body["parity"]["expected_side"] is None and body["parity"]["in_sync"] is True
 
 
+def test_monitor_warns_about_a_running_bot_with_a_recent_execution_error(
+        api, store, fake_price, monitor_market):
+    """A rejected order must never leave a green "Synced" badge above a red error box."""
+    monitor_market["df"] = recent_candles([100.0] * 320, freq="8h")
+    fake_price["price"] = 100.0
+
+    bot_id = flagship_bot(api, name="rejected", auto_start=True)
+    store.update_bot(bot_id, {
+        "consecutive_errors": 1,
+        "last_error": "Opening the position was rejected",
+    })
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    assert body["status"] == "running"
+    assert body["health"] == "warning", body["alerts"]
+    alert = next(a for a in body["alerts"] if a["code"] == "execution_error")
+    assert alert["severity"] == "warning"
+    assert alert["title"] == "Recent execution error"
+    assert alert["detail"] == "Opening the position was rejected"
+    assert body["execution"]["consecutive_errors"] == 1
+
+
 def test_monitor_detects_position_drift_and_missed_trades(api, store, fake_price, monitor_market):
     """A bot that slept through its entry reports the drift *and* the order it never placed."""
     df = recent_candles(FLAGSHIP_BREAKOUT, freq="8h")

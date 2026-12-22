@@ -21,12 +21,38 @@ const REFRESH_MS = 15_000;
 type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
 type PanelKey = "deploy" | "wallets";
 
+/** `localStorage` wins: a remembered device must survive the tab that stored it. */
 function readStoredToken(): string {
   if (typeof window === "undefined") return "";
   try {
-    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
+    return (
+      window.localStorage.getItem(TOKEN_STORAGE_KEY) ??
+      window.sessionStorage.getItem(TOKEN_STORAGE_KEY) ??
+      ""
+    );
   } catch {
     return "";
+  }
+}
+
+/** Exactly one store holds the token, so "remember" is never silently half-on. */
+function writeStoredToken(value: string, remember: boolean) {
+  try {
+    const keep = remember ? window.localStorage : window.sessionStorage;
+    const drop = remember ? window.sessionStorage : window.localStorage;
+    keep.setItem(TOKEN_STORAGE_KEY, value);
+    drop.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors (private mode, quota, disabled storage)
+  }
+}
+
+function clearStoredToken() {
+  try {
+    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
   }
 }
 
@@ -63,15 +89,26 @@ function SummaryCard({
   }[tone];
   return (
     <div className={cn("rounded-xl border px-3.5 py-3", ring)}>
-      <p className="text-[11px] uppercase tracking-wide text-faint">{title}</p>
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{title}</p>
       <div className="mt-1.5">{children}</div>
     </div>
+  );
+}
+
+/** Green once any live wallet is connected, amber while none are — never colour alone. */
+function WalletDot({ connected }: { connected: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", connected ? "bg-up" : "bg-warn")}
+    />
   );
 }
 
 export function BotsPage({ initialStrategyId }: { initialStrategyId: string | null }) {
   const [token, setToken] = useState<string>(() => readStoredToken());
   const [tokenDraft, setTokenDraft] = useState<string>("");
+  const [rememberDevice, setRememberDevice] = useState(true);
   const [status, setStatus] = useState<BotStatusProbe | null>(null);
   const [wallets, setWallets] = useState<WalletsResponse | null>(null);
   const [bots, setBots] = useState<BotRecord[]>([]);
@@ -173,11 +210,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
         setAuthError("Token did not match BOT_API_SECRET on the server.");
         return;
       }
-      try {
-        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, cleaned);
-      } catch {
-        // ignore storage errors
-      }
+      writeStoredToken(cleaned, rememberDevice);
       setToken(cleaned);
       setTokenDraft("");
     } catch (err) {
@@ -186,11 +219,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   };
 
   const lock = () => {
-    try {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+    clearStoredToken();
     setToken("");
     setBots([]);
     setWallets(null);
@@ -287,6 +316,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
 
   const mainnetReady = Boolean(wallets?.mainnet.configured && canUseLive);
   const testnetReady = Boolean(wallets?.testnet.configured && canUseLive);
+  const anyWalletConnected = Boolean(wallets?.mainnet.configured || wallets?.testnet.configured);
   const monitorTone = portfolio.needAttention > 0 || portfolio.missedTrades > 0 ? "down" : "up";
   // A bot can be flagged purely by missed trades, so floor the count at 1 rather than letting the
   // missed-trade total stand in for a bot count.
@@ -305,12 +335,24 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
         <div className="flex flex-wrap items-center gap-2">
           {status && (
             <>
-              <Badge tone={status.runner_alive ? "up" : "warn"}>
-                Runner: {status.runner_alive ? "Active" : "Paused"}
-              </Badge>
-              <Badge tone="neutral">Store: {status.storage_backend}</Badge>
+              <span
+                title={`Background poll loop · store: ${status.storage_backend}`}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium",
+                  status.runner_alive ? "border-up/25 bg-up/[0.07] text-up" : "border-warn/30 bg-warn/[0.07] text-warn",
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full motion-reduce:animate-none",
+                    status.runner_alive ? "animate-pulse bg-up" : "bg-warn",
+                  )}
+                />
+                {status.runner_alive ? "Runner Active" : "Paused"}
+              </span>
               {status.authenticated && (
-                <Button size="xs" variant="ghost" icon="lock" onClick={lock}>
+                <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
                   Lock
                 </Button>
               )}
@@ -380,31 +422,47 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
             Unlock bot controls
           </div>
           <p className="mt-1 text-xs text-muted">
-            Enter your server&apos;s <code className="rounded bg-raised px-1 py-0.5">BOT_API_SECRET</code>. Stored only
-            for this browser tab session.
+            Enter your server&apos;s <code className="rounded bg-raised px-1 py-0.5">BOT_API_SECRET</code>.{" "}
+            {rememberDevice
+              ? "Kept on this device until you click Lock."
+              : "Kept only for this browser tab session."}
           </p>
-          <form onSubmit={unlock} className="mt-3 flex gap-2">
-            <TextInput
-              type="password"
-              value={tokenDraft}
-              onChange={(e) => setTokenDraft(e.target.value)}
-              placeholder="Paste BOT_API_SECRET…"
-              autoComplete="off"
-              className="flex-1"
-            />
-            <Button type="submit" size="sm" variant="primary" icon="lock">
-              Unlock
-            </Button>
+          <form onSubmit={unlock} className="mt-3 space-y-2.5">
+            <div className="flex gap-2">
+              <TextInput
+                type="password"
+                name="bot-api-secret"
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="Paste BOT_API_SECRET…"
+                autoComplete="current-password"
+                aria-label="Bot API secret"
+                spellCheck={false}
+                className="flex-1"
+              />
+              <Button type="submit" size="sm" variant="primary" icon="lock">
+                Unlock
+              </Button>
+            </div>
+            <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted">
+              <input
+                type="checkbox"
+                checked={rememberDevice}
+                onChange={(e) => setRememberDevice(e.target.checked)}
+                className="h-3.5 w-3.5 cursor-pointer accent-brand"
+              />
+              Remember on this device
+            </label>
           </form>
           {authError && <p className="mt-2 text-xs text-down">{authError}</p>}
         </Card>
       ) : (
         <div className="space-y-6">
           {bots.length > 0 && (
-            <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
-              <SummaryCard title="Portfolio Equity · Total P&L">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <SummaryCard title="Portfolio Equity &amp; P&L">
                 <p className="text-xl font-semibold tabular-nums text-fg">{formatUsd(portfolio.equity)}</p>
-                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
                   <span
                     className={cn(
                       "font-semibold",
@@ -417,7 +475,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                     {formatPct(portfolio.roi, { digits: 2 })}
                   </Badge>
                   {portfolio.unrealized !== 0 && (
-                    <span className="text-faint">
+                    <span className="text-muted">
                       incl.{" "}
                       <span className={portfolio.unrealized > 0 ? "text-up" : "text-down"}>
                         {formatSignedUsd(portfolio.unrealized)}
@@ -428,7 +486,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 </div>
               </SummaryCard>
 
-              <SummaryCard title="BTC Mark · Active Exposure">
+              <SummaryCard title="BTC Mark &amp; Active Exposure">
                 <p className="text-xl font-semibold tabular-nums text-fg">
                   {portfolio.btcPrice ? `$${formatPrice(portfolio.btcPrice)}` : "—"}
                 </p>
@@ -454,7 +512,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                     `${attentionCount} Bot${attentionCount === 1 ? "" : "s"} Need Attention`
                   )}
                 </p>
-                <p className="mt-1 text-[11px] tabular-nums text-muted">
+                <p className="mt-1 text-xs tabular-nums text-muted">
                   {portfolio.missedTrades === 0 ? "0 missed trades" : `${portfolio.missedTrades} missed trades`}
                   <span className="text-faint">
                     {" "}
@@ -462,39 +520,45 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                   </span>
                 </p>
               </SummaryCard>
+            </div>
+          )}
 
-              <SummaryCard title="Network Filter · Deploy">
-                <Segmented
-                  label="Filter bots by network"
-                  value={networkFilter}
-                  onChange={setNetworkFilter}
-                  options={[
-                    { value: "all", label: `All (${counts.all})` },
-                    { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
-                    { value: "testnet", label: `Testnet (${counts.testnet})` },
-                    { value: "paper", label: `Paper (${counts.paper})` },
-                  ]}
-                  className="flex-wrap"
-                />
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant={openPanel === "deploy" ? "primary" : "secondary"}
-                    icon="plus"
-                    onClick={() => setOpenPanel(openPanel === "deploy" ? null : "deploy")}
-                  >
-                    Deploy Bot
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant={openPanel === "wallets" ? "primary" : "ghost"}
-                    icon="shield"
-                    onClick={() => setOpenPanel(openPanel === "wallets" ? null : "wallets")}
-                  >
-                    API Wallets
-                  </Button>
-                </div>
-              </SummaryCard>
+          {bots.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Segmented
+                label="Filter bots by network"
+                value={networkFilter}
+                onChange={setNetworkFilter}
+                options={[
+                  { value: "all", label: `All (${counts.all})` },
+                  { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
+                  { value: "testnet", label: `Testnet (${counts.testnet})` },
+                  { value: "paper", label: `Paper (${counts.paper})` },
+                ]}
+                className="flex-wrap"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant={openPanel === "deploy" ? "primary" : "secondary"}
+                  icon="plus"
+                  aria-expanded={openPanel === "deploy"}
+                  onClick={() => setOpenPanel(openPanel === "deploy" ? null : "deploy")}
+                >
+                  Deploy Bot
+                </Button>
+                <Button
+                  size="sm"
+                  variant={openPanel === "wallets" ? "primary" : "secondary"}
+                  icon="shield"
+                  aria-expanded={openPanel === "wallets"}
+                  onClick={() => setOpenPanel(openPanel === "wallets" ? null : "wallets")}
+                  title={anyWalletConnected ? "A live Hyperliquid wallet is connected" : "No live wallet connected yet"}
+                >
+                  API Wallets
+                  <WalletDot connected={anyWalletConnected} />
+                </Button>
+              </div>
             </div>
           )}
 

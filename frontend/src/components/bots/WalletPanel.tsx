@@ -117,7 +117,7 @@ export function WalletPanel({
             )}
           </div>
           {isConfigured && (
-            <p className="mt-1 truncate text-[11px] text-muted tabular-nums">
+            <p className="mt-1 text-xs tabular-nums text-muted">
               Account {st?.account_address_masked ?? "—"} · Agent {st?.agent_address_masked ?? "—"}
             </p>
           )}
@@ -182,15 +182,15 @@ export function WalletPanel({
             </div>
             <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 tabular-nums">
               <div>
-                <p className="text-[11px] text-faint">Account value</p>
+                <p className="text-xs text-muted">Account value</p>
                 <p className="font-medium text-fg">{formatUsd(snapshot.account_value_usd)}</p>
               </div>
               <div>
-                <p className="text-[11px] text-faint">Withdrawable</p>
+                <p className="text-xs text-muted">Withdrawable</p>
                 <p className="font-medium text-fg">{formatUsd(snapshot.withdrawable_usd)}</p>
               </div>
               <div>
-                <p className="text-[11px] text-faint">Open BTC position</p>
+                <p className="text-xs text-muted">Open BTC position</p>
                 <p className="font-medium text-fg">
                   {snapshot.position
                     ? `${snapshot.position.side.toUpperCase()} ${snapshot.position.size_btc} BTC`
@@ -198,7 +198,7 @@ export function WalletPanel({
                 </p>
               </div>
               <div>
-                <p className="text-[11px] text-faint">Unrealized P&amp;L</p>
+                <p className="text-xs text-muted">Unrealized P&amp;L</p>
                 <p
                   className={cn(
                     "font-medium",
@@ -230,7 +230,7 @@ export function WalletPanel({
             ) : (
               <form onSubmit={save} className="space-y-3">
                 <p className="text-xs leading-5 text-muted">
-                  Create a trade-only API Agent wallet in Hyperliquid (
+                  Open your Hyperliquid API page (
                   <a
                     href="https://app.hyperliquid.xyz/API"
                     target="_blank"
@@ -251,6 +251,32 @@ export function WalletPanel({
                   ). Keys are encrypted at rest with Fernet and never returned to the browser.
                 </p>
 
+                {/* Two different 0x values, one popup: the single thing beginners get wrong here. */}
+                <ol className="space-y-2 rounded-lg border border-brand/25 bg-brand/[0.05] px-3.5 py-3">
+                  <li className="flex gap-2.5">
+                    <span className="mt-px inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-brand/40 bg-brand/15 text-[11px] font-semibold text-brand-soft">
+                      1
+                    </span>
+                    <p className="text-xs leading-5 text-muted">
+                      <strong className="font-semibold text-fg">Main Account Address</strong> — your public{" "}
+                      <code className="rounded bg-raised px-1 py-0.5 text-[11px] text-fg">0x…</code> wallet address,
+                      shown in the <strong className="font-medium text-fg">top-right corner</strong> of Hyperliquid.
+                      This is the account that holds your USDC. It is <em>not</em> the agent address.
+                    </p>
+                  </li>
+                  <li className="flex gap-2.5">
+                    <span className="mt-px inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-brand/40 bg-brand/15 text-[11px] font-semibold text-brand-soft">
+                      2
+                    </span>
+                    <p className="text-xs leading-5 text-muted">
+                      <strong className="font-semibold text-fg">API Agent Private Key</strong> — click{" "}
+                      <strong className="font-medium text-fg">Generate → Authorize API Wallet</strong> on Hyperliquid
+                      and paste the 64-character private key shown once in the popup. It is trade-only and{" "}
+                      <strong className="font-medium text-fg">cannot withdraw</strong> your funds.
+                    </p>
+                  </li>
+                </ol>
+
                 <div className="max-w-xs">
                   <Segmented
                     label="Target Hyperliquid network"
@@ -264,16 +290,22 @@ export function WalletPanel({
                 </div>
 
                 <div className="grid gap-3 md:grid-cols-2">
-                  <Field label="Main Hyperliquid account address" hint="Public 0x address that holds your USDC margin">
+                  <Field
+                    label="1 · Main Account Address"
+                    hint="The public 0x address in Hyperliquid's top-right corner — holds your USDC"
+                  >
                     <TextInput
                       value={accountAddress}
                       onChange={(e) => setAccountAddress(e.target.value)}
-                      placeholder="0x…"
+                      placeholder="0x… (your main wallet, 42 characters)"
                       autoComplete="off"
                       spellCheck={false}
                     />
                   </Field>
-                  <Field label="API Agent private key" hint="Trade-only key generated in Hyperliquid API settings">
+                  <Field
+                    label="2 · API Agent Private Key"
+                    hint="The 64-character key from the Authorize API Wallet popup — trade-only, cannot withdraw"
+                  >
                     <TextInput
                       type="password"
                       value={privateKey}

@@ -5,23 +5,141 @@ import { Field, Select, TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, CardHeader } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
-import { Segmented, Switch } from "@/components/ui/segmented";
+import { Switch } from "@/components/ui/segmented";
 import { botApi } from "@/lib/api";
 import type { BotMode, BotRecord, WalletsResponse } from "@/lib/bot-types";
-import { errorMessage, timeframeLabel } from "@/lib/format";
+import { cn, errorMessage, formatNumber, formatUsd, timeframeLabel } from "@/lib/format";
 import { describeCovers, describeExits, describeRules, directionBadge, directionOf, leverageOf, riskBadges } from "@/lib/rules";
 import { TEMPLATES } from "@/lib/templates";
 import { MAX_LEVERAGE, type Strategy, type StrategyConfig } from "@/lib/types";
 
-const MODE_OPTIONS = [
-  { value: "paper" as const, label: "Paper (Simulated)" },
-  { value: "testnet" as const, label: "HL Testnet" },
-  { value: "mainnet" as const, label: "HL Mainnet" },
+/** The two presets we actually stand behind, with the record that earns them the top slot. */
+const FLAGSHIP_PRESETS: { key: string; tagline: string }[] = [
+  { key: "ema-8h-drawdown-regime-ls", tagline: "Recommended Flagship · 63% WR · 9/9 yrs" },
+  { key: "ema-4h-regime-ls", tagline: "Low-Loss 4H · 66% WR · 9/9 yrs" },
+];
+
+const CAPITAL_PRESETS = [20, 100, 500, 1000];
+
+const MODE_OPTIONS: { value: BotMode; label: string }[] = [
+  { value: "paper", label: "Paper (Simulated)" },
+  { value: "testnet", label: "HL Testnet" },
+  { value: "mainnet", label: "HL Mainnet" },
 ];
 
 type SourceChoice =
   | { kind: "saved"; id: string; name: string; config: StrategyConfig }
   | { kind: "template"; key: string; name: string; config: StrategyConfig };
+
+/** One numbered section of the builder, so the whole form reads as three decisions. */
+function Step({
+  index,
+  title,
+  hint,
+  children,
+}: {
+  index: number;
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="space-y-2.5">
+      <div className="flex items-baseline gap-2">
+        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-brand/40 bg-brand/15 text-[11px] font-semibold text-brand-soft">
+          {index}
+        </span>
+        <h3 className="text-[13px] font-semibold text-fg">{title}</h3>
+        {hint && <span className="text-xs text-muted">{hint}</span>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** Collapsed by default, with a one-line preview of what it hides. */
+function Disclosure({
+  open,
+  onToggle,
+  label,
+  summary,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  label: string;
+  summary?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-lg border border-line bg-canvas/50">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-3.5 py-2.5 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none"
+      >
+        <Icon
+          name="chevronRight"
+          size={13}
+          className={cn(
+            "shrink-0 text-muted transition-transform motion-reduce:transition-none",
+            open && "rotate-90",
+          )}
+        />
+        <span className="shrink-0 text-xs font-medium text-fg">{label}</span>
+        {!open && summary && <span className="ml-auto min-w-0 truncate text-xs text-muted">{summary}</span>}
+      </button>
+      {open && <div className="border-t border-line px-3.5 py-3">{children}</div>}
+    </div>
+  );
+}
+
+/** A selectable strategy: everything needed to choose sits on the face of the card. */
+function StrategyCard({
+  selected,
+  name,
+  tagline,
+  config,
+  onSelect,
+}: {
+  selected: boolean;
+  name: string;
+  tagline: string;
+  config: StrategyConfig;
+  onSelect: () => void;
+}) {
+  const side = directionBadge(config);
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      onClick={onSelect}
+      className={cn(
+        "flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+        selected
+          ? "border-brand/55 bg-brand/[0.08] shadow-sm shadow-black/20"
+          : "border-line bg-canvas/50 hover:border-line-strong hover:bg-hover",
+      )}
+    >
+      <div className="flex items-start gap-2">
+        <Icon
+          name={selected ? "check" : "chart"}
+          size={13}
+          className={cn("mt-0.5 shrink-0", selected ? "text-brand-soft" : "text-faint")}
+        />
+        <span className="min-w-0 flex-1 text-[13px] font-medium leading-5 text-fg">{name}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge>{timeframeLabel(config.timeframe)}</Badge>
+        {side ? <Badge tone="short">{side}</Badge> : <Badge tone="buy">Long only</Badge>}
+        <Badge tone="brand">{formatNumber(leverageOf(config))}× isolated</Badge>
+      </div>
+      <p className={cn("text-xs", selected ? "text-brand-soft" : "text-muted")}>{tagline}</p>
+    </button>
+  );
+}
 
 export function CreateBotPanel({
   token,
@@ -38,13 +156,23 @@ export function CreateBotPanel({
   canUseLive: boolean;
   onCreated: (bot: BotRecord) => void;
 }) {
+  // Newest first, so the two strategies that get their own card are the two just worked on.
+  const recentSaved = useMemo(
+    () =>
+      [...strategies]
+        .sort((a, b) => Date.parse(b.created_at ?? "") - Date.parse(a.created_at ?? "") || 0)
+        .slice(0, 2),
+    [strategies],
+  );
+
   const defaultSourceValue = useMemo(() => {
     if (initialStrategyId && strategies.some((s) => s.id === initialStrategyId)) {
       return `saved:${initialStrategyId}`;
     }
-    if (strategies.length > 0) return `saved:${strategies[0].id}`;
-    return `template:${TEMPLATES.find((t) => t.key === "ema-8h-drawdown-regime-ls")?.key ?? TEMPLATES[0].key}`;
-  }, [initialStrategyId, strategies]);
+    const newest = recentSaved[0] ?? strategies[0];
+    if (newest) return `saved:${newest.id}`;
+    return `template:${TEMPLATES.find((t) => t.key === FLAGSHIP_PRESETS[0].key)?.key ?? TEMPLATES[0].key}`;
+  }, [initialStrategyId, strategies, recentSaved]);
 
   const [manualSource, setManualSource] = useState<string | null>(null);
   const sourceValue = manualSource ?? defaultSourceValue;
@@ -76,6 +204,8 @@ export function CreateBotPanel({
   const [confirmMainnet, setConfirmMainnet] = useState(false);
   const [submitting, setSubmitting] = useState<"start" | "stopped" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const name = nameOverride ?? (selected ? `${selected.name} Bot` : "");
   const leverage = leverageOverride ?? (selected ? leverageOf(selected.config) : 1);
@@ -104,6 +234,14 @@ export function CreateBotPanel({
   const missingWallet =
     (mode === "testnet" && !wallets?.testnet.configured) || (mode === "mainnet" && !wallets?.mainnet.configured);
   const liveBlocked = mode !== "paper" && !canUseLive;
+
+  const pickSource = (value: string) => {
+    setManualSource(value);
+    setNameOverride(null);
+    setLeverageOverride(null);
+    setMaxPositionOverride(null);
+    setDailyLossOverride(null);
+  };
 
   const submit = async (autoStart: boolean) => {
     if (!selected) return;
@@ -144,8 +282,74 @@ export function CreateBotPanel({
   };
 
   const dir = cfg ? directionOf(cfg) : "long";
-  const sideBadge = cfg ? directionBadge(cfg) : null;
   const risks = cfg ? riskBadges(cfg) : [];
+
+  // -- Step 1: the handful of choices worth a card, and the long tail behind a <select> ------
+  const cards = useMemo(() => {
+    const out: { value: string; name: string; tagline: string; config: StrategyConfig }[] = [];
+    for (const strategy of recentSaved) {
+      out.push({
+        value: `saved:${strategy.id}`,
+        name: strategy.name,
+        tagline: "Your saved strategy",
+        config: strategy.config,
+      });
+    }
+    for (const preset of FLAGSHIP_PRESETS) {
+      const template = TEMPLATES.find((t) => t.key === preset.key);
+      if (template) {
+        out.push({
+          value: `template:${template.key}`,
+          name: template.name,
+          tagline: preset.tagline,
+          config: template.config,
+        });
+      }
+    }
+    return out;
+  }, [recentSaved]);
+
+  const cardValues = useMemo(() => new Set(cards.map((c) => c.value)), [cards]);
+  const otherStrategies = strategies.filter((s) => !cardValues.has(`saved:${s.id}`));
+  const otherTemplates = TEMPLATES.filter((t) => !cardValues.has(`template:${t.key}`));
+  const selectValue = cardValues.has(sourceValue) ? "" : sourceValue;
+
+  // -- Step 2: the sizing maths, spelled out in the words a beginner would use ---------------
+  const notionalUsd = Math.min(Math.round(capitalUsd * leverage), maxPositionUsd);
+  const capBinds = maxPositionUsd < Math.round(capitalUsd * leverage);
+  const stopLine = [
+    cfg?.stop_loss_pct ? `Emergency SL ${formatNumber(cfg.stop_loss_pct)}%` : null,
+    cfg?.breakeven_trigger_pct
+      ? `Profit-Lock +${formatNumber(cfg.breakeven_trigger_pct)}% → +${formatNumber(cfg.breakeven_offset_pct ?? 0)}%`
+      : null,
+    cfg?.take_profit_pct ? `Take Profit ${formatNumber(cfg.take_profit_pct)}%` : null,
+  ].filter(Boolean);
+
+  const walletReady = (target: BotMode) =>
+    target === "paper"
+      ? true
+      : target === "testnet"
+        ? Boolean(wallets?.testnet.configured)
+        : Boolean(wallets?.mainnet.configured);
+
+  const venueHint = (target: BotMode) =>
+    target === "paper" ? "No wallet needed" : walletReady(target) ? "Wallet ready ✓" : "Connect wallet";
+
+  const advancedSummary = [
+    name.trim() || "Unnamed bot",
+    `${formatNumber(leverage)}× leverage`,
+    `${formatUsd(maxPositionUsd, 0)} cap`,
+    `${formatNumber(slippagePct)}% slippage`,
+    dailyLossEnabled ? `Daily −${formatNumber(dailyLossPct)}%` : "No daily cap",
+    syncNativeSlTp ? "Native SL on" : "Native SL off",
+  ].join(" · ");
+
+  const startLabel =
+    mode === "mainnet"
+      ? "Create & Start on Mainnet"
+      : mode === "testnet"
+        ? "Create & Start on Testnet"
+        : "Create & Start Paper Bot";
 
   return (
     <Card>
@@ -153,253 +357,348 @@ export function CreateBotPanel({
         title={
           <span className="inline-flex items-center gap-2">
             <Icon name="bolt" size={15} className="text-brand-soft" />
-            One-click trading bot builder
+            Guided trading bot builder
           </span>
         }
-        meta="Pick a saved strategy, choose Paper / Testnet / Mainnet, and launch"
+        meta="Three steps: pick a strategy, choose a venue and size, then launch"
       />
 
-      <div className="space-y-4 p-4">
-        <div className="grid gap-3 md:grid-cols-2">
-          <Field label="Strategy source" hint="Saved strategies come straight from your dashboard">
-            <Select
-              value={sourceValue}
-              onChange={(e) => {
-                setManualSource(e.target.value);
-                setNameOverride(null);
-                setLeverageOverride(null);
-                setMaxPositionOverride(null);
-                setDailyLossOverride(null);
-              }}
+      <div className="space-y-5 p-4">
+        <Step index={1} title="Choose Strategy">
+          <div role="radiogroup" aria-label="Strategy" className="grid gap-2.5 sm:grid-cols-2">
+            {cards.map((card) => (
+              <StrategyCard
+                key={card.value}
+                selected={sourceValue === card.value}
+                name={card.name}
+                tagline={card.tagline}
+                config={card.config}
+                onSelect={() => pickSource(card.value)}
+              />
+            ))}
+          </div>
+
+          {(otherStrategies.length > 0 || otherTemplates.length > 0) && (
+            <Field label="Or choose another saved strategy / preset">
+              <Select size="sm" value={selectValue} onChange={(e) => pickSource(e.target.value)}>
+                <option value="" disabled>
+                  Browse all strategies &amp; presets…
+                </option>
+                {otherStrategies.length > 0 && (
+                  <optgroup label="Saved strategies">
+                    {otherStrategies.map((s) => (
+                      <option key={s.id} value={`saved:${s.id}`}>
+                        {s.name} ({timeframeLabel(s.config.timeframe)})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {otherTemplates.length > 0 && (
+                  <optgroup label="Verified presets">
+                    {otherTemplates.map((t) => (
+                      <option key={t.key} value={`template:${t.key}`}>
+                        {t.name} ({timeframeLabel(t.config.timeframe)})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </Select>
+            </Field>
+          )}
+
+          {cfg && (
+            <Disclosure
+              open={rulesOpen}
+              onToggle={() => setRulesOpen((v) => !v)}
+              label="View strategy rules & stops"
+              summary={risks.length > 0 ? risks.join(" · ") : timeframeLabel(cfg.timeframe)}
             >
-              {strategies.length > 0 && (
-                <optgroup label="Saved strategies">
-                  {strategies.map((s) => (
-                    <option key={s.id} value={`saved:${s.id}`}>
-                      {s.name} ({timeframeLabel(s.config.timeframe)})
-                    </option>
+              <dl className="space-y-2 text-xs">
+                {dir !== "short" && (
+                  <div className="flex gap-2.5">
+                    <dt className="w-12 shrink-0 font-medium text-buy">Long</dt>
+                    <dd className="min-w-0 leading-5 text-muted">
+                      {describeRules(cfg.buy_rules, cfg.buy_logic)} → {describeExits(cfg) || "Opposite signal"}
+                      {cfg.filters.length > 0 ? ` · Filter: ${describeRules(cfg.filters)}` : ""}
+                    </dd>
+                  </div>
+                )}
+                {dir !== "long" && (
+                  <div className="flex gap-2.5">
+                    <dt className="w-12 shrink-0 font-medium text-short">Short</dt>
+                    <dd className="min-w-0 leading-5 text-muted">
+                      {describeRules(cfg.short_rules ?? [], cfg.short_logic)} →{" "}
+                      {describeCovers(cfg) || "Opposite signal"}
+                      {(cfg.short_filters ?? []).length > 0
+                        ? ` · Filter: ${describeRules(cfg.short_filters ?? [])}`
+                        : ""}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+              {risks.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
+                  {risks.map((label) => (
+                    <Badge key={label} tone="brand">
+                      {label}
+                    </Badge>
                   ))}
-                </optgroup>
-              )}
-              <optgroup label="Verified presets">
-                {TEMPLATES.map((t) => (
-                  <option key={t.key} value={`template:${t.key}`}>
-                    {t.name} ({timeframeLabel(t.config.timeframe)})
-                  </option>
-                ))}
-              </optgroup>
-            </Select>
-          </Field>
-
-          <Field label="Bot name">
-            <TextInput
-              value={name}
-              onChange={(e) => setNameOverride(e.target.value)}
-              placeholder="e.g. BTC EMA Regime Bot"
-            />
-          </Field>
-        </div>
-
-        {cfg && (
-          <div className="rounded-lg border border-line bg-canvas/50 px-3.5 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge>{timeframeLabel(cfg.timeframe)}</Badge>
-              {sideBadge ? <Badge tone="short">{sideBadge}</Badge> : <Badge tone="buy">Long only</Badge>}
-              {risks.map((label) => (
-                <Badge key={label} tone="brand">
-                  {label}
-                </Badge>
-              ))}
-            </div>
-            <dl className="mt-2 space-y-1 text-[11px]">
-              {dir !== "short" && (
-                <div className="flex gap-2">
-                  <dt className="w-12 shrink-0 text-buy">Long</dt>
-                  <dd className="min-w-0 truncate text-muted">
-                    {describeRules(cfg.buy_rules, cfg.buy_logic)} → {describeExits(cfg) || "Opposite signal"}
-                    {cfg.filters.length > 0 ? ` · Filter: ${describeRules(cfg.filters)}` : ""}
-                  </dd>
                 </div>
               )}
-              {dir !== "long" && (
-                <div className="flex gap-2">
-                  <dt className="w-12 shrink-0 text-short">Short</dt>
-                  <dd className="min-w-0 truncate text-muted">
-                    {describeRules(cfg.short_rules ?? [], cfg.short_logic)} →{" "}
-                    {describeCovers(cfg) || "Opposite signal"}
-                    {(cfg.short_filters ?? []).length > 0
-                      ? ` · Filter: ${describeRules(cfg.short_filters ?? [])}`
-                      : ""}
-                  </dd>
-                </div>
-              )}
-            </dl>
+            </Disclosure>
+          )}
+        </Step>
+
+        <Step index={2} title="Venue & Capital">
+          <div role="radiogroup" aria-label="Execution venue" className="grid gap-2 sm:grid-cols-3">
+            {MODE_OPTIONS.map((option) => {
+              const active = mode === option.value;
+              const ready = walletReady(option.value);
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => {
+                    setMode(option.value);
+                    setConfirmMainnet(false);
+                    setError(null);
+                  }}
+                  className={cn(
+                    "cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+                    active
+                      ? option.value === "mainnet"
+                        ? "border-warn/55 bg-warn/[0.09]"
+                        : "border-brand/55 bg-brand/[0.08]"
+                      : "border-line bg-canvas/50 hover:border-line-strong hover:bg-hover",
+                  )}
+                >
+                  <span className="block text-[13px] font-medium text-fg">{option.label}</span>
+                  <span className={cn("mt-0.5 block text-xs", ready ? "text-up" : "text-warn")}>
+                    {venueHint(option.value)}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-        )}
 
-        <Field label="Execution venue">
-          <Segmented
-            label="Execution venue"
-            value={mode}
-            onChange={(m) => {
-              setMode(m);
-              setConfirmMainnet(false);
-              setError(null);
-            }}
-            options={MODE_OPTIONS}
-          />
-        </Field>
-
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <Field label="Capital (USD)" hint="Isolated margin per position">
-            <NumberInput
-              value={capitalUsd}
-              onChange={(v) => setCapitalUsd(v ?? 100)}
-              min={10}
-              step={100}
-              prefix="$"
-            />
-          </Field>
-
-          <Field label="Isolated leverage" hint={`1× to ${MAX_LEVERAGE}× (isolated only)`}>
-            <NumberInput
-              value={leverage}
-              onChange={(v) => setLeverageOverride(Math.min(MAX_LEVERAGE, Math.max(1, v ?? 1)))}
-              min={1}
-              max={MAX_LEVERAGE}
-              step={0.5}
-              suffix="×"
-            />
-          </Field>
-
-          <Field label="Max position cap" hint="Hard notional ceiling">
-            <NumberInput
-              value={maxPositionUsd}
-              onChange={(v) => setMaxPositionOverride(v ?? 100)}
-              min={10}
-              step={100}
-              prefix="$"
-            />
-          </Field>
-
-          <Field label="IOC slippage" hint="Max market-order slippage">
-            <NumberInput
-              value={slippagePct}
-              onChange={(v) => setSlippagePct(v ?? 0.5)}
-              min={0.05}
-              max={10}
-              step={0.1}
-              suffix="%"
-            />
-          </Field>
-        </div>
-
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          <div className="rounded-lg border border-line bg-canvas/50 p-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <p className="text-xs font-medium text-fg">Daily loss circuit breaker</p>
-                <p className="text-[11px] text-faint">Auto-close &amp; pause if daily loss hits cap</p>
-              </div>
-              <Switch label="Daily loss circuit breaker" checked={dailyLossEnabled} onChange={setDailyLossEnabled} />
-            </div>
-            {dailyLossEnabled && (
-              <div className="mt-2 max-w-[140px]">
+          <div className="grid gap-2.5 md:grid-cols-2">
+            <div>
+              <Field label="Capital (Margin USD)" hint="Isolated margin committed per position">
                 <NumberInput
-                  value={dailyLossPct}
-                  onChange={(v) => setDailyLossOverride(v ?? defaultDailyLossPct)}
-                  min={0.5}
-                  max={100}
-                  step={0.5}
-                  suffix="%"
+                  value={capitalUsd}
+                  onChange={(v) => setCapitalUsd(v ?? 100)}
+                  min={10}
+                  step={100}
+                  prefix="$"
                 />
+              </Field>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {CAPITAL_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    aria-pressed={capitalUsd === preset}
+                    onClick={() => setCapitalUsd(preset)}
+                    className={cn(
+                      "inline-flex h-7 cursor-pointer items-center rounded-md border px-2.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+                      capitalUsd === preset
+                        ? "border-brand/50 bg-brand/15 text-brand-soft"
+                        : "border-line bg-raised text-muted hover:border-line-strong hover:text-fg",
+                    )}
+                  >
+                    {formatUsd(preset, 0)}
+                  </button>
+                ))}
               </div>
-            )}
-          </div>
+            </div>
 
-          <div className="rounded-lg border border-line bg-canvas/50 p-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <p className="text-xs font-medium text-fg">Exchange-native SL / TP</p>
-                <p className="text-[11px] text-faint">
-                  Place reduce-only trigger orders on Hyperliquid so stops fire even if server restarts
+            <div className="rounded-lg border border-line bg-canvas/50 px-3.5 py-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted">Order Sizing Summary</p>
+              <p className="mt-1.5 text-[13px] leading-5 text-fg">
+                <strong className="font-semibold tabular-nums">{formatUsd(capitalUsd, 0)} margin</strong> ×{" "}
+                <strong className="font-semibold tabular-nums">{formatNumber(leverage)}× isolated</strong> ={" "}
+                <strong className="font-semibold tabular-nums text-brand-soft">{formatUsd(notionalUsd, 0)}</strong> max
+                BTC position
+              </p>
+              {capBinds && (
+                <p className="mt-1 text-xs text-warn">
+                  Capped by the {formatUsd(maxPositionUsd, 0)} max position ceiling set in advanced settings.
                 </p>
-              </div>
-              <Switch label="Exchange-native SL / TP" checked={syncNativeSlTp} onChange={setSyncNativeSlTp} />
+              )}
+              <p className="mt-1.5 text-xs leading-5 text-muted">
+                {stopLine.length > 0 ? stopLine.join(" · ") : "No protective stops — exits run on candle closes"}
+              </p>
             </div>
           </div>
-        </div>
+        </Step>
 
-        {tightStopConflict && (
-          <Alert tone="warn" title="Daily loss cap is tighter than one stop loss">
-            At {leverage}× leverage this strategy&apos;s {cfg?.stop_loss_pct}% stop loss costs{" "}
-            <strong>{stopLossMarginPct}% of margin</strong>, so a {dailyLossPct}% daily loss limit closes the position
-            and pauses the bot before the stop ever triggers. Raise the cap above {stopLossMarginPct}% to let the
-            strategy manage its own risk.
-          </Alert>
-        )}
-
-        {wideStopTooTight && (
-          <Alert tone="warn" title="Daily loss cap may interrupt normal trend swings">
-            At {leverage}× leverage with a wide {cfg?.stop_loss_pct}% emergency stop, a {dailyLossPct}% daily cap can
-            pause the bot during routine BTC intraday moves before its candle-close exits get to run. Leave the cap at{" "}
-            <strong>20–25%</strong> so only a genuinely abnormal day halts trading.
-          </Alert>
-        )}
-
-        {liveBlocked && (
-          <Alert tone="warn" title="Live trading is locked">
-            Set <code className="rounded bg-raised px-1 py-0.5 text-xs">BOT_API_SECRET</code> on the backend and unlock
-            this session to deploy Testnet or Mainnet bots.
-          </Alert>
-        )}
-
-        {!liveBlocked && missingWallet && (
-          <Alert tone="warn" title={`No Hyperliquid ${mode} wallet configured`}>
-            Configure a trade-only API Agent wallet above before starting a {mode} bot (you can still create it stopped
-            first).
-          </Alert>
-        )}
-
-        {mode === "mainnet" && (
-          <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-down/35 bg-down/[0.06] px-3 py-2.5 text-xs text-fg">
-            <input
-              type="checkbox"
-              checked={confirmMainnet}
-              onChange={(e) => setConfirmMainnet(e.target.checked)}
-              className="mt-0.5 accent-down"
-            />
-            <span>
-              <strong>Real Money Confirmation:</strong> I understand this bot will place live BTC perpetual orders on{" "}
-              <strong>Hyperliquid Mainnet</strong> with up to <strong>${maxPositionUsd.toLocaleString("en-US")}</strong>{" "}
-              notional at <strong>{leverage}×</strong> isolated leverage.
-            </span>
-          </label>
-        )}
-
-        {error && <Alert tone="error">{error}</Alert>}
-
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button
-            size="sm"
-            variant="primary"
-            icon="bolt"
-            loading={submitting === "start"}
-            disabled={submitting !== null || liveBlocked || missingWallet}
-            onClick={() => submit(true)}
+        <Step index={3} title="Launch">
+          <Disclosure
+            open={advancedOpen}
+            onToggle={() => setAdvancedOpen((v) => !v)}
+            label="Advanced risk & execution settings"
+            summary={advancedSummary}
           >
-            Create &amp; Start Bot
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={submitting === "stopped"}
-            disabled={submitting !== null || liveBlocked}
-            onClick={() => submit(false)}
-          >
-            Create Stopped
-          </Button>
-        </div>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Bot name">
+                  <TextInput
+                    value={name}
+                    onChange={(e) => setNameOverride(e.target.value)}
+                    placeholder="e.g. BTC EMA Regime Bot"
+                  />
+                </Field>
+
+                <Field label="Isolated leverage" hint={`1× to ${MAX_LEVERAGE}× (isolated only)`}>
+                  <NumberInput
+                    value={leverage}
+                    onChange={(v) => setLeverageOverride(Math.min(MAX_LEVERAGE, Math.max(1, v ?? 1)))}
+                    min={1}
+                    max={MAX_LEVERAGE}
+                    step={0.5}
+                    suffix="×"
+                  />
+                </Field>
+
+                <Field label="Max position cap" hint="Hard notional ceiling">
+                  <NumberInput
+                    value={maxPositionUsd}
+                    onChange={(v) => setMaxPositionOverride(v ?? 100)}
+                    min={10}
+                    step={100}
+                    prefix="$"
+                  />
+                </Field>
+
+                <Field label="IOC slippage" hint="Max market-order slippage">
+                  <NumberInput
+                    value={slippagePct}
+                    onChange={(v) => setSlippagePct(v ?? 0.5)}
+                    min={0.05}
+                    max={10}
+                    step={0.1}
+                    suffix="%"
+                  />
+                </Field>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="rounded-lg border border-line bg-panel p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-fg">Daily loss circuit breaker</p>
+                      <p className="text-xs text-muted">Auto-close &amp; pause if daily loss hits cap</p>
+                    </div>
+                    <Switch
+                      label="Daily loss circuit breaker"
+                      checked={dailyLossEnabled}
+                      onChange={setDailyLossEnabled}
+                    />
+                  </div>
+                  {dailyLossEnabled && (
+                    <div className="mt-2 max-w-[140px]">
+                      <NumberInput
+                        value={dailyLossPct}
+                        onChange={(v) => setDailyLossOverride(v ?? defaultDailyLossPct)}
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        suffix="%"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-line bg-panel p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-fg">Exchange-native SL / TP</p>
+                      <p className="text-xs text-muted">
+                        Place reduce-only trigger orders on Hyperliquid so stops fire even if the server restarts
+                      </p>
+                    </div>
+                    <Switch label="Exchange-native SL / TP" checked={syncNativeSlTp} onChange={setSyncNativeSlTp} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Disclosure>
+
+          {/* Safety warnings live outside the accordion: they must never be one click away. */}
+          {tightStopConflict && (
+            <Alert tone="warn" title="Daily loss cap is tighter than one stop loss">
+              At {leverage}× leverage this strategy&apos;s {cfg?.stop_loss_pct}% stop loss costs{" "}
+              <strong>{stopLossMarginPct}% of margin</strong>, so a {dailyLossPct}% daily loss limit closes the position
+              and pauses the bot before the stop ever triggers. Raise the cap above {stopLossMarginPct}% to let the
+              strategy manage its own risk.
+            </Alert>
+          )}
+
+          {wideStopTooTight && (
+            <Alert tone="warn" title="Daily loss cap may interrupt normal trend swings">
+              At {leverage}× leverage with a wide {cfg?.stop_loss_pct}% emergency stop, a {dailyLossPct}% daily cap can
+              pause the bot during routine BTC intraday moves before its candle-close exits get to run. Leave the cap at{" "}
+              <strong>20–25%</strong> so only a genuinely abnormal day halts trading.
+            </Alert>
+          )}
+
+          {liveBlocked && (
+            <Alert tone="warn" title="Live trading is locked">
+              Set <code className="rounded bg-raised px-1 py-0.5 text-xs">BOT_API_SECRET</code> on the backend and
+              unlock this session to deploy Testnet or Mainnet bots.
+            </Alert>
+          )}
+
+          {!liveBlocked && missingWallet && (
+            <Alert tone="warn" title={`No Hyperliquid ${mode} wallet configured`}>
+              Configure a trade-only API Agent wallet above before starting a {mode} bot (you can still create it
+              stopped first).
+            </Alert>
+          )}
+
+          {mode === "mainnet" && (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-down/35 bg-down/[0.06] px-3 py-2.5 text-xs text-fg">
+              <input
+                type="checkbox"
+                checked={confirmMainnet}
+                onChange={(e) => setConfirmMainnet(e.target.checked)}
+                className="mt-0.5 cursor-pointer accent-down"
+              />
+              <span className="leading-5">
+                <strong>Real Money Confirmation:</strong> I understand this bot will place live BTC perpetual orders on{" "}
+                <strong>Hyperliquid Mainnet</strong> with up to{" "}
+                <strong>${maxPositionUsd.toLocaleString("en-US")}</strong> notional at <strong>{leverage}×</strong>{" "}
+                isolated leverage.
+              </span>
+            </label>
+          )}
+
+          {error && <Alert tone="error">{error}</Alert>}
+
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <Button
+              size="sm"
+              variant="primary"
+              icon="bolt"
+              loading={submitting === "start"}
+              disabled={submitting !== null || liveBlocked || missingWallet}
+              onClick={() => submit(true)}
+            >
+              {startLabel}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={submitting === "stopped"}
+              disabled={submitting !== null || liveBlocked}
+              onClick={() => submit(false)}
+            >
+              Create Stopped
+            </Button>
+          </div>
+        </Step>
       </div>
     </Card>
   );

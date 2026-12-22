@@ -478,6 +478,14 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
             severity="warning", code="bot_paused", title="The bot is paused",
             detail="A circuit breaker paused this bot; it is not evaluating candles.",
         ))
+    elif status == "running" and (int(bot.get("consecutive_errors") or 0) > 0
+                                  or bool(bot.get("last_error"))):
+        # A rejected order leaves the bot *running* with its error still on the record. Without
+        # this the card would show a green "Synced ✓" badge straight above a red error box.
+        alerts.append(MonitorAlert(
+            severity="warning", code="execution_error", title="Recent execution error",
+            detail=str(bot.get("last_error") or "A recent tick failed")[:300],
+        ))
     if status == "running" and settings.bot_runner_enabled and not execution.runner_alive:
         alerts.append(MonitorAlert(
             severity="critical", code="runner_stopped", title="The poll loop is not running",
