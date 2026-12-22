@@ -5,31 +5,11 @@ import { Field, Select, TextInput } from "@/components/ui/field";
 import { Badge } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
 import { Segmented, Switch } from "@/components/ui/segmented";
-import { cn, formatLongDate, splitTimeframe } from "@/lib/format";
-import {
-  FIRST_YEAR,
-  YEAR_SPANS,
-  currentYearUTC,
-  defaultRule,
-  defaultYearStart,
-  newRuleId,
-  parseYearWindow,
-  yearWindowDates,
-  type Draft,
-  type DraftConfig,
-  type DraftRule,
-  type YearSpan,
-} from "@/lib/rules";
-import {
-  DIRECTIONS,
-  EXCHANGES,
-  FIRST_CANDLE_DATE,
-  LOOKBACK_OPTIONS,
-  MAX_LEVERAGE,
-  TIMEFRAME_UNITS,
-  type Direction,
-} from "@/lib/types";
+import { cn, splitTimeframe } from "@/lib/format";
+import { defaultRule, newRuleId, type Draft, type DraftConfig, type DraftRule } from "@/lib/rules";
+import { DIRECTIONS, EXCHANGES, MAX_LEVERAGE, TIMEFRAME_UNITS, type Direction } from "@/lib/types";
 import type { FormErrors } from "@/lib/validate";
+import { PeriodPicker, type PeriodPatch } from "./PeriodPicker";
 import { RuleEditor } from "./RuleEditor";
 
 type RuleList = "buy_rules" | "sell_rules" | "filters" | "short_rules" | "cover_rules" | "short_filters";
@@ -213,42 +193,9 @@ export function StrategyForm({
   const c = draft.config;
   const setConfig = (patch: Partial<DraftConfig>) => onChange({ ...draft, config: { ...c, ...patch } });
   const [amount, unit] = splitTimeframe(c.timeframe);
-  const today = new Date().toISOString().slice(0, 10);
-  const maxYear = currentYearUTC();
-  const years = Array.from({ length: maxYear - FIRST_YEAR + 1 }, (_, i) => FIRST_YEAR + i);
-  const yearWin = parseYearWindow(c.start_date, c.end_date, maxYear) ?? {
-    startYear: defaultYearStart(1),
-    span: 1 as YearSpan,
-  };
-  const lookbackKnown = LOOKBACK_OPTIONS.some((o) => o.days === c.lookback_days);
 
-  const setYearWindow = (startYear: number, span: YearSpan) => {
-    const maxStart = Math.max(FIRST_YEAR, maxYear - span + 1);
-    const clamped = Math.min(maxStart, Math.max(FIRST_YEAR, startYear));
-    onChange({
-      ...draft,
-      periodMode: "years",
-      config: { ...c, ...yearWindowDates(clamped, span) },
-    });
-  };
-
-  const changePeriodMode = (periodMode: Draft["periodMode"]) => {
-    if (periodMode === "years") {
-      const existing = parseYearWindow(c.start_date, c.end_date, maxYear);
-      if (existing) {
-        onChange({ ...draft, periodMode });
-      } else {
-        const parsedStart = c.start_date ? Number(c.start_date.slice(0, 4)) : NaN;
-        const startYear =
-          Number.isInteger(parsedStart) && parsedStart >= FIRST_YEAR && parsedStart <= maxYear
-            ? parsedStart
-            : defaultYearStart(1);
-        setYearWindow(startYear, 1);
-      }
-      return;
-    }
-    onChange({ ...draft, periodMode });
-  };
+  const setPeriod = ({ periodMode, ...configPatch }: PeriodPatch) =>
+    onChange({ ...draft, periodMode: periodMode ?? draft.periodMode, config: { ...c, ...configPatch } });
 
   // Switching sides seeds the newly visible entry list, so the user lands on an editable rule
   // instead of an empty section with a validation error.
@@ -337,123 +284,15 @@ export function StrategyForm({
         </div>
       </Section>
 
-      <Section
-        title="Backtest period"
-        action={
-          <Segmented
-            label="Period type"
-            value={draft.periodMode}
-            onChange={changePeriodMode}
-            options={[
-              { value: "lookback", label: "Recent" },
-              { value: "years", label: "Years" },
-              { value: "custom", label: "Dates" },
-            ]}
-          />
-        }
-      >
-        {draft.periodMode === "lookback" ? (
-          <Select aria-label="Lookback period" value={c.lookback_days} onChange={(e) => setConfig({ lookback_days: Number(e.target.value) })}>
-            {!lookbackKnown && <option value={c.lookback_days}>Last {c.lookback_days} days</option>}
-            {LOOKBACK_OPTIONS.map((o) => (
-              <option key={o.days} value={o.days}>
-                {o.label}
-              </option>
-            ))}
-          </Select>
-        ) : draft.periodMode === "years" ? (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <Segmented
-                label="Window size in years"
-                value={String(yearWin.span)}
-                onChange={(v) => setYearWindow(yearWin.startYear, Number(v) as YearSpan)}
-                options={YEAR_SPANS.map((span) => ({ value: String(span), label: `${span}Y` }))}
-              />
-              <div className="flex items-center gap-1">
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  icon="arrowLeft"
-                  aria-label="Slide window 1 year earlier"
-                  title="Previous year"
-                  disabled={yearWin.startYear <= FIRST_YEAR}
-                  onClick={() => setYearWindow(yearWin.startYear - 1, yearWin.span)}
-                />
-                <span className="min-w-[4.5rem] text-center text-xs font-semibold tabular-nums text-fg">
-                  {yearWin.span === 1 ? yearWin.startYear : `${yearWin.startYear}–${yearWin.startYear + yearWin.span - 1}`}
-                </span>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  icon="arrowRight"
-                  aria-label="Slide window 1 year later"
-                  title="Next year"
-                  disabled={yearWin.startYear + yearWin.span - 1 >= maxYear}
-                  onClick={() => setYearWindow(yearWin.startYear + 1, yearWin.span)}
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-5 gap-1" role="group" aria-label="Select starting year">
-              {years.map((year) => {
-                const endYear = yearWin.startYear + yearWin.span - 1;
-                const inWindow = year >= yearWin.startYear && year <= endYear;
-                const isStart = year === yearWin.startYear;
-                return (
-                  <button
-                    key={year}
-                    type="button"
-                    aria-pressed={inWindow}
-                    onClick={() => setYearWindow(year, yearWin.span)}
-                    className={cn(
-                      "h-7 rounded-md border text-xs tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-                      inWindow
-                        ? isStart
-                          ? "border-brand bg-brand/25 font-semibold text-fg"
-                          : "border-brand/50 bg-brand/15 font-medium text-fg"
-                        : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
-                    )}
-                  >
-                    {year}
-                  </button>
-                );
-              })}
-            </div>
-            <p className={cn("text-xs", errors.dates ? "text-down" : "text-faint")}>
-              {errors.dates ??
-                `${formatLongDate(c.start_date ?? yearWindowDates(yearWin.startYear, yearWin.span).start_date)} – ${formatLongDate(c.end_date ?? yearWindowDates(yearWin.startYear, yearWin.span).end_date)}${
-                  yearWin.startYear + yearWin.span - 1 >= maxYear ? " (up to today)" : ""
-                }`}
-            </p>
-          </div>
-        ) : (
-          <div>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Start">
-                <TextInput
-                  type="date"
-                  min={FIRST_CANDLE_DATE}
-                  max={today}
-                  value={c.start_date ?? ""}
-                  onChange={(e) => setConfig({ start_date: e.target.value || null })}
-                  aria-invalid={errors.dates ? true : undefined}
-                />
-              </Field>
-              <Field label="End (inclusive)">
-                <TextInput
-                  type="date"
-                  min={c.start_date ?? FIRST_CANDLE_DATE}
-                  max={today}
-                  value={c.end_date ?? ""}
-                  onChange={(e) => setConfig({ end_date: e.target.value || null })}
-                />
-              </Field>
-            </div>
-            <p className={cn("mt-1.5 text-xs", errors.dates ? "text-down" : "text-faint")}>
-              {errors.dates ?? "Leave the end empty to run up to now. Data starts Aug 17, 2017."}
-            </p>
-          </div>
-        )}
+      <Section title="Backtest period">
+        <PeriodPicker
+          periodMode={draft.periodMode}
+          lookbackDays={c.lookback_days}
+          startDate={c.start_date}
+          endDate={c.end_date}
+          error={errors.dates}
+          onChange={setPeriod}
+        />
       </Section>
 
       <Section

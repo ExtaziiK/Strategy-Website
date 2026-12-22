@@ -1,4 +1,5 @@
-import { EXCHANGES, LOOKBACK_OPTIONS, type StrategyConfig } from "./types";
+import { MONTH_LABELS, daysInMonthUTC, parseIsoDate } from "./period-windows";
+import { EXCHANGES, FIRST_CANDLE_DATE, LOOKBACK_OPTIONS, type StrategyConfig } from "./types";
 
 export function cn(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
@@ -110,23 +111,42 @@ export function isIntraday(tf: string): boolean {
   return splitTimeframe(tf)[1] === "h";
 }
 
+/** "Dec 14": a date without its year, for ranges that already end with one. */
+const monthDay = (parts: { month: number; day: number }) => `${MONTH_LABELS[parts.month - 1]} ${parts.day}`;
+
+const monthYear = (parts: { year: number; month: number }) => `${MONTH_LABELS[parts.month - 1]} ${parts.year}`;
+
+/**
+ * The shortest honest name for a backtest window: whole years and whole months read as
+ * calendar labels, everything else as a date range with the year stated once.
+ */
 export function periodLabel(config: Pick<StrategyConfig, "lookback_days" | "start_date" | "end_date">): string {
-  if (config.start_date) {
-    if (config.end_date) {
-      const startYear =
-        config.start_date === "2017-08-17"
-          ? 2017
-          : /^(\d{4})-01-01$/.test(config.start_date)
-            ? Number(config.start_date.slice(0, 4))
-            : NaN;
-      const endYear = /^(\d{4})-12-31$/.test(config.end_date) ? Number(config.end_date.slice(0, 4)) : NaN;
-      if (Number.isInteger(startYear) && Number.isInteger(endYear) && endYear >= startYear) {
-        if (startYear === endYear) return startYear === 2017 ? "2017 (Aug–Dec)" : String(startYear);
-        return `${startYear}–${endYear}`;
+  const { start_date: startDate, end_date: endDate } = config;
+  if (startDate) {
+    if (!endDate) return `Since ${formatLongDate(startDate)}`;
+    const start = parseIsoDate(startDate);
+    const end = parseIsoDate(endDate);
+    if (start && end) {
+      // The first candle lands mid-August, so it still opens a whole-year or whole-month window.
+      const fromFirstCandle = startDate === FIRST_CANDLE_DATE;
+      const wholeYears =
+        (fromFirstCandle || (start.month === 1 && start.day === 1)) && end.month === 12 && end.day === 31;
+      if (wholeYears && end.year >= start.year) {
+        if (start.year === end.year) return start.year === 2017 ? "2017 (Aug–Dec)" : String(start.year);
+        return `${start.year}–${end.year}`;
       }
+      const startMonths = start.year * 12 + start.month;
+      const endMonths = end.year * 12 + end.month;
+      const wholeMonths = (fromFirstCandle || start.day === 1) && end.day === daysInMonthUTC(end.year, end.month);
+      if (wholeMonths && endMonths >= startMonths) {
+        if (startMonths === endMonths) return monthYear(start);
+        if (start.year === end.year) return `${MONTH_LABELS[start.month - 1]}–${monthYear(end)}`;
+        return `${monthYear(start)}–${monthYear(end)}`;
+      }
+      if (startDate === endDate) return formatLongDate(startDate);
+      if (start.year === end.year) return `${monthDay(start)} – ${formatLongDate(endDate)}`;
     }
-    const start = formatLongDate(config.start_date);
-    return config.end_date ? `${start} – ${formatLongDate(config.end_date)}` : `Since ${start}`;
+    return `${formatLongDate(startDate)} – ${formatLongDate(endDate)}`;
   }
   const preset = LOOKBACK_OPTIONS.find((o) => o.days === config.lookback_days);
   if (preset) return preset.days === 3650 ? "All history" : preset.label;

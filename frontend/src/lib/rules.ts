@@ -1,5 +1,9 @@
 import { formatNumber, splitTimeframe } from "./format";
-import { DIRECTIONS, FIRST_CANDLE_DATE, type Direction, type StrategyConfig, type StrategyRule } from "./types";
+import { detectPeriodMode, type PeriodMode } from "./period-windows";
+import { DIRECTIONS, type Direction, type StrategyConfig, type StrategyRule } from "./types";
+
+// Period windows live in their own module, but stay importable from here (where they started).
+export * from "./period-windows";
 
 export interface IndicatorOption {
   value: string;
@@ -565,51 +569,9 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   cooldown_candles: number;
 }
 
-export const FIRST_YEAR = 2017;
-export const YEAR_SPANS = [1, 2, 3, 4] as const;
-export type YearSpan = (typeof YEAR_SPANS)[number];
-
-export function currentYearUTC(now = new Date()): number {
-  return now.getUTCFullYear();
-}
-
-/** Date range for a calendar-year window (e.g. 2024, 1Y -> 2024-01-01..2024-12-31). */
-export function yearWindowDates(startYear: number, span: number): { start_date: string; end_date: string } {
-  const endYear = startYear + span - 1;
-  return {
-    start_date: startYear <= FIRST_YEAR ? FIRST_CANDLE_DATE : `${startYear}-01-01`,
-    end_date: `${endYear}-12-31`,
-  };
-}
-
-/** Recognize a saved calendar-year window (1–4 full years) so the editor opens in Years mode. */
-export function parseYearWindow(
-  startDate: string | null | undefined,
-  endDate: string | null | undefined,
-  maxYear = currentYearUTC(),
-): { startYear: number; span: YearSpan } | null {
-  if (!startDate || !endDate) return null;
-  const startMatch = /^(\d{4})-01-01$/.exec(startDate);
-  const startYear = startDate === FIRST_CANDLE_DATE ? FIRST_YEAR : startMatch ? Number(startMatch[1]) : NaN;
-  const endMatch = /^(\d{4})-12-31$/.exec(endDate);
-  const endYear = endMatch ? Number(endMatch[1]) : NaN;
-  if (!Number.isInteger(startYear) || !Number.isInteger(endYear)) return null;
-  if (startYear < FIRST_YEAR || endYear > maxYear) return null;
-  const span = endYear - startYear + 1;
-  if (!(YEAR_SPANS as readonly number[]).includes(span)) return null;
-  return { startYear, span: span as YearSpan };
-}
-
-/** Default start year for a span: latest year (or previous year during the first two weeks of Jan). */
-export function defaultYearStart(span: YearSpan, now = new Date()): number {
-  const yr = now.getUTCFullYear();
-  const latestEnd = now.getUTCMonth() === 0 && now.getUTCDate() < 15 ? Math.max(FIRST_YEAR, yr - 1) : yr;
-  return Math.max(FIRST_YEAR, latestEnd - span + 1);
-}
-
 export interface Draft {
   name: string;
-  periodMode: "lookback" | "years" | "custom";
+  periodMode: PeriodMode;
   config: DraftConfig;
 }
 
@@ -638,14 +600,9 @@ const asDirection = (value: string | null | undefined): Direction =>
   value === "short" || value === "both" ? value : "long";
 
 export function toDraft(name: string, config: StrategyConfig): Draft {
-  const periodMode: Draft["periodMode"] = parseYearWindow(config.start_date, config.end_date)
-    ? "years"
-    : config.start_date
-      ? "custom"
-      : "lookback";
   return {
     name,
-    periodMode,
+    periodMode: detectPeriodMode(config.start_date, config.end_date),
     config: {
       ...config,
       buy_rules: config.buy_rules.map(withId),
@@ -686,7 +643,7 @@ const stripRule = ({ indicator, params, comparator, value, delta_pct }: DraftRul
 export function fromDraft(draft: Draft): StrategyConfig {
   const c = draft.config;
   const [amount, unit] = splitTimeframe(c.timeframe);
-  const useDates = draft.periodMode === "custom" || draft.periodMode === "years";
+  const useDates = draft.periodMode !== "lookback";
   return {
     buy_rules: c.buy_rules.map(stripRule),
     sell_rules: c.sell_rules.map(stripRule),
