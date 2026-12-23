@@ -36,6 +36,16 @@ export function forgetStrategy(id: string): void {
   if (list) list = list.filter((s) => s.id !== id);
 }
 
+/**
+ * Drop everything, because *whose* strategies these are has changed. Signing in, signing out or
+ * claiming legacy strategies all change the server-side scope, so the cache must not survive it —
+ * otherwise the next page render shows the previous user's private list from memory.
+ */
+export function clearStrategyCache(): void {
+  list = null;
+  byId.clear();
+}
+
 /** Record a fresh backtest so the dashboard shows it without waiting for a refetch. */
 export function rememberResult(id: string, result: BacktestResult): void {
   const strategy = byId.get(id);

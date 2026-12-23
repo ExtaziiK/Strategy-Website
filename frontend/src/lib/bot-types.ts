@@ -9,6 +9,9 @@ export interface BotStatusProbe {
   auth_configured: boolean;
   authenticated: boolean;
   insecure_local_allowed: boolean;
+  /** Unlocked by an allowlisted account (AUTH_ADMIN_*), not by presenting BOT_API_SECRET. */
+  admin_unlocked?: boolean;
+  auth_method?: "secret" | "admin_user" | "local_insecure" | null;
   runner_alive: boolean;
   active_bots_count: number;
   env_wallets: Record<HyperliquidNetwork, boolean>;

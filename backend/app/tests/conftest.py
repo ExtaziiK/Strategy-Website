@@ -44,6 +44,35 @@ class _Query:
         self.filters.append(lambda r: r.get(col) in vals)
         return self
 
+    def is_(self, col, val):
+        # PostgREST spells SQL NULL as the string "null".
+        if isinstance(val, str) and val.lower() == "null":
+            self.filters.append(lambda r: r.get(col) is None)
+        else:
+            self.filters.append(lambda r: r.get(col) == val)
+        return self
+
+    def gt(self, col, val):
+        self.filters.append(lambda r: r.get(col) is not None and r.get(col) > val)
+        return self
+
+    def or_(self, expr):
+        """``"user_id.eq.X,user_id.is.null"`` — any of the comma-separated conditions."""
+        tests = []
+        for term in expr.split(","):
+            col, _, rest = term.partition(".")
+            op, _, value = rest.partition(".")
+            if op == "eq":
+                tests.append(lambda r, c=col, v=value: str(r.get(c)) == v)
+            elif op == "is" and value.lower() == "null":
+                tests.append(lambda r, c=col: r.get(c) is None)
+            elif op == "is" and value.lower() in ("true", "false"):
+                tests.append(lambda r, c=col, v=value.lower() == "true": r.get(c) is v)
+            else:
+                raise AssertionError(f"unsupported or_ term: {term}")
+        self.filters.append(lambda r: any(t(r) for t in tests))
+        return self
+
     def order(self, col, desc=False):
         self.orders.append((col, desc))
         return self
@@ -99,8 +128,11 @@ def _patch_db(monkeypatch, factory):
     import app.routers.backtest as backtest_router
     import app.routers.bots as bots_router
     import app.routers.strategies as strategies_router
+    import app.services.auth_service as auth_service
 
-    for module in (database, backtest_router, bots_router, strategies_router):
+    # auth_service reads `strategies` for the profile's counts and POST /auth/claim-legacy, so it
+    # shares the strategies database rather than the (separately pinned) auth store.
+    for module in (database, backtest_router, bots_router, strategies_router, auth_service):
         monkeypatch.setattr(module, "get_supabase", factory)
 
 
@@ -109,7 +141,15 @@ def _isolated(monkeypatch, tmp_path):
     """Tests never reach the real Supabase project, Binance, Alternative.me or Hyperliquid."""
     from app.config import settings
     from app.database import DatabaseNotConfigured
-    from app.services import bot_runner, bot_store, data_fetcher, hyperliquid_client, sentiment_fetcher
+    from app.services import (
+        auth_service,
+        auth_store,
+        bot_runner,
+        bot_store,
+        data_fetcher,
+        hyperliquid_client,
+        sentiment_fetcher,
+    )
 
     def no_db():
         raise DatabaseNotConfigured("Database is not configured (tests)")
@@ -121,6 +161,8 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(data_fetcher, "_http", no_network)
     monkeypatch.setattr(sentiment_fetcher, "_http", no_network)
     monkeypatch.setattr(hyperliquid_client, "_http", no_network)
+    # Google's JWKS is never fetched for real: test_auth.py installs its own fake keypair.
+    monkeypatch.setattr(auth_service, "_http", no_network)
 
     # Trading bots: fail-closed by default, no background runner, and a throwaway SQLite store.
     # ``bot_store`` keeps its own ``get_supabase`` reference, so pinning it to ``no_db`` here makes
@@ -137,6 +179,18 @@ def _isolated(monkeypatch, tmp_path):
     bot_store.reset_store()
     bot_runner.reset_runner()
 
+    # Sign-in: no Google client id, no admin allowlist, an ephemeral signing key and a throwaway
+    # SQLite store. ``auth_store`` keeps its own ``get_supabase`` reference, so pinning it to
+    # ``no_db`` makes the fallback deterministic even for tests that install a fake Supabase.
+    monkeypatch.setattr(auth_store, "get_supabase", no_db)
+    monkeypatch.setattr(settings, "auth_secret", "")
+    monkeypatch.setattr(settings, "google_client_id", "")
+    monkeypatch.setattr(settings, "auth_admin_emails", "")
+    monkeypatch.setattr(settings, "auth_admin_wallets", "")
+    monkeypatch.setattr(settings, "auth_db_path", str(tmp_path / "auth.db"))
+    auth_store.reset_store()
+    auth_service.reset_jwks_cache()
+
     data_fetcher.clear_cache()
     sentiment_fetcher.clear_cache()
     yield
@@ -144,6 +198,8 @@ def _isolated(monkeypatch, tmp_path):
     sentiment_fetcher.clear_cache()
     bot_store.reset_store()
     bot_runner.reset_runner()
+    auth_store.reset_store()
+    auth_service.reset_jwks_cache()
 
 
 @pytest.fixture

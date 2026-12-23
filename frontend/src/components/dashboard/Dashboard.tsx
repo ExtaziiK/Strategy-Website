@@ -6,6 +6,7 @@ import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, CoinBadge, Skeleton } from "@/components/ui/misc";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { COINS, coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatPct, timeframeLabel } from "@/lib/format";
 import { describeRules, directionBadge, directionOf } from "@/lib/rules";
@@ -67,12 +68,15 @@ function Templates() {
 }
 
 export default function Dashboard() {
+  const { user, loading: authLoading, authRevision, openAuthModal } = useAuth();
   const [strategies, setStrategies] = useState<Strategy[] | null>(() => cachedStrategies());
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<Sort>("recent");
   const [coinFilter, setCoinFilter] = useState<CoinFilter>("ALL");
   const [attempt, setAttempt] = useState(0);
 
+  // `authRevision` changes whenever *whose* strategies these are changes, so the list refetches
+  // under the new scope instead of showing the previous session's rows.
   useEffect(() => {
     const controller = new AbortController();
     api.listStrategies(controller.signal).then(
@@ -86,7 +90,7 @@ export default function Dashboard() {
       },
     );
     return () => controller.abort();
-  }, [attempt]);
+  }, [attempt, authRevision]);
 
   const coinCounts = useMemo(() => {
     const map: Record<string, number> = { ALL: strategies?.length ?? 0 };
@@ -138,9 +142,30 @@ export default function Dashboard() {
 
         <div className="relative flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
-              01 · Strategy Terminal
-            </p>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
+                01 · Strategy Terminal
+              </p>
+              {user ? (
+                <span
+                  title="Saved strategies are private to this account"
+                  className="inline-flex h-5 max-w-full items-center gap-1.5 rounded-md border border-brand/25 bg-brand/[0.07] px-1.5 text-[11px] font-medium text-brand-soft"
+                >
+                  <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand" />
+                  <span className="truncate">Signed in as {user.display_name}</span>
+                </span>
+              ) : (
+                !authLoading && (
+                  <button
+                    type="button"
+                    onClick={openAuthModal}
+                    className="cursor-pointer rounded text-[11px] font-medium text-faint underline decoration-dotted underline-offset-4 transition-colors hover:text-brand-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                  >
+                    Sign in to keep private strategies
+                  </button>
+                )
+              )}
+            </div>
             <h1 className="mt-1 flex flex-wrap items-baseline gap-2.5 text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">
               <span>Strategies</span>
               {strategies && strategies.length > 0 && (

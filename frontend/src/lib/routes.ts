@@ -7,6 +7,7 @@ export const routes = {
   edit: (id: string) => `/strategy/edit?id=${q(id)}`,
   duplicate: (id: string) => `/strategy/new?from=${q(id)}`,
   bots: (strategyId?: string) => (strategyId ? `/bots?strategy=${q(strategyId)}` : "/bots"),
+  profile: "/profile",
 };
 
 /** Old-style /strategy/<id>/results|edit paths, still found in bookmarks. */

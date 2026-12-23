@@ -282,6 +282,8 @@ class StrategyResponse(BaseModel):
     id: str
     name: str
     config: StrategyConfig
+    # Owner, or None for a legacy/unowned strategy that stays visible to everyone.
+    user_id: Optional[str] = None
     created_at: Optional[str] = None
     last_result: Optional[StrategyLastResult] = None
 

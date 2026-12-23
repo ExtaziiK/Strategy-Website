@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { UserMenu } from "@/components/auth/UserMenu";
 import { COINS } from "@/lib/coins";
 import { cn, formatPrice } from "@/lib/format";
 import { useLiveMids } from "@/lib/hyperliquid-ws";
@@ -11,7 +12,14 @@ export default function Navbar() {
   const { mids, status } = useLiveMids(true, 1_500);
   const links = [
     { href: "/", label: "Strategies", active: pathname === "/" || /^\/strategy\/[^/]+\/(results|edit)/.test(pathname) },
-    { href: "/strategy/new", label: "New strategy", active: pathname.startsWith("/strategy/new"), icon: "plus" as const },
+    // The longest label collapses to its icon on narrow phones so the user menu always fits.
+    {
+      href: "/strategy/new",
+      label: "New strategy",
+      active: pathname.startsWith("/strategy/new"),
+      icon: "plus" as const,
+      compact: true,
+    },
     { href: "/bots", label: "Bots", active: pathname.startsWith("/bots"), icon: "bot" as const },
   ];
 
@@ -31,12 +39,13 @@ export default function Navbar() {
           </div>
         </Link>
 
-        <nav aria-label="Main" className="flex items-center gap-1 text-sm">
+        <nav aria-label="Main" className="flex min-w-0 items-center gap-1 text-sm">
           {links.map((link) => (
             <Link
               key={link.href}
               href={link.href}
               aria-current={link.active ? "page" : undefined}
+              title={link.compact ? link.label : undefined}
               className={cn(
                 "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand sm:px-3",
                 link.active
@@ -45,14 +54,14 @@ export default function Navbar() {
               )}
             >
               {link.icon && <Icon name={link.icon} size={13} />}
-              {link.label}
+              <span className={cn(link.compact && "hidden sm:inline")}>{link.label}</span>
             </Link>
           ))}
         </nav>
 
-        {/* Live Hyperliquid multi-coin ribbon (1 shared WS, 0 VPS load) */}
-        <div className="ml-auto hidden items-center gap-3 xl:flex">
-          <div className="flex items-center gap-3 rounded-lg border border-line bg-panel/80 px-3 py-1 font-mono text-[11px] tabular-nums">
+        <div className="ml-auto flex min-w-0 items-center gap-2 sm:gap-3">
+          {/* Live Hyperliquid multi-coin ribbon (1 shared WS, 0 VPS load) */}
+          <div className="hidden items-center gap-3 rounded-lg border border-line bg-panel/80 px-3 py-1 font-mono text-[11px] tabular-nums xl:flex">
             <span
               className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted"
               title="Live Hyperliquid mark prices"
@@ -77,17 +86,19 @@ export default function Navbar() {
               );
             })}
           </div>
-        </div>
 
-        <p className="ml-auto hidden items-center gap-2 font-mono text-[11px] text-faint md:flex xl:hidden">
-          <span
-            className={cn(
-              "h-1.5 w-1.5 rounded-full",
-              status === "live" ? "animate-pulse bg-brand motion-reduce:animate-none" : "bg-up",
-            )}
-          />
-          6 Markets · Hyperliquid
-        </p>
+          <p className="hidden items-center gap-2 font-mono text-[11px] text-faint md:flex xl:hidden">
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                status === "live" ? "animate-pulse bg-brand motion-reduce:animate-none" : "bg-up",
+              )}
+            />
+            6 Markets · Hyperliquid
+          </p>
+
+          <UserMenu />
+        </div>
       </div>
     </header>
   );

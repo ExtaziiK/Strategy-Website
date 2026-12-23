@@ -47,6 +47,22 @@ class Settings(BaseSettings):
     hyperliquid_testnet_account_address: str = ""
     hyperliquid_testnet_api_private_key: str = ""
 
+    # ── Sign-in (see app/services/auth_service.py) ───────────────────────────
+    # Signs the stateless session JWTs. Empty falls back to BOT_API_SECRET, then to a
+    # process-ephemeral key (local dev works immediately; sessions just do not survive a restart).
+    auth_secret: str = ""
+    auth_session_ttl_days: int = 30
+    # Google Identity Services client id. Empty = Google Sign-In is off and POST /auth/google 503s.
+    # GET /auth/config publishes this, so configuring it on the server activates the button in an
+    # already-deployed frontend with no rebuild.
+    google_client_id: str = ""
+    # Comma-separated allowlists that unlock every live trading bot control without BOT_API_SECRET.
+    auth_admin_emails: str = ""
+    auth_admin_wallets: str = ""
+    # Auth state store. Empty = backend/data/auth.db (the SQLite fallback used until the Supabase
+    # migration in deploy/supabase/003_auth_profiles.sql has been applied).
+    auth_db_path: str = ""
+
     @property
     def supabase_configured(self) -> bool:
         return bool(self.supabase_url and self.supabase_key)
@@ -55,6 +71,30 @@ class Settings(BaseSettings):
     def bot_database_path(self) -> Path:
         """File backing the SQLite fallback store."""
         return Path(self.bot_db_path) if self.bot_db_path.strip() else _BACKEND_DIR / "data" / "bots.db"
+
+    @staticmethod
+    def _csv_set(raw: str) -> frozenset[str]:
+        return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+
+    @property
+    def admin_emails_set(self) -> frozenset[str]:
+        """Lowercased AUTH_ADMIN_EMAILS entries."""
+        return self._csv_set(self.auth_admin_emails)
+
+    @property
+    def admin_wallets_set(self) -> frozenset[str]:
+        """Lowercased AUTH_ADMIN_WALLETS entries (0x… EVM addresses)."""
+        return self._csv_set(self.auth_admin_wallets)
+
+    @property
+    def has_auth_admins(self) -> bool:
+        """Is at least one account allowlisted to unlock the trading bots?"""
+        return bool(self.admin_emails_set or self.admin_wallets_set)
+
+    @property
+    def auth_database_path(self) -> Path:
+        """File backing the SQLite fallback auth store."""
+        return Path(self.auth_db_path) if self.auth_db_path.strip() else _BACKEND_DIR / "data" / "auth.db"
 
 
 settings = Settings()

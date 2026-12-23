@@ -153,9 +153,11 @@ def test_status_is_public_and_leaks_nothing(client):
     assert body["active_bots_count"] == 0
     assert body["env_wallets"] == {"testnet": False, "mainnet": False}
     assert body["storage_backend"] == "sqlite"
+    assert body["admin_unlocked"] is False and body["auth_method"] is None
     # Only booleans, counts and names — never a secret or an address.
     assert set(body) == {
         "auth_required", "auth_configured", "authenticated", "insecure_local_allowed",
+        "admin_unlocked", "auth_method",
         "runner_alive", "active_bots_count", "env_wallets", "storage_backend", "poll_interval_sec",
     }
 

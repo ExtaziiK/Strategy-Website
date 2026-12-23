@@ -13,9 +13,39 @@ import type {
   KillAllResponse,
   WalletsResponse,
 } from "./bot-types";
+import type {
+  AuthConfig,
+  AuthSessionResponse,
+  ClaimLegacyResponse,
+  ProfileUpdatePayload,
+  UserProfile,
+  WalletNonceResponse,
+} from "./auth-types";
 import type { BacktestResponse, CoinSymbol, Strategy, StrategyConfig } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+
+/** Where the session JWT lives. `localStorage`, so a signed-in tab survives a reload. */
+export const AUTH_TOKEN_STORAGE_KEY = "hyperbacktest.auth-token";
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || null;
+  } catch {
+    return null; // private mode / storage disabled
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    else window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export class ApiError extends Error {
   constructor(
@@ -48,11 +78,13 @@ interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   botToken?: string | null;
+  /** Public endpoints that must work while a stale token is still in storage. */
+  skipAuth?: boolean;
 }
 
 async function request<T>(
   path: string,
-  { method = "GET", body, signal, timeoutMs = 20_000, botToken }: RequestOptions = {},
+  { method = "GET", body, signal, timeoutMs = 20_000, botToken, skipAuth }: RequestOptions = {},
 ): Promise<T> {
   const controller = new AbortController();
   const forwardAbort = () => controller.abort(signal?.reason);
@@ -66,7 +98,14 @@ async function request<T>(
 
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
+  // Two independent credentials: the session identifies *who* you are, X-Bot-Token proves you hold
+  // the server's BOT_API_SECRET. They answer different questions, so neither may overwrite the
+  // other — an admin can be signed in and present the secret at the same time.
   if (botToken && botToken.trim()) headers["X-Bot-Token"] = botToken.trim();
+  if (!skipAuth) {
+    const session = getAuthToken();
+    if (session) headers.Authorization = `Bearer ${session}`;
+  }
 
   try {
     let res: Response;
@@ -112,6 +151,45 @@ export const api = {
   /** Long histories on a cold cache take a few seconds to download from Binance. */
   runBacktest: (params: { strategy_id: string } | { config: StrategyConfig }, signal?: AbortSignal) =>
     request<BacktestResponse>("/backtest/", { method: "POST", body: params, signal, timeoutMs: 180_000 }),
+};
+
+/**
+ * Sign-in, profile and account linking.
+ *
+ * Everything that *establishes* a session is `skipAuth: true`: those routes are public, and sending
+ * a stale `Authorization` header with them would only invite a confusing 401.
+ */
+export const authApi = {
+  config: (signal?: AbortSignal) => request<AuthConfig>("/auth/config", { signal, skipAuth: true }),
+
+  walletNonce: (address: string, origin?: string) =>
+    request<WalletNonceResponse>("/auth/wallet/nonce", {
+      method: "POST",
+      body: { address, origin },
+      skipAuth: true,
+    }),
+  walletVerify: (payload: { address: string; signature: string; nonce: string; wallet_label?: string | null }) =>
+    request<AuthSessionResponse>("/auth/wallet/verify", { method: "POST", body: payload, skipAuth: true }),
+  googleSignIn: (credential: string) =>
+    request<AuthSessionResponse>("/auth/google", { method: "POST", body: { credential }, skipAuth: true }),
+
+  me: (signal?: AbortSignal) => request<UserProfile>("/auth/me", { signal }),
+  updateProfile: (patch: ProfileUpdatePayload) =>
+    request<UserProfile>("/auth/profile", { method: "PATCH", body: patch }),
+
+  linkWallet: (payload: { address: string; signature: string; nonce: string; wallet_label?: string | null }) =>
+    request<UserProfile>("/auth/link/wallet", { method: "POST", body: payload }),
+  linkGoogle: (credential: string) =>
+    request<UserProfile>("/auth/link/google", { method: "POST", body: { credential } }),
+  unlinkIdentity: (identityId: string) =>
+    request<UserProfile>(`/auth/unlink/${encodeURIComponent(identityId)}`, { method: "DELETE" }),
+
+  /** Takes ownership of every unowned strategy; BOT_API_SECRET is the operator's escape hatch. */
+  claimLegacy: (botToken?: string | null) =>
+    request<ClaimLegacyResponse>("/auth/claim-legacy", { method: "POST", botToken }),
+
+  logout: () => request<{ detail: string }>("/auth/logout", { method: "POST" }),
+  logoutAll: () => request<{ detail: string }>("/auth/logout-all", { method: "POST" }),
 };
 
 const botPath = (id: string, suffix = "") => `/bots/${encodeURIComponent(id)}${suffix}`;

@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
 import { ApiError, api, botApi } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import type { BotMonitorResponse, BotRecord, BotStatusProbe, WalletsResponse } from "@/lib/bot-types";
 import { COINS, coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatPct, formatPrice, formatSignedUsd, formatUsd } from "@/lib/format";
@@ -109,6 +110,7 @@ function WalletDot({ connected }: { connected: boolean }) {
 }
 
 export function BotsPage({ initialStrategyId }: { initialStrategyId: string | null }) {
+  const { user, authRevision, openAuthModal } = useAuth();
   const [token, setToken] = useState<string>(() => readStoredToken());
   const [tokenDraft, setTokenDraft] = useState<string>("");
   const [rememberDevice, setRememberDevice] = useState(true);
@@ -173,6 +175,8 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     [applySnapshot],
   );
 
+  // `authRevision` is in the dependencies so signing in as an allowlisted admin unlocks this page
+  // immediately — the session, not just BOT_API_SECRET, can authorise the bot API.
   useEffect(() => {
     const controller = new AbortController();
     loadBotSnapshot(token, controller.signal)
@@ -191,7 +195,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [token, applySnapshot]);
+  }, [token, applySnapshot, authRevision]);
 
   // One 15s wave refreshes the fleet and every card's monitor together.
   const hasLiveWork = bots.some((b) => b.status === "running" || b.position_side);
@@ -392,7 +396,18 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                   />
                   {status.runner_alive ? "Runner Active" : "Paused"}
                 </span>
-                {status.authenticated && (
+                {status.admin_unlocked && user && (
+                  <span
+                    title={`Unlocked by your allowlisted account (${user.email ?? user.display_name})`}
+                    className="inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-brand/30 bg-brand/[0.09] px-2.5 font-mono text-xs font-medium text-brand-soft"
+                  >
+                    <Icon name="shield" size={12} className="shrink-0" />
+                    <span className="truncate">Admin · {user.display_name}</span>
+                  </span>
+                )}
+                {/* Only meaningful when a BOT_API_SECRET is actually stored — an admin unlocked by
+                    their session has no token to forget. */}
+                {status.authenticated && Boolean(token) && (
                   <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
                     Lock
                   </Button>
@@ -497,6 +512,27 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
             </label>
           </form>
           {authError && <p className="mt-2 text-xs text-down">{authError}</p>}
+
+          {/* The second way in: an account on AUTH_ADMIN_EMAILS / AUTH_ADMIN_WALLETS unlocks this
+              page from its session, with no shared secret to paste. */}
+          {!user ? (
+            <div className="mt-4 border-t border-line pt-3.5">
+              <p className="text-xs text-muted">Have an admin account?</p>
+              <Button size="sm" variant="secondary" icon="user" className="mt-2" onClick={openAuthModal}>
+                Sign in with Wallet or Google
+              </Button>
+            </div>
+          ) : (
+            !user.is_admin && (
+              <p className="mt-4 border-t border-line pt-3.5 text-[11px] leading-5 text-faint">
+                Signed in as <span className="font-medium text-muted">{user.display_name}</span> (not in{" "}
+                <span className="font-mono">AUTH_ADMIN_EMAILS</span> /{" "}
+                <span className="font-mono">AUTH_ADMIN_WALLETS</span>). Unlock with{" "}
+                <code className="rounded bg-raised px-1 py-0.5">BOT_API_SECRET</code> above, or ask the operator to
+                allowlist this account.
+              </p>
+            )
+          )}
         </Card>
       ) : (
         <div className="space-y-6">

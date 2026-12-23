@@ -17,6 +17,7 @@ from app.services.data_fetcher import (
     get_market_data,
     timeframe_ms,
 )
+from app.services.auth_service import OptionalUserDep
 from app.services.indicators import compute_indicators
 
 log = logging.getLogger(__name__)
@@ -51,20 +52,44 @@ def _valid_id(strategy_id: str) -> str:
         raise HTTPException(status_code=404, detail="Strategy not found") from None
 
 
+def _missing_user_id_column(exc: BaseException) -> bool:
+    """Has migration 003 not been applied to this database yet?"""
+    text = str(exc).lower()
+    return "user_id" in text and ("does not exist" in text or "42703" in text
+                                  or "could not find" in text)
+
+
+def _owned_by_other(row: dict, user: dict | None) -> bool:
+    owner = row.get("user_id")
+    return bool(owner) and (user is None or owner != user["id"])
+
+
 def _first_error(exc: ValidationError) -> str:
     err = exc.errors()[0]
     where = ".".join(str(p) for p in err.get("loc", ()))
     return f"{where}: {err.get('msg')}" if where else str(err.get("msg"))
 
 
-def _load_saved_config(strategy_id: str) -> StrategyConfigInput:
+def _load_saved_config(strategy_id: str, user: dict | None) -> StrategyConfigInput:
+    """The saved config, if this caller is allowed to see that strategy at all.
+
+    Someone else's private strategy answers ``404``, exactly like a nonexistent one: running a
+    backtest on an id must not reveal that the id exists.
+    """
     try:
-        rows = get_supabase().table("strategies").select("config").eq("id", strategy_id).limit(1).execute().data
+        rows = (get_supabase().table("strategies").select("config,user_id")
+                .eq("id", strategy_id).limit(1).execute().data)
     except DatabaseNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to load strategy: {exc}") from exc
-    if not rows:
+        if not _missing_user_id_column(exc):
+            raise HTTPException(status_code=502, detail=f"Failed to load strategy: {exc}") from exc
+        try:  # before migration 003 every strategy is unowned
+            rows = (get_supabase().table("strategies").select("config")
+                    .eq("id", strategy_id).limit(1).execute().data)
+        except Exception as inner:
+            raise HTTPException(status_code=502, detail=f"Failed to load strategy: {inner}") from inner
+    if not rows or _owned_by_other(rows[0], user):
         raise HTTPException(status_code=404, detail="Strategy not found")
     try:
         return StrategyConfigInput.model_validate(rows[0]["config"])
@@ -73,6 +98,25 @@ def _load_saved_config(strategy_id: str) -> StrategyConfigInput:
             status_code=422,
             detail=f"This saved strategy has invalid settings ({_first_error(exc)}). Open it in the editor and save it again.",
         ) from exc
+
+
+def _require_readable(strategy_id: str, user: dict | None) -> None:
+    """Refuse to serve stored results for someone else's private strategy.
+
+    Only an *existing* row owned by another user is refused; a result whose strategy has since been
+    deleted still falls through to the usual "no results" answer.
+    """
+    try:
+        rows = (get_supabase().table("strategies").select("id,user_id")
+                .eq("id", strategy_id).limit(1).execute().data or [])
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - a pre-migration database has nothing to scope on
+        if not _missing_user_id_column(exc):
+            raise HTTPException(status_code=502, detail=f"Failed to load strategy: {exc}") from exc
+        return
+    if rows and _owned_by_other(rows[0], user):
+        raise HTTPException(status_code=404, detail="Strategy not found")
 
 
 def _iso(ms: int) -> str:
@@ -136,15 +180,17 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
 
 
 @router.post("/")
-def run_backtest_endpoint(request: BacktestRequest, background_tasks: BackgroundTasks):
+def run_backtest_endpoint(request: BacktestRequest, background_tasks: BackgroundTasks,
+                          user: OptionalUserDep):
     """Run a backtest for a saved strategy (``strategy_id``) or an inline ``config``.
 
     Runs of saved strategies are recorded (in the background) so the dashboard can show the
-    latest result; inline previews are not stored.
+    latest result; inline previews are not stored. Inline configs need no sign-in at all — that is
+    the public preview the whole product is built around.
     """
     strategy_id = _valid_id(request.strategy_id) if request.strategy_id else None
     if strategy_id:
-        config = _load_saved_config(strategy_id)
+        config = _load_saved_config(strategy_id, user)
     elif request.config is not None:
         config = request.config
     else:
@@ -218,9 +264,10 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
 
 
 @router.get("/{strategy_id}")
-def get_backtest_result(strategy_id: str):
+def get_backtest_result(strategy_id: str, user: OptionalUserDep):
     """Most recent stored backtest result for a strategy."""
     strategy_id = _valid_id(strategy_id)
+    _require_readable(strategy_id, user)
     try:
         rows = (
             get_supabase().table("backtest_results")

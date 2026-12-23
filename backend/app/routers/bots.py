@@ -203,8 +203,10 @@ def bot_status(auth: OptionalBotAuthDep) -> BotStatusResponse:
         log.warning("Bot status probe could not read the store: %s", exc)
     return BotStatusResponse(
         auth_required=auth_required(),
-        auth_configured=bool(settings.bot_api_secret),
+        auth_configured=bool(settings.bot_api_secret or settings.has_auth_admins),
         authenticated=auth.authenticated,
+        admin_unlocked=auth.auth_method == "admin_user",
+        auth_method=auth.auth_method,
         insecure_local_allowed=bool(settings.bot_allow_local_insecure),
         runner_alive=get_runner().alive,
         active_bots_count=active,

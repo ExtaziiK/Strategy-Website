@@ -266,8 +266,10 @@ class BotStatusResponse(BaseModel):
     """Public, deliberately non-sensitive status probe (no token needed)."""
 
     auth_required: bool          # a token is needed to touch anything mutating
-    auth_configured: bool        # BOT_API_SECRET is set on the server
-    authenticated: bool          # this caller presented a valid token
+    auth_configured: bool        # BOT_API_SECRET or an admin allowlist is set on the server
+    authenticated: bool          # this caller presented a valid token or admin session
+    admin_unlocked: bool = False  # unlocked by an allowlisted account, not by the secret
+    auth_method: Optional[Literal["secret", "admin_user", "local_insecure"]] = None
     insecure_local_allowed: bool  # BOT_ALLOW_LOCAL_INSECURE (paper bots only, never live)
     runner_alive: bool
     active_bots_count: int

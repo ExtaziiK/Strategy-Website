@@ -77,6 +77,8 @@ export interface Strategy {
   id: string;
   name: string;
   config: StrategyConfig;
+  /** Owner, or `null` for a legacy/unowned strategy that stays visible to everyone. */
+  user_id?: string | null;
   created_at?: string | null;
   last_result?: StrategySummary | null;
 }

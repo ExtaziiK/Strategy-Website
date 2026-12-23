@@ -10,8 +10,8 @@ from fastapi.responses import ORJSONResponse
 
 from app.coins import all_coin_metadata
 from app.config import settings
-from app.routers import backtest, bots, strategies
-from app.services import data_fetcher, hyperliquid_client, sentiment_fetcher
+from app.routers import auth, backtest, bots, strategies
+from app.services import auth_service, data_fetcher, hyperliquid_client, sentiment_fetcher
 from app.services.bot_runner import get_runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,6 +34,7 @@ async def lifespan(_app: FastAPI):
         data_fetcher.close()
         sentiment_fetcher.close()
         hyperliquid_client.close()
+        auth_service.close()
 
 
 app = FastAPI(title="HyperBacktest API", default_response_class=ORJSONResponse, lifespan=lifespan)
@@ -50,6 +51,7 @@ app.add_middleware(
     max_age=86400,  # let browsers cache preflight responses
 )
 
+app.include_router(auth.router, prefix="/auth", tags=["auth"])
 app.include_router(strategies.router, prefix="/strategies", tags=["strategies"])
 app.include_router(backtest.router, prefix="/backtest", tags=["backtest"])
 app.include_router(bots.router, prefix="/bots", tags=["bots"])
@@ -68,9 +70,9 @@ def list_coins():
 
 # FastAPI's default 422 body echoes the offending input back to the caller, which for
 # PUT /bots/wallet would mean replaying a Hyperliquid private key into an HTTP response (and into
-# whatever logs it). Validation errors keep their location and message; secret-looking values in
-# the echoed input are replaced.
-SENSITIVE_FIELD_MARKERS = ("private_key", "secret", "password", "token")
+# whatever logs it) — and for POST /auth/google a Google ID token. Validation errors keep their
+# location and message; secret-looking values in the echoed input are replaced.
+SENSITIVE_FIELD_MARKERS = ("private_key", "secret", "password", "token", "credential", "signature")
 
 
 def _redact_secrets(value):
