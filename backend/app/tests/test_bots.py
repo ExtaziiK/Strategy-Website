@@ -2557,3 +2557,50 @@ def test_live_signal_enforces_atr_stop_loss_and_time_stop():
         now_ms=now_ms, entry_time_ms=entry_ms,
     )
     assert dec_ts.action == "close_long" and dec_ts.reason == "time_stop"
+
+
+def test_hyperliquid_broker_cleans_502_html_and_retries_reads_only(monkeypatch):
+    """502 HTML pages format cleanly without nginx markup; reads retry, orders never retry."""
+    class FakeServerError(Exception):
+        def __init__(self, status_code, body):
+            super().__init__(status_code, body)
+            self.status_code = status_code
+
+    monkeypatch.setattr(hyperliquid_client, "HL_RETRY_DELAYS", (0.0, 0.0))
+    broker = HyperliquidBroker("testnet", TEST_ACCOUNT, TEST_KEY)
+
+    html_err = FakeServerError(
+        502,
+        "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>",
+    )
+    cleaned = broker._safe(html_err)
+    assert "502 Bad Gateway" in cleaned
+    assert "<html" not in cleaned.lower()
+    assert TEST_KEY not in cleaned
+
+    # Read calls retry transient 502s and succeed when upstream recovers.
+    read_attempts = {"n": 0}
+
+    def flaky_mids():
+        read_attempts["n"] += 1
+        if read_attempts["n"] < 2:
+            raise html_err
+        return {"BTC": "95000.0"}
+
+    class FakeInfo:
+        all_mids = staticmethod(flaky_mids)
+
+    broker._info = FakeInfo()
+    assert broker.mid_price() == pytest.approx(95000.0)
+    assert read_attempts["n"] == 2
+
+    # Non-idempotent order calls NEVER auto-retry on 502 (prevents duplicate fills).
+    order_attempts = {"n": 0}
+
+    def failing_order():
+        order_attempts["n"] += 1
+        raise html_err
+
+    with pytest.raises(BrokerOrderError, match="502 Bad Gateway"):
+        broker._call("Opening the position", failing_order)
+    assert order_attempts["n"] == 1

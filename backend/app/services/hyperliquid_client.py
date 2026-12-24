@@ -16,7 +16,9 @@ message leaving this module goes through :meth:`HyperliquidBroker._safe` first.
 from __future__ import annotations
 
 import logging
+import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -46,6 +48,60 @@ NETWORK_URLS = {
     "testnet": constants.TESTNET_API_URL,
     "mainnet": constants.MAINNET_API_URL,
 }
+
+# Transient upstream failures (e.g. Hyperliquid testnet 502/503 nginx restarts) are retried
+# automatically ONLY on idempotent reads and SDK client init — never on order placement.
+HL_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+HL_RETRY_DELAYS: tuple[float, ...] = (0.3, 0.8)
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+_STATUS_LABELS = {
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+    504: "Gateway Timeout",
+}
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int) and 400 <= code <= 599:
+        return code
+    if exc.args and isinstance(exc.args[0], int) and 400 <= exc.args[0] <= 599:
+        return exc.args[0]
+    resp = getattr(exc, "response", None)
+    r_code = getattr(resp, "status_code", None)
+    if isinstance(r_code, int) and 400 <= r_code <= 599:
+        return r_code
+    return None
+
+
+def _is_transient_hl_error(exc: BaseException) -> bool:
+    status = _extract_http_status(exc)
+    if status in HL_TRANSIENT_STATUSES:
+        return True
+    name = type(exc).__name__.lower()
+    return any(tok in name for tok in ("timeout", "connection", "transport", "servererror"))
+
+
+def _format_exc(exc: BaseException) -> str:
+    """Concise, HTML-free error description for UI banners and bot logs."""
+    status = _extract_http_status(exc)
+    raw = str(exc)
+    if status in HL_TRANSIENT_STATUSES:
+        m = _HTML_TITLE_RE.search(raw)
+        reason = _WS_RE.sub(" ", m.group(1)).strip() if m else _STATUS_LABELS.get(status, f"HTTP {status}")
+        if not reason.startswith(str(status)):
+            reason = f"{status} {reason}"
+        return f"HTTP {reason} (Hyperliquid upstream temporarily unavailable — retry shortly)"
+    if "<html" in raw.lower() or "</body>" in raw.lower():
+        m = _HTML_TITLE_RE.search(raw)
+        cleaned = m.group(1) if m else _HTML_TAG_RE.sub(" ", raw)
+        cleaned = _WS_RE.sub(" ", cleaned).strip()
+        return f"{type(exc).__name__}: {cleaned[:200]}"
+    return f"{type(exc).__name__}: {raw}"
 
 Side = Literal["long", "short"]
 
@@ -460,18 +516,37 @@ class HyperliquidBroker(ExecutionBroker):
 
     # -- plumbing ---------------------------------------------------------
     def _safe(self, exc: BaseException) -> str:
-        """Error text with any trace of the private key removed."""
-        text = f"{type(exc).__name__}: {exc}"
+        """Clean error text with HTML stripped and any trace of the private key removed."""
+        text = _format_exc(exc)
         for secret in (self._private_key, self._private_key.removeprefix("0x")):
             if secret:
                 text = text.replace(secret, "<redacted>")
         return text
 
+    def _retry_read(self, fn, *args, **kwargs):
+        """Run an idempotent read/init call with brief backoff on transient 5xx/429/network errors."""
+        last_exc: BaseException | None = None
+        for attempt in range(len(HL_RETRY_DELAYS) + 1):
+            try:
+                return fn(*args, **kwargs)
+            except BrokerError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt < len(HL_RETRY_DELAYS) and _is_transient_hl_error(exc):
+                    delay = HL_RETRY_DELAYS[attempt]
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def info(self) -> Info:
         """Read-only API client (``skip_ws=True``: a bot polls, it does not subscribe)."""
         if self._info is None:
             try:
-                self._info = Info(self.base_url, skip_ws=True)
+                self._info = self._retry_read(Info, self.base_url, skip_ws=True)
             except Exception as exc:
                 raise BrokerError(
                     f"Could not reach Hyperliquid {self.network}: {self._safe(exc)}"
@@ -483,7 +558,9 @@ class HyperliquidBroker(ExecutionBroker):
         if self._exchange is None:
             try:
                 wallet = Account.from_key(self._private_key)
-                self._exchange = Exchange(wallet, self.base_url, account_address=self.account_address)
+                self._exchange = self._retry_read(
+                    Exchange, wallet, self.base_url, account_address=self.account_address,
+                )
             except Exception as exc:
                 raise BrokerError(
                     f"Could not initialise the Hyperliquid {self.network} agent wallet: "
@@ -492,7 +569,7 @@ class HyperliquidBroker(ExecutionBroker):
         return self._exchange
 
     def _call(self, what: str, fn, *args, **kwargs):
-        """Run one SDK call, converting timeouts and network errors into clean broker errors."""
+        """Run one non-idempotent SDK call (never retried automatically to avoid duplicate fills)."""
         try:
             return fn(*args, **kwargs)
         except BrokerError:
@@ -500,6 +577,16 @@ class HyperliquidBroker(ExecutionBroker):
         except Exception as exc:
             raise BrokerOrderError(f"{what} failed on Hyperliquid {self.network}: "
                                    f"{self._safe(exc)}") from None
+
+    def _call_read(self, what: str, fn, *args, **kwargs):
+        """Run one read-only SDK call with automatic transient-error retries."""
+        try:
+            return self._retry_read(fn, *args, **kwargs)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            raise BrokerError(f"{what} failed on Hyperliquid {self.network}: "
+                              f"{self._safe(exc)}") from None
 
     # -- reads ------------------------------------------------------------
     def _load_asset_meta(self) -> None:
@@ -531,7 +618,7 @@ class HyperliquidBroker(ExecutionBroker):
         return self._max_leverage if self._max_leverage is not None else float(get_coin_spec(self.coin).hl_max_leverage)
 
     def mid_price(self) -> float:
-        mids = self._call("Fetching mid prices", self.info().all_mids)
+        mids = self._call_read("Fetching mid prices", self.info().all_mids)
         try:
             price = float(mids[self.coin])
         except (KeyError, TypeError, ValueError) as exc:
@@ -544,7 +631,7 @@ class HyperliquidBroker(ExecutionBroker):
         return self.mid_price()
 
     def get_account_snapshot(self) -> AccountSnapshot:
-        state = self._call("Fetching the account state", self.info().user_state, self.account_address)
+        state = self._call_read("Fetching the account state", self.info().user_state, self.account_address)
         price = self.mid_price()
         summary = (state or {}).get("marginSummary") or {}
         position = None
