@@ -469,6 +469,15 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                               "withdrawable_usd": round(withdrawable, 2)},
                     )
                     margin_usd = clamped
+        # If an ATR stop/target is active, derive its effective percentage offset from the decision
+        # price so HyperliquidBroker re-anchors the tighter level to the real average fill.
+        atr_now = (decision.indicators_snapshot or {}).get(f"atr_{config.trailing_stop_atr_period}")
+        eff_sl_pct = config.stop_loss_pct
+        if getattr(config, "stop_loss_atr", None) and decision.stop_loss_price and decision.reference_price > 0:
+            eff_sl_pct = abs(decision.reference_price - decision.stop_loss_price) / decision.reference_price * 100.0
+        eff_tp_pct = config.take_profit_pct
+        if getattr(config, "take_profit_atr", None) and decision.take_profit_price and decision.reference_price > 0:
+            eff_tp_pct = abs(decision.take_profit_price - decision.reference_price) / decision.reference_price * 100.0
         result = broker.open_position(
             side,
             margin_usd=margin_usd,
@@ -478,9 +487,9 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             sl_price=decision.stop_loss_price,
             tp_price=decision.take_profit_price,
             # The decision's levels are priced off the mid; the broker re-anchors them to its real
-            # average fill so the native stop risks exactly the configured percentage.
-            sl_pct=config.stop_loss_pct,
-            tp_pct=config.take_profit_pct,
+            # average fill so the native stop risks exactly the configured percentage / ATR offset.
+            sl_pct=eff_sl_pct,
+            tp_pct=eff_tp_pct,
         )
         opened = broker.position  # paper brokers know their exact margin; live ones do not
         margin = opened.margin_usd if opened is not None else result.notional_usd / leverage
@@ -499,8 +508,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         record_order(result, decision.reason)
         # Log the levels that are actually armed on the venue: they hang off the fill, not off the
         # mid price the decision was priced from.
-        filled_sl = stop_loss_price(config, side, result.avg_price)
-        filled_tp = take_profit_price(config, side, result.avg_price)
+        filled_sl = stop_loss_price(config, side, result.avg_price, atr_now=atr_now)
+        filled_tp = take_profit_price(config, side, result.avg_price, atr_now=atr_now)
         record_event(
             "position_opened",
             f"Opened {side} {result.size_btc:g} {coin} at {format_price_usd(result.avg_price)} ({decision.reason})",
@@ -602,7 +611,9 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         if decision.closes_position:
             # A rule exit belongs to the candle whose rules fired; a protective stop fires on the
             # live price, so it belongs to the candle that is forming right now.
-            rule_exit = decision.reason in ("sell_rule", "cover_rule", "buy_rule", "short_rule")
+            rule_exit = decision.reason in (
+                "sell_rule", "cover_rule", "buy_rule", "short_rule", "time_stop", "news_shock",
+            )
             close_exit_candle_ms = (
                 decision.closed_candle_ms if rule_exit
                 else _candle_open_ms(eval_now_ms, config.timeframe)

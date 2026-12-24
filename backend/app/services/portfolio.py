@@ -120,8 +120,22 @@ def _run_coin(config: StrategyConfigInput, symbol: str, req_start_ms: int) -> _C
         raise ValueError(f"No {symbol} candles for this period")
 
     rules = active_rules(coin_config)
-    extra = [f"atr_{coin_config.trailing_stop_atr_period}"] if coin_config.trailing_stop_atr else []
-    df = compute_mtf_indicators(df, rules, symbol, coin_config.timeframe, extra)
+    needs_atr = bool(
+        coin_config.trailing_stop_atr
+        or getattr(coin_config, "stop_loss_atr", None)
+        or getattr(coin_config, "take_profit_atr", None)
+    )
+    needs_news = (
+        getattr(coin_config, "news_block_long_below", None) is not None
+        or getattr(coin_config, "news_block_short_above", None) is not None
+        or bool(getattr(coin_config, "news_emergency_exit_score", None))
+    )
+    extra = [f"atr_{coin_config.trailing_stop_atr_period}"] if needs_atr else []
+    if needs_news:
+        extra.append("news_sentiment")
+    df = compute_mtf_indicators(
+        df, rules, symbol, coin_config.timeframe, extra, exchange=coin_config.exchange,
+    )
 
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
     tf_ms = timeframe_ms(coin_config.timeframe)

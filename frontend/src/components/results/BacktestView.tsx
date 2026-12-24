@@ -9,6 +9,7 @@ import { activeRules } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { MetricsPanel } from "./MetricsPanel";
 import { MonthlyReturnsHeatmap } from "./MonthlyReturnsHeatmap";
+import { NewsEventsPanel } from "./NewsEventsPanel";
 import { TradeTable, downloadTradesCsv } from "./TradeTable";
 
 interface Props {
@@ -50,22 +51,59 @@ function usesV5Settings(config: StrategyConfig): boolean {
   );
 }
 
+const V6_INDICATORS = new Set([
+  "vwap",
+  "supertrend",
+  "supertrend_dir",
+  "keltner_upper",
+  "keltner_lower",
+  "ichimoku_tenkan",
+  "ichimoku_kijun",
+  "cci",
+  "williams_r",
+  "mfi",
+  "cmf",
+  "atr_pct",
+  "bb_width",
+  "bb_pct_b",
+  "zscore",
+  "funding_rate",
+  "news_sentiment",
+  "news_volume",
+  "news_shock",
+]);
+
+function usesV6Settings(config: StrategyConfig): boolean {
+  return Boolean(
+    config.stop_loss_atr ||
+      config.take_profit_atr ||
+      (config.time_stop_candles ?? 0) > 0 ||
+      config.news_block_long_below != null ||
+      config.news_block_short_above != null ||
+      config.news_emergency_exit_score ||
+      activeRules(config).some((rule) => (rule.confirm_bars ?? 1) > 1 || V6_INDICATORS.has(rule.indicator)),
+  );
+}
+
 export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
   const engine = data.engine_version ?? 1;
+  const staleV6 = usesV6Settings(config) && engine < 6;
   const staleV5 = usesV5Settings(config) && engine < 5;
   const staleV4 = usesV4Settings(config) && engine < 4;
   const staleV3 = usesV3Settings(config) && engine < 3;
-  const staleBackend = staleV5 || staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
+  const staleBackend = staleV6 || staleV5 || staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
 
   return (
     <div className="space-y-4">
       {staleBackend && (
         <Alert tone="error" title="Backend API is running an older version">
-          {staleV5
+          {staleV6
+            ? "This backtest ignored your Engine v6 settings (pro indicators, confirmation bars, ATR stop/target, time stop, or news reactor) because the API server hasn't been updated yet. Pull and rebuild the backend on your VPS to enable them."
+            : staleV5
             ? "This backtest ignored your Slippage, Funding rate and multi-timeframe rule settings because the API server hasn't been updated yet — it ran with perfect fills, no funding, and every rule on the strategy's own timeframe. Pull and rebuild the backend on your VPS to enable them."
             : staleV4
             ? "This backtest ignored your Profit-lock / breakeven stop because the API server hasn't been updated yet — the position was held without it. Pull and rebuild the backend on your VPS to enable it."
@@ -92,6 +130,8 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
       {(data.result.monthly_returns?.length ?? 0) >= 2 && (
         <MonthlyReturnsHeatmap returns={data.result.monthly_returns ?? []} />
       )}
+
+      {(data.news_events?.length ?? 0) > 0 && <NewsEventsPanel events={data.news_events ?? []} />}
 
       <Card>
         <div className="flex min-h-12 items-center gap-3 px-4 py-2">

@@ -96,7 +96,7 @@ HISTORY_SCAN = 200       # orders / events pulled per bot
 DAY_MS = 86_400_000
 # Indicators bounded to a percentage or a 0-100 band: their "distance" is a plain difference, not
 # a relative one — 30% drawdown versus a 32% threshold is 2 points away, not 6.7% away.
-_BOUNDED_INDICATORS = _PCT_LIKE | {"rsi", "stoch_k", "stoch_d", "adx"}
+_BOUNDED_INDICATORS = _PCT_LIKE | {"rsi", "stoch_k", "stoch_d", "adx", "mfi", "williams_r"}
 
 # Rule set -> the section label the UI groups it under.
 _RULE_SECTIONS = (
@@ -151,7 +151,9 @@ def _rule_label(rule) -> str:
     if delta and column is not None:
         sign = "-" if rule.comparator in ("<", "crosses_below") else "+"
         suffix = f" ({sign}{delta:g}%)"
-    return f"{prefix}{lhs} {comparator} {rhs}{suffix}"
+    confirm = max(1, int(getattr(rule, "confirm_bars", 1) or 1))
+    confirm_suffix = f" ×{confirm} bars" if confirm > 1 else ""
+    return f"{prefix}{lhs} {comparator} {rhs}{suffix}{confirm_suffix}"
 
 
 def _rule_progress(section: str, rule, closed_df, index: int,
@@ -442,9 +444,22 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
             df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
         frame, times = closed_candles(df, config.timeframe, now_ms)
         if len(frame):
-            extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+            needs_atr = bool(
+                config.trailing_stop_atr
+                or getattr(config, "stop_loss_atr", None)
+                or getattr(config, "take_profit_atr", None)
+            )
+            needs_news = (
+                getattr(config, "news_block_long_below", None) is not None
+                or getattr(config, "news_block_short_above", None) is not None
+                or bool(getattr(config, "news_emergency_exit_score", None))
+            )
+            extra = [f"atr_{config.trailing_stop_atr_period}"] if needs_atr else []
+            if needs_news:
+                extra.append("news_sentiment")
             closed_df = compute_mtf_indicators(
-                frame.copy(), _active_rules(config), coin, config.timeframe, extra, now_ms=now_ms,
+                frame.copy(), _active_rules(config), coin, config.timeframe, extra,
+                now_ms=now_ms, exchange=getattr(config, "exchange", "binance"),
             )
             closed_times = np.asarray(times[:len(frame)])
     except Exception as exc:  # noqa: BLE001 - market outages must not blind the whole monitor
@@ -646,7 +661,12 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
         return levels
 
     atr_now = None
-    if config.trailing_stop_atr and closed_df is not None and last_index >= 0:
+    needs_atr = bool(
+        config.trailing_stop_atr
+        or getattr(config, "stop_loss_atr", None)
+        or getattr(config, "take_profit_atr", None)
+    )
+    if needs_atr and closed_df is not None and last_index >= 0:
         column = f"atr_{config.trailing_stop_atr_period}"
         if column in closed_df.columns:
             atr_now = _finite(closed_df[column].iloc[last_index])
@@ -663,8 +683,8 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
     effective, _reason = _adverse_level(config, side, entry_price, mark, atr_now, leverage)
 
     levels.watermark = _round(mark, coin)
-    levels.stop_loss_price = _round(stop_loss_price(config, side, entry_price), coin)
-    levels.take_profit_price = _round(take_profit_price(config, side, entry_price), coin)
+    levels.stop_loss_price = _round(stop_loss_price(config, side, entry_price, atr_now=atr_now), coin)
+    levels.take_profit_price = _round(take_profit_price(config, side, entry_price, atr_now=atr_now), coin)
     levels.trailing_stop_price = _round(_trailing_level(
         mark, atr_now, config.trailing_stop_atr or 0.0, config.trailing_stop_pct or 0.0, side), coin)
     levels.liquidation_price = levels.liquidation_price or _round(
@@ -687,7 +707,14 @@ def _round(value: float | None, coin: str | None = None) -> float | None:
 
 _PRICE_OVERLAY_PREFIXES = (
     "ema_", "sma_", "bb_upper_", "bb_middle_", "bb_lower_", "donchian_high_", "donchian_low_",
+    "vwap_", "supertrend_", "keltner_upper_", "keltner_lower_",
+    "ichimoku_tenkan_", "ichimoku_kijun_",
 )
+
+
+def _is_price_overlay(col: str) -> bool:
+    base = col.split("@", 1)[0]
+    return base.startswith(_PRICE_OVERLAY_PREFIXES) and not base.startswith("supertrend_dir_")
 
 
 def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
@@ -712,9 +739,15 @@ def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
             raw_df = get_btc_data(config.timeframe, lookback_days=lookback_days(config))
         else:
             raw_df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
-        extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+        needs_atr = bool(
+            config.trailing_stop_atr
+            or getattr(config, "stop_loss_atr", None)
+            or getattr(config, "take_profit_atr", None)
+        )
+        extra = [f"atr_{config.trailing_stop_atr_period}"] if needs_atr else []
         full_df = compute_mtf_indicators(
-            raw_df.copy(), _active_rules(config), coin, config.timeframe, extra, now_ms=now_ms,
+            raw_df.copy(), _active_rules(config), coin, config.timeframe, extra,
+            now_ms=now_ms, exchange=getattr(config, "exchange", "binance"),
         )
     else:
         full_df = get_chart_candles(coin, chart_tf, bars=bars)
@@ -732,7 +765,7 @@ def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
     overlays: dict[str, list[float | None]] = {}
     if on_strategy_tf:
         for col in window_df.columns:
-            if col.startswith(_PRICE_OVERLAY_PREFIXES):
+            if _is_price_overlay(col):
                 overlays[col] = _clean_series(window_df[col].to_numpy(dtype=np.float64), px_dec)
 
     # Protection levels anchored to the bot's current open position (if any).

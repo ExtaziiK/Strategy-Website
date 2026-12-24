@@ -22,12 +22,16 @@ import pandas as pd
 
 from app.coins import get_coin_spec
 from app.services.data_fetcher import get_market_data, timeframe_ms
+from app.services.funding_fetcher import EIGHT_H_MS, get_funding_rates
+from app.services.news_fetcher import get_news_series
 from app.services.sentiment_fetcher import get_fear_greed_series
 
 log = logging.getLogger(__name__)
 
 MACD_COLUMNS = ("macd", "macd_signal", "macd_hist")
 SENTIMENT_COLUMNS = ("fear_greed",)
+PERP_COLUMNS = ("funding_rate",)
+NEWS_COLUMNS = ("news_sentiment", "news_volume", "news_shock")
 EVENT_COLUMNS = (
     "halving_days",
     "days_since_halving",
@@ -36,7 +40,7 @@ EVENT_COLUMNS = (
     "day_of_week",
     "day_of_month",
 )
-PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS + EVENT_COLUMNS  # indicators without a period suffix
+PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS + PERP_COLUMNS + NEWS_COLUMNS + EVENT_COLUMNS  # indicators without a period suffix
 
 # Canonical Bitcoin halving dates (UTC) plus projected future halvings (~1,458 days / 210,000 blocks)
 # so both historical backtests and live Hyperliquid bots transition across cycles cleanly.
@@ -55,11 +59,26 @@ _HALVING_CYCLE_STARTS = _HALVING_EPOCH_DAYS - 365
 DEFAULT_PERIODS = {
     "ema": 20,
     "sma": 50,
+    "vwap": 20,
+    "supertrend": 10,
+    "supertrend_dir": 10,
+    "keltner_upper": 20,
+    "keltner_lower": 20,
+    "ichimoku_tenkan": 9,
+    "ichimoku_kijun": 26,
     "rsi": 14,
+    "cci": 20,
+    "williams_r": 14,
+    "mfi": 14,
+    "cmf": 20,
     "atr": 14,
+    "atr_pct": 14,
     "bb_upper": 20,
     "bb_middle": 20,
     "bb_lower": 20,
+    "bb_width": 20,
+    "bb_pct_b": 20,
+    "zscore": 20,
     "donchian_high": 20,
     "donchian_low": 20,
     "stoch_k": 14,
@@ -363,6 +382,252 @@ def add_day_of_month(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# ── Engine v6 pro indicators ─────────────────────────────────────────────────
+
+def _true_range(df: pd.DataFrame) -> pd.Series:
+    prev_close = df["close"].shift()
+    return pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+
+
+def add_vwap(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``vwap_{period}``: rolling volume-weighted average typical price."""
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    pv = (tp * df["volume"]).rolling(period, min_periods=1).sum()
+    vol = df["volume"].rolling(period, min_periods=1).sum()
+    df[f"vwap_{period}"] = np.where(vol > 0, pv / vol.where(vol > 0, 1.0), tp)
+    return df
+
+
+def add_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> pd.DataFrame:
+    """Add ``supertrend_{period}`` (price line) and ``supertrend_dir_{period}`` (+1 bull / -1 bear)."""
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    n = len(close)
+    st = np.empty(n, dtype=np.float64)
+    direction = np.ones(n, dtype=np.float64)
+    if n > 0:
+        atr = _true_range(df).ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean().to_numpy(dtype=np.float64)
+        hl2 = (high + low) * 0.5
+        basic_upper = hl2 + multiplier * atr
+        basic_lower = hl2 - multiplier * atr
+        final_upper = basic_upper.copy()
+        final_lower = basic_lower.copy()
+        st[0] = final_lower[0]
+        direction[0] = 1.0
+        for i in range(1, n):
+            if basic_upper[i] < final_upper[i - 1] or close[i - 1] > final_upper[i - 1]:
+                final_upper[i] = basic_upper[i]
+            else:
+                final_upper[i] = final_upper[i - 1]
+            if basic_lower[i] > final_lower[i - 1] or close[i - 1] < final_lower[i - 1]:
+                final_lower[i] = basic_lower[i]
+            else:
+                final_lower[i] = final_lower[i - 1]
+            if direction[i - 1] > 0:
+                if close[i] < final_lower[i]:
+                    direction[i] = -1.0
+                    st[i] = final_upper[i]
+                else:
+                    direction[i] = 1.0
+                    st[i] = final_lower[i]
+            else:
+                if close[i] > final_upper[i]:
+                    direction[i] = 1.0
+                    st[i] = final_lower[i]
+                else:
+                    direction[i] = -1.0
+                    st[i] = final_upper[i]
+    df[f"supertrend_{period}"] = st
+    df[f"supertrend_dir_{period}"] = direction
+    return df
+
+
+def add_keltner(df: pd.DataFrame, period: int = 20, multiplier: float = 2.0) -> pd.DataFrame:
+    """Add ``keltner_upper_{period}`` and ``keltner_lower_{period}`` (EMA +/- 2x ATR)."""
+    mid = df["close"].ewm(span=period, min_periods=1, adjust=False).mean()
+    atr = _true_range(df).ewm(span=period, min_periods=1, adjust=False).mean()
+    df[f"keltner_upper_{period}"] = mid + multiplier * atr
+    df[f"keltner_lower_{period}"] = mid - multiplier * atr
+    return df
+
+
+def add_ichimoku_tenkan(df: pd.DataFrame, period: int = 9) -> pd.DataFrame:
+    """Add ``ichimoku_tenkan_{period}`` (midpoint of N-bar high and low)."""
+    df[f"ichimoku_tenkan_{period}"] = (
+        df["high"].rolling(period, min_periods=1).max()
+        + df["low"].rolling(period, min_periods=1).min()
+    ) * 0.5
+    return df
+
+
+def add_ichimoku_kijun(df: pd.DataFrame, period: int = 26) -> pd.DataFrame:
+    """Add ``ichimoku_kijun_{period}`` (midpoint of N-bar high and low)."""
+    df[f"ichimoku_kijun_{period}"] = (
+        df["high"].rolling(period, min_periods=1).max()
+        + df["low"].rolling(period, min_periods=1).min()
+    ) * 0.5
+    return df
+
+
+def add_cci(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``cci_{period}`` (Commodity Channel Index)."""
+    tp = ((df["high"] + df["low"] + df["close"]) / 3.0).to_numpy(dtype=np.float64)
+    n = len(tp)
+    cci = np.zeros(n, dtype=np.float64)
+    if n > 0:
+        sma = pd.Series(tp).rolling(period, min_periods=1).mean().to_numpy(dtype=np.float64)
+        mad = np.zeros(n, dtype=np.float64)
+        warm = min(n, period - 1)
+        for i in range(warm):
+            window = tp[: i + 1]
+            mad[i] = float(np.mean(np.abs(window - sma[i])))
+        if n >= period:
+            windows = np.lib.stride_tricks.sliding_window_view(tp, period)
+            mad[period - 1 :] = np.mean(np.abs(windows - sma[period - 1 :, None]), axis=1)
+        valid = mad > 1e-12
+        cci = np.where(valid, (tp - sma) / (0.015 * np.where(valid, mad, 1.0)), 0.0)
+    df[f"cci_{period}"] = cci
+    return df
+
+
+def add_williams_r(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add ``williams_r_{period}`` (-100 oversold to 0 overbought)."""
+    hh = df["high"].rolling(period, min_periods=1).max()
+    ll = df["low"].rolling(period, min_periods=1).min()
+    span = hh - ll
+    df[f"williams_r_{period}"] = np.where(
+        span > 0, -100.0 * (hh - df["close"]) / span.where(span > 0, 1.0), -50.0,
+    )
+    return df
+
+
+def add_mfi(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add ``mfi_{period}`` (Money Flow Index, 0-100, volume-weighted RSI)."""
+    tp = ((df["high"] + df["low"] + df["close"]) / 3.0).to_numpy(dtype=np.float64)
+    vol = df["volume"].to_numpy(dtype=np.float64)
+    n = len(tp)
+    if n == 0:
+        df[f"mfi_{period}"] = np.empty(0, dtype=np.float64)
+        return df
+    rmf = tp * vol
+    delta = np.diff(tp, prepend=tp[0])
+    pos = pd.Series(np.where(delta > 0, rmf, 0.0)).rolling(period, min_periods=1).sum().to_numpy()
+    neg = pd.Series(np.where(delta < 0, rmf, 0.0)).rolling(period, min_periods=1).sum().to_numpy()
+    mfi = np.full(n, 50.0, dtype=np.float64)
+    both_zero = (pos <= 0) & (neg <= 0)
+    only_pos = (pos > 0) & (neg <= 0)
+    normal = ~both_zero & ~only_pos
+    mfi[only_pos] = 100.0
+    mfi[normal] = 100.0 - 100.0 / (1.0 + pos[normal] / neg[normal])
+    df[f"mfi_{period}"] = mfi
+    return df
+
+
+def add_cmf(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``cmf_{period}`` (Chaikin Money Flow, -1 to +1)."""
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    vol = df["volume"].to_numpy(dtype=np.float64)
+    hl = high - low
+    mfm = np.where(hl > 0, ((close - low) - (high - close)) / np.where(hl > 0, hl, 1.0), 0.0)
+    mfv = pd.Series(mfm * vol).rolling(period, min_periods=1).sum().to_numpy()
+    vol_sum = pd.Series(vol).rolling(period, min_periods=1).sum().to_numpy()
+    df[f"cmf_{period}"] = np.where(vol_sum > 0, mfv / np.where(vol_sum > 0, vol_sum, 1.0), 0.0)
+    return df
+
+
+def add_atr_pct(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    """Add ``atr_pct_{period}``: ATR as a percentage of close (scale-invariant volatility)."""
+    atr_col = f"atr_{period}"
+    if atr_col not in df.columns:
+        add_atr(df, period)
+    close = df["close"].to_numpy(dtype=np.float64)
+    atr = df[atr_col].to_numpy(dtype=np.float64)
+    df[f"atr_pct_{period}"] = np.where(close > 0, atr / np.where(close > 0, close, 1.0) * 100.0, 0.0)
+    return df
+
+
+def add_bb_metrics(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``bb_width_{period}`` (% band width) and ``bb_pct_b_{period}`` (0-100 band position)."""
+    upper_col, mid_col, lower_col = f"bb_upper_{period}", f"bb_middle_{period}", f"bb_lower_{period}"
+    if upper_col not in df.columns or lower_col not in df.columns or mid_col not in df.columns:
+        add_bollinger_bands(df, period)
+    upper = df[upper_col].to_numpy(dtype=np.float64)
+    mid = df[mid_col].to_numpy(dtype=np.float64)
+    lower = df[lower_col].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    span = upper - lower
+    df[f"bb_width_{period}"] = np.where(mid > 0, span / np.where(mid > 0, mid, 1.0) * 100.0, 0.0)
+    df[f"bb_pct_b_{period}"] = np.where(span > 1e-12, (close - lower) / np.where(span > 1e-12, span, 1.0) * 100.0, 50.0)
+    return df
+
+
+def add_zscore(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``zscore_{period}``: standard deviations of close away from its N-bar mean."""
+    mean = df["close"].rolling(period, min_periods=1).mean()
+    std = df["close"].rolling(period, min_periods=1).std(ddof=0).fillna(0.0)
+    df[f"zscore_{period}"] = np.where(std > 1e-12, (df["close"] - mean) / std.where(std > 1e-12, 1.0), 0.0)
+    return df
+
+
+def add_funding_rate(df: pd.DataFrame, coin: str = "BTC", exchange: str = "binance") -> pd.DataFrame:
+    """Add ``funding_rate`` (% per 8h interval), aligned strictly zero-lookahead."""
+    n = len(df)
+    if n == 0:
+        df["funding_rate"] = np.empty(0, dtype=np.float64)
+        return df
+    open_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+    step_ms = int(np.median(np.diff(open_ms))) if n >= 2 else 3_600_000
+    close_ms = open_ms + step_ms
+    # Fetch a 2-day buffer before the first candle so candle 0 already has the last settled rate.
+    f_times, f_rates = get_funding_rates(
+        coin, int(open_ms[0]) - 2 * 86_400_000, int(close_ms[-1]), exchange=exchange,
+    )
+    out = np.full(n, np.nan, dtype=np.float64)
+    if len(f_times) > 0:
+        # Normalise hourly Hyperliquid rates and 8-hourly Binance rates to the same "% per 8h" unit.
+        if len(f_times) >= 2:
+            diffs = np.diff(f_times)
+            med_step = float(np.median(diffs[diffs > 0])) if (diffs > 0).any() else float(EIGHT_H_MS)
+        else:
+            med_step = float(EIGHT_H_MS)
+        scale = 800.0 if med_step < EIGHT_H_MS * 0.5 else 100.0
+        rates_8h_pct = f_rates * scale
+        idx = np.searchsorted(f_times, close_ms, side="right") - 1
+        known = idx >= 0
+        out[known] = rates_8h_pct[idx[known]]
+    df["funding_rate"] = out
+    return df
+
+
+def add_news_indicators(
+    df: pd.DataFrame, coin: str = "BTC", now_ms: int | None = None,
+) -> pd.DataFrame:
+    """Add ``news_sentiment``, ``news_volume`` and ``news_shock`` with strict zero lookahead."""
+    n = len(df)
+    if n == 0:
+        for col in NEWS_COLUMNS:
+            df[col] = np.empty(0, dtype=np.float64)
+        df.attrs["news_events"] = []
+        df.attrs["news_items"] = []
+        return df
+    open_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+    step_ms = int(np.median(np.diff(open_ms))) if n >= 2 else 3_600_000
+    close_ms = open_ms + step_ms
+    sent, vol, shock, notable, all_items = get_news_series(open_ms, close_ms, coin=coin, now_ms=now_ms)
+    df["news_sentiment"] = sent
+    df["news_volume"] = vol
+    df["news_shock"] = shock
+    df.attrs["news_events"] = notable
+    df.attrs["news_items"] = all_items
+    return df
+
+
 _PLAIN_ADDERS = {
     "fear_greed": add_fear_greed,
     "halving_days": add_halving_days,
@@ -375,15 +640,30 @@ _PLAIN_ADDERS = {
 
 
 # Every period indicator's column name -> the function that adds it. Functions that produce
-# several columns at once (Bollinger, Donchian, stochastic) appear under each of them.
+# several columns at once (Bollinger, Donchian, stochastic, Supertrend, Keltner) appear under each.
 _ADDERS = {
     "ema": add_ema,
     "sma": add_sma,
+    "vwap": add_vwap,
+    "supertrend": add_supertrend,
+    "supertrend_dir": add_supertrend,
+    "keltner_upper": add_keltner,
+    "keltner_lower": add_keltner,
+    "ichimoku_tenkan": add_ichimoku_tenkan,
+    "ichimoku_kijun": add_ichimoku_kijun,
     "rsi": add_rsi,
+    "cci": add_cci,
+    "williams_r": add_williams_r,
+    "mfi": add_mfi,
+    "cmf": add_cmf,
     "atr": add_atr,
+    "atr_pct": add_atr_pct,
     "bb_upper": add_bollinger_bands,
     "bb_middle": add_bollinger_bands,
     "bb_lower": add_bollinger_bands,
+    "bb_width": add_bb_metrics,
+    "bb_pct_b": add_bb_metrics,
+    "zscore": add_zscore,
     "donchian_high": add_donchian,
     "donchian_low": add_donchian,
     "stoch_k": add_stochastic,
@@ -395,12 +675,23 @@ _ADDERS = {
 }
 
 
-def ensure_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
+def ensure_column(
+    df: pd.DataFrame,
+    col: str,
+    *,
+    coin: str = "BTC",
+    exchange: str = "binance",
+    now_ms: int | None = None,
+) -> pd.DataFrame:
     """Compute the indicator behind ``col`` if it is not there yet."""
     if col in df.columns:
         return df
     if col in MACD_COLUMNS:
         return add_macd(df)
+    if col == "funding_rate":
+        return add_funding_rate(df, coin=coin, exchange=exchange)
+    if col in NEWS_COLUMNS:
+        return add_news_indicators(df, coin=coin, now_ms=now_ms)
     if col in _PLAIN_ADDERS:
         return _PLAIN_ADDERS[col](df)
     match = _PERIOD_REF_RE.match(col)
@@ -410,10 +701,18 @@ def ensure_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
     return _ADDERS[name](df, period)
 
 
-def compute_indicators(df: pd.DataFrame, rules: Iterable, extra_columns: Iterable[str] = ()) -> pd.DataFrame:
+def compute_indicators(
+    df: pd.DataFrame,
+    rules: Iterable,
+    extra_columns: Iterable[str] = (),
+    *,
+    coin: str = "BTC",
+    exchange: str = "binance",
+    now_ms: int | None = None,
+) -> pd.DataFrame:
     """Add every indicator column the rules (plus ``extra_columns``) need."""
     for col in sorted(required_columns(rules) | set(extra_columns)):
-        df = ensure_column(df, col)
+        df = ensure_column(df, col, coin=coin, exchange=exchange, now_ms=now_ms)
     return df
 
 
@@ -501,6 +800,7 @@ def compute_mtf_indicators(
     extra_columns: Iterable[str] = (),
     now_ms: int | None = None,
     htf_cache: dict | None = None,
+    exchange: str = "binance",
 ) -> pd.DataFrame:
     """:func:`compute_indicators`, plus a ``<column>@<tf>`` series per higher-timeframe rule.
 
@@ -518,7 +818,7 @@ def compute_mtf_indicators(
     """
     rules = list(rules)
     base_rules, htf_groups = _split_by_timeframe(rules, base_timeframe)
-    df = compute_indicators(df, base_rules, extra_columns)
+    df = compute_indicators(df, base_rules, extra_columns, coin=coin, exchange=exchange, now_ms=now_ms)
     if not htf_groups or len(df) == 0:
         return df
 
@@ -580,7 +880,7 @@ def compute_mtf_indicators(
 
         htf_open_ms = (htf_df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
         # Mutates the cached frame in place, so the next sweep iteration reuses these columns.
-        compute_indicators(htf_df, htf_rules)
+        compute_indicators(htf_df, htf_rules, coin=coin, exchange=exchange, now_ms=now_ms)
         htf_close_ms = htf_open_ms + htf_tf_ms
         for col in needed:
             if col not in htf_df.columns:

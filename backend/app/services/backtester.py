@@ -115,6 +115,7 @@ from app.models import (
     TradeRecord,
 )
 from app.services.indicators import indicator_column, mtf_column, value_column
+from app.services.news_fetcher import triggering_headline_at
 
 # One funding interval on every major perpetual venue.
 EIGHT_H_MS = 28_800_000
@@ -138,11 +139,26 @@ _INDICATOR_NAMES = {
     "close": "Price",
     "ema": "EMA",
     "sma": "SMA",
+    "vwap": "VWAP",
+    "supertrend": "Supertrend",
+    "supertrend_dir": "Supertrend Dir",
+    "keltner_upper": "Keltner Upper",
+    "keltner_lower": "Keltner Lower",
+    "ichimoku_tenkan": "Tenkan-sen",
+    "ichimoku_kijun": "Kijun-sen",
     "rsi": "RSI",
+    "cci": "CCI",
+    "williams_r": "Williams %R",
+    "mfi": "MFI",
+    "cmf": "CMF",
     "atr": "ATR",
+    "atr_pct": "ATR %",
     "bb_upper": "BB Upper",
     "bb_middle": "BB Mid",
     "bb_lower": "BB Lower",
+    "bb_width": "BB Width %",
+    "bb_pct_b": "BB %B",
+    "zscore": "Z-Score",
     "donchian_high": "Donchian High",
     "donchian_low": "Donchian Low",
     "stoch_k": "Stoch %K",
@@ -155,6 +171,10 @@ _INDICATOR_NAMES = {
     "volume_ratio": "Volume Ratio",
     "drawdown": "Drawdown",
     "fear_greed": "Fear & Greed",
+    "funding_rate": "Funding Rate",
+    "news_sentiment": "News Sentiment",
+    "news_volume": "News Volume",
+    "news_shock": "News Shock",
     "halving_days": "Days from Halving",
     "days_since_halving": "Days since Halving",
     "days_to_halving": "Days to Halving",
@@ -162,9 +182,11 @@ _INDICATOR_NAMES = {
     "day_of_week": "Day of Week",
     "day_of_month": "Day of Month",
 }
-_PRICE_LIKE = {"price", "close", "ema", "sma", "atr", "bb_upper", "bb_middle", "bb_lower",
+_PRICE_LIKE = {"price", "close", "ema", "sma", "vwap", "supertrend",
+               "keltner_upper", "keltner_lower", "ichimoku_tenkan", "ichimoku_kijun",
+               "atr", "bb_upper", "bb_middle", "bb_lower",
                "donchian_high", "donchian_low"}
-_PCT_LIKE = {"roc", "drawdown"}
+_PCT_LIKE = {"roc", "drawdown", "atr_pct", "bb_width", "bb_pct_b"}
 _CMP_TEXT = {">": ">", "<": "<", "crosses_above": "crossed above", "crosses_below": "crossed below"}
 _MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -223,8 +245,16 @@ def _fmt_metric(ind: str, val: float, *, threshold: bool = False) -> str:
         return str(int(round(val)))
     if base in _PCT_LIKE:
         return f"{val:g}%" if threshold else f"{val:.1f}%"
-    if base == "volume_ratio":
+    if base == "funding_rate":
+        return f"{val:+g}%/8h" if threshold else f"{val:+.4f}%/8h"
+    if base in ("cmf", "zscore"):
+        return f"{val:g}" if threshold else f"{val:.2f}"
+    if base == "supertrend_dir":
+        return f"{int(round(val)):+d}" if val != 0 else "0"
+    if base in ("volume_ratio", "news_volume"):
         return f"{val:g}×" if threshold else f"{val:.2f}×"
+    if base in ("news_sentiment", "news_shock"):
+        return f"{val:+g}" if threshold else f"{val:+.0f}"
     if base == "fear_greed":
         return str(int(round(val)))
     if base in ("macd", "macd_signal", "macd_hist"):
@@ -266,11 +296,15 @@ def _format_rule_trigger(rule, compiled: _Rule, cols: _Columns, i: int) -> str:
         rhs_val = float(rhs_arr[i]) if 0 <= i < len(rhs_arr) else math.nan
         rhs_lbl = _series_label(str(rule.value))
         rhs_text = _fmt_metric(str(rule.value), rhs_val)
-        return f"{tf_prefix}{lhs_lbl} ({lhs_text}) {cmp_text} {rhs_lbl} ({rhs_text}){delta_str}"
+        confirm = max(1, int(getattr(rule, "confirm_bars", 1) or 1))
+        confirm_str = f" ×{confirm} bars" if confirm > 1 else ""
+        return f"{tf_prefix}{lhs_lbl} ({lhs_text}) {cmp_text} {rhs_lbl} ({rhs_text}){delta_str}{confirm_str}"
 
     thresh_val = float(rule.value)
+    confirm = max(1, int(getattr(rule, "confirm_bars", 1) or 1))
+    confirm_str = f" ×{confirm} bars" if confirm > 1 else ""
     return (f"{tf_prefix}{lhs_lbl} ({lhs_text}) {cmp_text} "
-            f"{_fmt_metric(rule.indicator, thresh_val, threshold=True)}")
+            f"{_fmt_metric(rule.indicator, thresh_val, threshold=True)}{confirm_str}")
 
 _LEVEL, _CROSS_ABOVE, _CROSS_BELOW = 0, 1, 2
 _EPOCH = pd.Timestamp(0, tz="UTC")
@@ -326,6 +360,10 @@ class _Position:
     # close fill (the position did not exist during that candle) and to the fill instant for an
     # intrabar one, which is what keeps accrual free of both double-counting and phantom funding.
     last_funding_ms: int = 0
+    # Candle index on which this position opened (used by ``time_stop_candles``).
+    entry_index: int = 0
+    # ATR reading locked at entry (used by ``stop_loss_atr`` / ``take_profit_atr``).
+    entry_atr: float | None = None
 
     @property
     def basis(self) -> float:
@@ -465,6 +503,14 @@ def _compile(rule, cols: _Columns) -> _Rule:
             ok = lhs < (rhs if delta == 0.0 else rhs * (1 - delta / 100))
         else:
             ok = np.zeros(cols.n, dtype=bool)
+    confirm = max(1, int(getattr(rule, "confirm_bars", 1) or 1))
+    if confirm > 1 and cols.n > 0:
+        # True at candle i iff the raw condition held for `confirm` consecutive closed candles.
+        cs = np.cumsum(ok.astype(np.int64))
+        shifted = np.empty_like(cs)
+        shifted[:confirm] = 0
+        shifted[confirm:] = cs[:-confirm]
+        ok = (cs - shifted) == confirm
     return _Rule(kind=_LEVEL, ok=ok.tolist())  # NaN comparisons are already False
 
 
@@ -726,6 +772,52 @@ def _breakeven_level(
     return entry_price * (1.0 + sign * max(offset_pct, 0.0) / 100.0)
 
 
+def _fixed_sl_level(
+    entry_price: float,
+    side: str,
+    sl_pct: float = 0.0,
+    sl_atr: float = 0.0,
+    entry_atr: float | None = None,
+) -> float | None:
+    """Tightest fixed stop loss across percentage and entry-ATR stops."""
+    if not entry_price > 0:
+        return None
+    long_side = side == "long"
+    sign = 1.0 if long_side else -1.0
+    level = entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
+    if sl_atr and entry_atr is not None and math.isfinite(entry_atr) and entry_atr > 0:
+        atr_level = entry_price - sign * sl_atr * entry_atr
+        if atr_level > 0:
+            if level is None:
+                level = atr_level
+            else:
+                level = max(level, atr_level) if long_side else min(level, atr_level)
+    return level
+
+
+def _fixed_tp_level(
+    entry_price: float,
+    side: str,
+    tp_pct: float = 0.0,
+    tp_atr: float = 0.0,
+    entry_atr: float | None = None,
+) -> float | None:
+    """Nearest fixed take profit across percentage and entry-ATR targets."""
+    if not entry_price > 0:
+        return None
+    long_side = side == "long"
+    sign = 1.0 if long_side else -1.0
+    level = entry_price * (1.0 + sign * tp_pct / 100.0) if tp_pct else None
+    if tp_atr and entry_atr is not None and math.isfinite(entry_atr) and entry_atr > 0:
+        atr_level = entry_price + sign * tp_atr * entry_atr
+        if atr_level > 0:
+            if level is None:
+                level = atr_level
+            else:
+                level = min(level, atr_level) if long_side else max(level, atr_level)
+    return level
+
+
 def _adverse_stop(
     pos: _Position,
     atr_now: float | None,
@@ -737,6 +829,7 @@ def _adverse_stop(
     peak_equity: float,
     be_trigger_pct: float = 0.0,
     be_offset_pct: float = 0.0,
+    sl_atr: float = 0.0,
 ) -> tuple[float | None, str, float | None, float | None, float | None]:
     """Compute ``(first_adverse_price, reason, sl_level, trail_level, be_level)``.
 
@@ -747,7 +840,7 @@ def _adverse_stop(
     """
     long_side = pos.side == "long"
     sign = 1.0 if long_side else -1.0
-    sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
+    sl_level = _fixed_sl_level(pos.entry_price, pos.side, sl_pct, sl_atr, pos.entry_atr)
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
     be_level = _breakeven_level(
         pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
@@ -843,6 +936,8 @@ def _eval_protective_bar(
     entry_kind: int | None = None,
     be_trigger_pct: float = 0.0,
     be_offset_pct: float = 0.0,
+    sl_atr: float = 0.0,
+    tp_atr: float = 0.0,
 ) -> tuple[float | None, str, float, float | None, float | None, float | None, float | None]:
     """Walk one OHLC bar sequentially for protective stops, take profit, and max drawdown.
 
@@ -852,9 +947,8 @@ def _eval_protective_bar(
     which direction counts as adverse differs.
     """
     long_side = pos.side == "long"
-    sign = 1.0 if long_side else -1.0
-    tp_level = pos.entry_price * (1.0 + sign * tp_pct / 100.0) if tp_pct else None
-    sl_level = pos.entry_price * (1.0 - sign * sl_pct / 100.0) if sl_pct else None
+    tp_level = _fixed_tp_level(pos.entry_price, pos.side, tp_pct, tp_atr, pos.entry_atr)
+    sl_level = _fixed_sl_level(pos.entry_price, pos.side, sl_pct, sl_atr, pos.entry_atr)
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
     be_level = _breakeven_level(
         pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
@@ -870,7 +964,7 @@ def _eval_protective_bar(
         nonlocal sl_level, trail_level, be_level
         level, reason, sl_level, trail_level, be_level = _adverse_stop(
             pos, atr_now, sl_pct, stop_mult, trail_pct, max_dd_pct, balance, peak_equity,
-            be_trigger_pct, be_offset_pct,
+            be_trigger_pct, be_offset_pct, sl_atr=sl_atr,
         )
         if level is None or not ((target <= level) if long_side else (target >= level)):
             record_adverse(target)
@@ -1000,8 +1094,18 @@ def run_backtest(
     times_ms = _epoch_ms(df["timestamp"])
 
     stop_mult = config.trailing_stop_atr or 0.0
+    sl_atr = getattr(config, "stop_loss_atr", None) or 0.0
+    tp_atr = getattr(config, "take_profit_atr", None) or 0.0
+    time_stop = max(int(getattr(config, "time_stop_candles", 0) or 0), 0)
+    news_block_long_below = getattr(config, "news_block_long_below", None)
+    news_block_short_above = getattr(config, "news_block_short_above", None)
+    news_exit_score = float(getattr(config, "news_emergency_exit_score", None) or 0.0)
+    news_sent = cols.get("news_sentiment").tolist() if "news_sentiment" in df.columns else None
+    news_shock = cols.get("news_shock").tolist() if "news_shock" in df.columns else None
+    news_items = list(df.attrs.get("news_items") or [])
+    coin_sym = getattr(config, "coin", "BTC")
     atr = None
-    if stop_mult:
+    if stop_mult or sl_atr or tp_atr:
         atr_col = f"atr_{config.trailing_stop_atr_period}"
         if atr_col in df.columns:
             atr = cols.get(atr_col).tolist()
@@ -1014,7 +1118,8 @@ def run_backtest(
     be_offset_pct = float(config.breakeven_offset_pct or 0.0)
     cooldown = max(int(config.cooldown_candles or 0), 0)
     # Leverage always needs intrabar stepping: a liquidation can print long before a candle closes.
-    has_protective = bool(sl_pct or tp_pct or trail_pct or (stop_mult and atr is not None)
+    has_protective = bool(sl_pct or tp_pct or trail_pct
+                          or ((stop_mult or sl_atr or tp_atr) and atr is not None)
                           or max_dd_pct or be_trigger_pct or leverage > 1.0)
 
     # Optional finer-resolution sub-bars ("bar magnifier") for real-price intrabar execution.
@@ -1114,6 +1219,37 @@ def run_backtest(
             return False
         return cooldown == 0 or last_exit_index is None or i - last_exit_index > cooldown
 
+    def news_gate_ok(side: str, idx: int) -> bool:
+        if news_sent is None or not (0 <= idx < n):
+            return True
+        val = news_sent[idx]
+        if not math.isfinite(val):
+            return True
+        if side == "long" and news_block_long_below is not None and val < news_block_long_below:
+            return False
+        if side == "short" and news_block_short_above is not None and val > news_block_short_above:
+            return False
+        return True
+
+    def check_news_shock(side: str, idx: int) -> tuple[bool, float]:
+        if news_exit_score <= 0.0 or not (0 <= idx < n):
+            return False, 0.0
+        if news_sent is None and news_shock is None:
+            return False, 0.0
+        s_val = news_sent[idx] if (news_sent is not None and math.isfinite(news_sent[idx])) else 0.0
+        k_val = news_shock[idx] if (news_shock is not None and math.isfinite(news_shock[idx])) else 0.0
+        if side == "long":
+            worst = min(s_val, k_val)
+            return (True, worst) if worst <= -news_exit_score else (False, 0.0)
+        worst = max(s_val, k_val)
+        return (True, worst) if worst >= news_exit_score else (False, 0.0)
+
+    def format_news_shock_detail(side: str, close_ts_ms: int, score: float) -> str:
+        headline = triggering_headline_at(news_items, close_ts_ms, coin_sym, side)
+        if headline is not None:
+            return f"News shock ({score:+.0f}): {headline.title} [{headline.source}]"
+        return f"News shock ({score:+.0f}, threshold ±{news_exit_score:g})"
+
     def format_rules(rule_defs: list, compiled_rules: list[_Rule], fired: list[int], i: int) -> str:
         indices = fired if fired else list(range(len(rule_defs)))
         parts = [
@@ -1136,9 +1272,13 @@ def run_backtest(
         long_side = p.side == "long"
         if reason == "stop_loss":
             sign = "-" if long_side else "+"
+            if sl_atr and (not sl_pct or (p.entry_atr is not None and _fixed_sl_level(p.entry_price, p.side, 0.0, sl_atr, p.entry_atr) == _fixed_sl_level(p.entry_price, p.side, sl_pct, sl_atr, p.entry_atr))):
+                return f"Stop loss ({sl_atr:g}× ATR({config.trailing_stop_atr_period}) from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
             return f"Stop loss ({sign}{sl_pct:g}% from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
         if reason == "take_profit":
             sign = "+" if long_side else "-"
+            if tp_atr and (not tp_pct or (p.entry_atr is not None and _fixed_tp_level(p.entry_price, p.side, 0.0, tp_atr, p.entry_atr) == _fixed_tp_level(p.entry_price, p.side, tp_pct, tp_atr, p.entry_atr))):
+                return f"Take profit ({tp_atr:g}× ATR({config.trailing_stop_atr_period}) from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
             return f"Take profit ({sign}{tp_pct:g}% from {_fmt_price(p.entry_price)} → {_fmt_price(exec_price)})"
         if reason == "trailing_stop":
             extreme_lbl = "peak" if long_side else "trough"
@@ -1178,9 +1318,18 @@ def run_backtest(
         if reason == "liquidation":
             lvl = f" at {_fmt_price(p.liq_price)}" if p.liq_price is not None else ""
             return f"Isolated margin liquidation ({leverage:g}× leverage{lvl})"
+        if reason == "time_stop":
+            return f"Time stop (held {time_stop} candles without exit)"
         if reason == "end_of_data":
             return "Closed at end of backtest period"
         return reason
+
+    def _entry_atr_for(i: int, intrabar_fill: bool) -> float | None:
+        if atr is None:
+            return None
+        idx = max(0, i - 1) if intrabar_fill else i
+        val = atr[idx]
+        return float(val) if val is not None and math.isfinite(val) and val > 0 else None
 
     def open_position(
         side: str,
@@ -1188,6 +1337,8 @@ def run_backtest(
         price: float,
         entry_reason: str | None = None,
         entry_detail: str | None = None,
+        entry_index: int = 0,
+        entry_atr: float | None = None,
     ) -> _Position | None:
         """Commit isolated margin and open ``side``, or None when there is nothing left to risk."""
         nonlocal balance, total_fees, total_slippage
@@ -1217,6 +1368,8 @@ def run_backtest(
             entry_detail=entry_detail,
             trigger_price=raw_price,
             last_funding_ms=entry_ms,
+            entry_index=entry_index,
+            entry_atr=entry_atr,
         )
 
     def start_funding_clock(p: _Position | None, fill_kind: int | None, bar_close_ms: int) -> None:
@@ -1377,6 +1530,7 @@ def run_backtest(
                 atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
                 balance, peak_equity, entry_kind=kind,
                 be_trigger_pct=be_trigger_pct, be_offset_pct=be_offset_pct,
+                sl_atr=sl_atr, tp_atr=tp_atr,
             )
             if rule_price is not None:
                 high_px, low_px = _post_entry_extremes(bar_o, bar_h, bar_l, bar_c, kind)
@@ -1520,9 +1674,12 @@ def run_backtest(
         atr_now = atr[i] if atr is not None else None
 
         # Filters are evaluated on every candle so their crossing state stays current. Each side
-        # has its own: ``filters`` gate long entries, ``short_filters`` gate short entries.
+        # has its own: ``filters`` gate long entries, ``short_filters`` gate short entries, and
+        # the News Reactor entry guardrails layer right on top with the exact same zero-lookahead
+        # prev_gate_ok / gate_ok semantics.
         for side in ("long", "short"):
-            gate_ok[side] = gates[side].evaluate(i)[0] if gates[side].rules else True
+            rule_gate = gates[side].evaluate(i)[0] if gates[side].rules else True
+            gate_ok[side] = rule_gate and news_gate_ok(side, i)
 
         if pos is None:
             entry_side = entry_price = entry_kind = None
@@ -1549,6 +1706,8 @@ def run_backtest(
                     entry_price,
                     entry_reason=RULE_ENTRY_REASON[entry_side],
                     entry_detail=format_entry_detail(entry_side, i, entry_fired, entry_kind is not None),
+                    entry_index=i,
+                    entry_atr=_entry_atr_for(i, entry_kind is not None),
                 )
                 start_funding_clock(pos, entry_kind, c_close_ms)
             if pos is None:
@@ -1630,16 +1789,25 @@ def run_backtest(
                         else (adverse > pos.adverse_watermark):
                     pos.adverse_watermark = adverse
 
-            if exec_price is None and triggered and rule_kind is None:
+            shock_hit, shock_val = check_news_shock(cur, i)
+            if exec_price is None and shock_hit:
+                exec_price, reason, exit_ms = price, "news_shock", c_ms
+                close_exit = True
+            elif exec_price is None and triggered and rule_kind is None:
                 exec_price, reason, exit_ms = rule_price, rule_reason, c_ms
+                close_exit = True
+            elif exec_price is None and time_stop > 0 and (i - pos.entry_index) >= time_stop:
+                exec_price, reason, exit_ms = price, "time_stop", c_ms
                 close_exit = True
 
             # 4. Close, then consider what may still open on the remainder of this candle. Only a
-            #    rule exit leaves room for that: after a protective stop, take profit, liquidation
-            #    or drawdown exit the candle is done.
+            #    rule exit leaves room for that: after a protective stop, take profit, liquidation,
+            #    news shock, time stop, or drawdown exit the candle is done.
             reused_entry = False
             if exec_price is not None:
-                if reason == rule_reason:
+                if reason == "news_shock":
+                    detail = format_news_shock_detail(cur, c_close_ms, shock_val)
+                elif reason == rule_reason:
                     if flip_is_exit:
                         opp_label = "Short" if opp == "short" else "Long"
                         opp_text = format_entry_detail(opp, i, flip_fired, flip_kind is not None)
@@ -1665,6 +1833,8 @@ def run_backtest(
                             exec_price,
                             entry_reason=RULE_ENTRY_REASON[opp],
                             entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
+                            entry_index=i,
+                            entry_atr=_entry_atr_for(i, flip_kind is not None),
                         )
                         start_funding_clock(pos, flip_kind, c_close_ms)
                     else:
@@ -1685,6 +1855,8 @@ def run_backtest(
                                         re_px,
                                         entry_reason=RULE_ENTRY_REASON[cur],
                                         entry_detail=format_entry_detail(cur, i, re_fired, re_kind is not None),
+                                        entry_index=i,
+                                        entry_atr=_entry_atr_for(i, re_kind is not None),
                                     )
                                     start_funding_clock(pos, re_kind, c_close_ms)
                                 if pos is None:
@@ -1702,6 +1874,8 @@ def run_backtest(
                                 flip_px,
                                 entry_reason=RULE_ENTRY_REASON[opp],
                                 entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
+                                entry_index=i,
+                                entry_atr=_entry_atr_for(i, flip_kind is not None),
                             )
                             start_funding_clock(pos, flip_kind, c_close_ms)
                 if pos is not None:

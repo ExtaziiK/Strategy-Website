@@ -229,6 +229,12 @@ function priceOverlays(keys: string[]): Overlay[] {
   };
   keysWith(keys, "ema_").forEach((key, i) => overlays.push(single(key, emaColor(baseOf(key), i))));
   keysWith(keys, "sma_").forEach((key, i) => overlays.push(single(key, smaColor(i))));
+  keysWith(keys, "vwap_").forEach((key) => overlays.push(single(key, CHART.vwap)));
+  keysWith(keys, "supertrend_")
+    .filter((key) => !baseOf(key).startsWith("supertrend_dir_"))
+    .forEach((key) => overlays.push(single(key, CHART.supertrend)));
+  keysWith(keys, "ichimoku_tenkan_").forEach((key) => overlays.push(single(key, CHART.ichimokuTenkan)));
+  keysWith(keys, "ichimoku_kijun_").forEach((key) => overlays.push(single(key, CHART.ichimokuKijun)));
   // An MTF price rule's own series ("close@1d"): the exact level the rule compared against.
   keysWith(keys, "close").forEach((key) => {
     if (tfOf(key) !== "") overlays.push(single(key, CHART.bbMiddle));
@@ -245,6 +251,20 @@ function priceOverlays(keys: string[]): Overlay[] {
       key: `bb:${period}${sfx}`,
       label: `BB ${period}${tf ? ` (${tf.toUpperCase()})` : ""}`,
       color: CHART.bbUpper,
+      dashed: true,
+      parts,
+    });
+  }
+  for (const { period, tf } of bandGroups(keys, ["keltner_upper_", "keltner_lower_"])) {
+    const sfx = tf ? `@${tf}` : "";
+    const parts: OverlayPart[] = [
+      { key: `keltner_upper_${period}${sfx}`, label: "Upper", color: CHART.keltner, style: LineStyle.Dashed, stepped: !!tf },
+      { key: `keltner_lower_${period}${sfx}`, label: "Lower", color: CHART.keltner, style: LineStyle.Dashed, stepped: !!tf },
+    ].filter((part) => keys.includes(part.key));
+    overlays.push({
+      key: `keltner:${period}${sfx}`,
+      label: `Keltner ${period}${tf ? ` (${tf.toUpperCase()})` : ""}`,
+      color: CHART.keltner,
       dashed: true,
       parts,
     });
@@ -305,8 +325,9 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  // ATR is also computed for the trailing stop, so it only gets a pane when a rule refers to it.
-  const atrKeys = keysWith(keys, "atr_").filter((key) => used.has(key));
+  // ATR is also computed for ATR stops, so it only gets a pane when a rule refers to it.
+  // Exclude "atr_pct_*" which shares the "atr_" prefix and has its own percentage pane below.
+  const atrKeys = keysWith(keys, "atr_").filter((key) => !baseOf(key).startsWith("atr_pct_") && used.has(key));
   if (atrKeys.length) {
     panes.push({
       id: "atr",
@@ -316,6 +337,175 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
       precision: 2,
       money: true,
       format: formatPrice,
+    });
+  }
+
+  const atrPctKeys = keysWith(keys, "atr_pct_");
+  if (atrPctKeys.length) {
+    panes.push({
+      id: "atr_pct",
+      kind: "lines",
+      series: atrPctKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.atrPct })),
+      levels: ruleLevels(config, ["atr_pct"], []),
+      precision: 2,
+      format: (v) => `${v.toFixed(2)}%`,
+    });
+  }
+
+  const stDirKeys = keysWith(keys, "supertrend_dir_");
+  if (stDirKeys.length) {
+    panes.push({
+      id: "supertrend_dir",
+      kind: "lines",
+      series: stDirKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.supertrendDir })),
+      levels: [0],
+      range: [-1.2, 1.2],
+      precision: 0,
+      format: (v) => (v > 0 ? "+1 Bull" : v < 0 ? "−1 Bear" : "0"),
+    });
+  }
+
+  const cciKeys = keysWith(keys, "cci_");
+  if (cciKeys.length) {
+    panes.push({
+      id: "cci",
+      kind: "lines",
+      series: cciKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.cci })),
+      levels: ruleLevels(config, ["cci"], [-100, 100], [0]),
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  const williamsKeys = keysWith(keys, "williams_r_");
+  if (williamsKeys.length) {
+    panes.push({
+      id: "williams_r",
+      kind: "lines",
+      series: williamsKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.williamsR })),
+      levels: ruleLevels(config, ["williams_r"], [-80, -20]),
+      range: [-100, 0],
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  const mfiKeys = keysWith(keys, "mfi_");
+  if (mfiKeys.length) {
+    panes.push({
+      id: "mfi",
+      kind: "lines",
+      series: mfiKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.mfi })),
+      levels: ruleLevels(config, ["mfi"], [20, 80]),
+      range: [0, 100],
+      precision: 1,
+      format: decimals(1),
+    });
+  }
+
+  const cmfKeys = keysWith(keys, "cmf_");
+  if (cmfKeys.length) {
+    panes.push({
+      id: "cmf",
+      kind: "lines",
+      series: cmfKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.cmf })),
+      levels: ruleLevels(config, ["cmf"], [0], [0]),
+      range: [-1, 1],
+      precision: 2,
+      format: decimals(2),
+    });
+  }
+
+  const bbWidthKeys = keysWith(keys, "bb_width_");
+  if (bbWidthKeys.length) {
+    panes.push({
+      id: "bb_width",
+      kind: "lines",
+      series: bbWidthKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.bbWidth })),
+      levels: ruleLevels(config, ["bb_width"], []),
+      precision: 2,
+      format: (v) => `${v.toFixed(2)}%`,
+    });
+  }
+
+  const bbPctBKeys = keysWith(keys, "bb_pct_b_");
+  if (bbPctBKeys.length) {
+    panes.push({
+      id: "bb_pct_b",
+      kind: "lines",
+      series: bbPctBKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.bbPctB })),
+      levels: ruleLevels(config, ["bb_pct_b"], [0, 100]),
+      precision: 1,
+      format: (v) => `${v.toFixed(1)}%`,
+    });
+  }
+
+  const zscoreKeys = keysWith(keys, "zscore_");
+  if (zscoreKeys.length) {
+    panes.push({
+      id: "zscore",
+      kind: "lines",
+      series: zscoreKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.zscore })),
+      levels: ruleLevels(config, ["zscore"], [-2, 0, 2], [0]),
+      precision: 2,
+      format: (v) => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(2)}σ`,
+    });
+  }
+
+  const fundingKeys = keysNamed(keys, "funding_rate");
+  if (fundingKeys.length) {
+    panes.push({
+      id: "funding_rate",
+      kind: "lines",
+      series: fundingKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.fundingRate })),
+      levels: ruleLevels(config, ["funding_rate"], [0], [0]),
+      precision: 4,
+      format: (v) => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(4)}%/8h`,
+    });
+  }
+
+  const newsSentKeys = keysNamed(keys, "news_sentiment");
+  if (newsSentKeys.length) {
+    const guardLevels = [
+      ...(config.news_block_long_below != null ? [config.news_block_long_below] : []),
+      ...(config.news_block_short_above != null ? [config.news_block_short_above] : []),
+    ];
+    panes.push({
+      id: "news_sentiment",
+      kind: "lines",
+      series: newsSentKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.newsSentiment })),
+      levels: ruleLevels(config, ["news_sentiment"], [-50, 0, 50], [0, ...guardLevels]),
+      range: [-100, 100],
+      precision: 0,
+      format: (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(0)}`,
+    });
+  }
+
+  const newsShockKeys = keysNamed(keys, "news_shock");
+  if (newsShockKeys.length) {
+    const shockLevels = config.news_emergency_exit_score
+      ? [-config.news_emergency_exit_score, 0, config.news_emergency_exit_score]
+      : [-60, 0, 60];
+    panes.push({
+      id: "news_shock",
+      kind: "lines",
+      series: newsShockKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.newsShock })),
+      levels: ruleLevels(config, ["news_shock"], shockLevels, [0]),
+      range: [-100, 100],
+      precision: 0,
+      format: (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(0)}`,
+    });
+  }
+
+  const newsVolKeys = keysNamed(keys, "news_volume");
+  if (newsVolKeys.length) {
+    panes.push({
+      id: "news_volume",
+      kind: "lines",
+      series: newsVolKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.newsVolume })),
+      levels: ruleLevels(config, ["news_volume"], [1, 2], [1]),
+      precision: 2,
+      format: (v) => `${v.toFixed(2)}×`,
     });
   }
 

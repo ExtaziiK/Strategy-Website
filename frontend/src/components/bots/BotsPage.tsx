@@ -13,6 +13,7 @@ import { cn, errorMessage, formatPct, formatPrice, formatSignedUsd, formatUsd } 
 import { useLiveMids } from "@/lib/hyperliquid-ws";
 import { cachedStrategies } from "@/lib/store";
 import type { Strategy } from "@/lib/types";
+import { LiveNewsPulse } from "@/components/research/LiveNewsPulse";
 import { BotCard } from "./BotCard";
 import { CreateBotPanel } from "./CreateBotPanel";
 import { WalletPanel } from "./WalletPanel";
@@ -23,7 +24,7 @@ const REFRESH_MS = 15_000;
 
 type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
 type CoinFilter = "ALL" | CoinSymbol;
-type PanelKey = "deploy" | "wallets";
+type PanelKey = "deploy" | "wallets" | "news";
 
 /** `localStorage` wins: a remembered device must survive the tab that stored it. */
 function readStoredToken(): string {
@@ -666,6 +667,15 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 </Button>
                 <Button
                   size="sm"
+                  variant={openPanel === "news" ? "primary" : "secondary"}
+                  icon="news"
+                  aria-expanded={openPanel === "news"}
+                  onClick={() => setOpenPanel(openPanel === "news" ? null : "news")}
+                >
+                  News Pulse
+                </Button>
+                <Button
+                  size="sm"
                   variant={openPanel === "wallets" ? "primary" : "secondary"}
                   icon="shield"
                   aria-expanded={openPanel === "wallets"}
@@ -677,6 +687,10 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 </Button>
               </div>
             </div>
+          )}
+
+          {openPanel === "news" && (
+            <LiveNewsPulse initialCoin={coinFilter} compact />
           )}
 
           {(openPanel === "wallets" || bots.length === 0) && (

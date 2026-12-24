@@ -29,6 +29,8 @@ const EXIT_REASON_LABELS: Record<string, { label: string; color: string }> = {
   stop_loss: { label: "Stop loss", color: CHART.stopLoss },
   take_profit: { label: "Take profit", color: CHART.takeProfit },
   breakeven_stop: { label: "Profit lock", color: CHART.breakevenStop },
+  time_stop: { label: "Time stop", color: CHART.signal },
+  news_shock: { label: "News shock", color: CHART.stopLoss },
   max_drawdown: { label: "Max drawdown", color: CHART.stop },
   liquidation: { label: "Liquidation", color: CHART.stopLoss },
   end_of_data: { label: "End of data", color: CHART.text },
@@ -66,6 +68,10 @@ function fallbackExitDetail(trade: TradeRecord, config: StrategyConfig): string 
       ? `Profit-lock stop (+${config.breakeven_offset_pct}% from entry; armed at +${config.breakeven_trigger_pct}%)`
       : `Breakeven stop (entry price; armed at +${config.breakeven_trigger_pct}%)`;
   }
+  if (reason === "time_stop" && config.time_stop_candles) {
+    return `Time stop (${config.time_stop_candles} candles held)`;
+  }
+  if (reason === "news_shock") return "Emergency exit on breaking news shock";
   if (reason === "max_drawdown" && config.max_drawdown_pct) return `Max drawdown limit (-${config.max_drawdown_pct}%)`;
   if (reason === "liquidation") return "Isolated margin liquidation";
   if (reason === "end_of_data") return "Closed at end of backtest period";

@@ -93,7 +93,7 @@ def test_rules_are_normalised(api):
     }
     saved = create(api, config=config)["config"]
     assert saved["buy_rules"][0] == {"indicator": "ema", "params": {"period": 50}, "comparator": "crosses_above",
-                                     "value": "ema_200", "delta_pct": 0.0, "timeframe": None}
+                                     "value": "ema_200", "delta_pct": 0.0, "timeframe": None, "confirm_bars": 1}
     assert saved["sell_rules"][0]["params"] == {} and saved["sell_rules"][0]["value"] == 100.5
     assert saved["trailing_stop_atr"] is None
 
@@ -102,7 +102,7 @@ def test_rules_are_normalised(api):
     ({"timeframe": "15m"}, "timeframe"),
     ({"buy_rules": [{"indicator": "rsi", "params": {"period": 0}, "comparator": "<", "value": 30}]}, "period"),
     ({"buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": "banana"}]}, "banana"),
-    ({"buy_rules": [{"indicator": "vwap", "params": {}, "comparator": "<", "value": 1}]}, "indicator"),
+    ({"buy_rules": [{"indicator": "bogus_ind", "params": {}, "comparator": "<", "value": 1}]}, "indicator"),
     ({"buy_rules": [{"indicator": "rsi", "params": {}, "comparator": "<=", "value": 1}]}, "comparator"),
     ({"initial_balance": 0}, "initial_balance"),
     ({"position_size_pct": 150}, "position_size_pct"),
@@ -367,7 +367,7 @@ def test_short_only_strategy_round_trips_without_buy_rules(api):
 
 def test_short_backtest_reports_engine_v3_and_short_trades(api):
     body = api.post("/backtest/", json={"config": SHORT_CONFIG}).json()
-    assert body["engine_version"] == 5
+    assert body["engine_version"] == 6
     result = body["result"]
     assert result["total_trades"] > 0
     assert (result["long_trades"], result["short_trades"]) == (0, result["total_trades"])
@@ -531,7 +531,7 @@ def fake_htf_market(monkeypatch):
 
 def test_backtest_reports_engine_v5(api):
     body = api.post("/backtest/", json={"config": RSI_CONFIG}).json()
-    assert body["engine_version"] == 5
+    assert body["engine_version"] == 6
     assert body["result"]["total_funding"] == 0.0
     assert body["result"]["total_slippage"] == 0.0
     assert all(t["funding_pnl"] == 0.0 for t in body["result"]["trades"])

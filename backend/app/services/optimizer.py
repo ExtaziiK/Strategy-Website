@@ -66,16 +66,20 @@ log = logging.getLogger(__name__)
 # Sweeping any of these changes *where inside a candle* execution happens, so the finer sub-candles
 # have to be downloaded even when the base config would not have needed them.
 INTRABAR_CONFIG_PARAMS = frozenset({
-    "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "trailing_stop_atr",
+    "stop_loss_pct", "take_profit_pct", "stop_loss_atr", "take_profit_atr",
+    "trailing_stop_pct", "trailing_stop_atr",
     "max_drawdown_pct", "breakeven_trigger_pct", "leverage",
 })
 
 # Config fields that are whole numbers of candles rather than a continuous amount.
-INTEGER_CONFIG_PARAMS = frozenset({"cooldown_candles", "trailing_stop_atr_period"})
+INTEGER_CONFIG_PARAMS = frozenset({"cooldown_candles", "trailing_stop_atr_period", "time_stop_candles"})
 
 CONFIG_LABELS = {
     "stop_loss_pct": "Stop loss (%)",
     "take_profit_pct": "Take profit (%)",
+    "stop_loss_atr": "ATR stop loss (x ATR)",
+    "take_profit_atr": "ATR take profit (x ATR)",
+    "time_stop_candles": "Time stop (candles)",
     "trailing_stop_atr": "Trailing stop (x ATR)",
     "trailing_stop_atr_period": "Trailing stop ATR period",
     "trailing_stop_pct": "Trailing stop (%)",
@@ -105,10 +109,29 @@ INDICATOR_LABELS = {
     "bb_upper": "BB Upper",
     "bb_middle": "BB Mid",
     "bb_lower": "BB Lower",
+    "bb_width": "BB Width",
+    "bb_pct_b": "BB %B",
     "donchian_high": "Donchian High",
     "donchian_low": "Donchian Low",
+    "vwap": "VWAP",
+    "supertrend": "Supertrend",
+    "supertrend_dir": "Supertrend Dir",
+    "keltner_upper": "Keltner Upper",
+    "keltner_lower": "Keltner Lower",
+    "ichimoku_tenkan": "Tenkan-sen",
+    "ichimoku_kijun": "Kijun-sen",
     "stoch_k": "Stoch %K",
     "stoch_d": "Stoch %D",
+    "cci": "CCI",
+    "williams_r": "Williams %R",
+    "mfi": "MFI",
+    "cmf": "CMF",
+    "atr_pct": "ATR %",
+    "zscore": "Z-Score",
+    "funding_rate": "Funding Rate",
+    "news_sentiment": "News Sentiment",
+    "news_volume": "News Volume",
+    "news_shock": "News Shock",
     "macd": "MACD",
     "macd_signal": "MACD Signal",
     "macd_hist": "MACD Hist",
@@ -356,6 +379,8 @@ def _needs_intrabar(config: StrategyConfig, rules: list) -> bool:
     return bool(
         config.stop_loss_pct
         or config.take_profit_pct
+        or getattr(config, "stop_loss_atr", None)
+        or getattr(config, "take_profit_atr", None)
         or config.trailing_stop_pct
         or config.trailing_stop_atr
         or config.max_drawdown_pct
@@ -410,9 +435,22 @@ def ensure_missing_indicators(market: _Market, config: StrategyConfig) -> None:
     Mutates ``market.df`` in place so every later candidate reuses the work.
     """
     rules = _active_rules(config)
-    extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    needs_atr = bool(
+        config.trailing_stop_atr
+        or getattr(config, "stop_loss_atr", None)
+        or getattr(config, "take_profit_atr", None)
+    )
+    needs_news = (
+        getattr(config, "news_block_long_below", None) is not None
+        or getattr(config, "news_block_short_above", None) is not None
+        or bool(getattr(config, "news_emergency_exit_score", None))
+    )
+    extra = [f"atr_{config.trailing_stop_atr_period}"] if needs_atr else []
+    if needs_news:
+        extra.append("news_sentiment")
     compute_mtf_indicators(
-        market.df, rules, market.coin, market.timeframe, extra, htf_cache=market.htf_cache,
+        market.df, rules, market.coin, market.timeframe, extra,
+        htf_cache=market.htf_cache, exchange=getattr(config, "exchange", "binance"),
     )
 
 

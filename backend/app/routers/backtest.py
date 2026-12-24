@@ -38,18 +38,31 @@ PRICE_SERIES_PREFIXES = (
     "ema_", "sma_", "atr_",
     "bb_upper_", "bb_middle_", "bb_lower_",
     "donchian_high_", "donchian_low_",
+    "vwap_", "supertrend_",
+    "keltner_upper_", "keltner_lower_",
+    "ichimoku_tenkan_", "ichimoku_kijun_",
 )
+# Prefixes that share a stem with PRICE_SERIES_PREFIXES ("atr_", "supertrend_") but are NOT priced
+# in dollars: atr_pct_* is a percentage and supertrend_dir_* is +1 / -1.
+NON_PRICE_PREFIXES = ("atr_pct_", "supertrend_dir_")
 PRICE_SCALED_COLUMNS = ("macd", "macd_signal", "macd_hist")
+HIGH_PRECISION_COLUMNS = ("funding_rate",)
 
 CHART_COLUMN_PREFIXES = (
-    "ema_", "sma_", "rsi_", "atr_",
-    "bb_upper_", "bb_middle_", "bb_lower_",
+    "ema_", "sma_", "rsi_", "atr_", "atr_pct_",
+    "bb_upper_", "bb_middle_", "bb_lower_", "bb_width_", "bb_pct_b_",
     "donchian_high_", "donchian_low_",
+    "vwap_", "supertrend_", "supertrend_dir_",
+    "keltner_upper_", "keltner_lower_",
+    "ichimoku_tenkan_", "ichimoku_kijun_",
     "stoch_k_", "stoch_d_",
     "adx_", "roc_", "volume_ratio_", "drawdown_",
+    "cci_", "williams_r_", "mfi_", "cmf_", "zscore_",
 )
 CHART_COLUMNS = (
     "macd", "macd_signal", "macd_hist", "fear_greed",
+    "funding_rate",
+    "news_sentiment", "news_volume", "news_shock",
     "halving_days", "days_since_halving", "days_to_halving",
     "month_of_year", "day_of_week", "day_of_month",
 )
@@ -167,14 +180,23 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
         # indicator they are, and labels them by the timeframe they were computed on.
         base = col.split("@", 1)[0]
         if base.startswith(CHART_COLUMN_PREFIXES) or base in CHART_COLUMNS:
-            dec = max(2, px_dec) if (base.startswith(PRICE_SERIES_PREFIXES) or base in PRICE_SCALED_COLUMNS) else 2
+            is_price = (
+                (base.startswith(PRICE_SERIES_PREFIXES) and not base.startswith(NON_PRICE_PREFIXES))
+                or base in PRICE_SCALED_COLUMNS
+            )
+            if base in HIGH_PRECISION_COLUMNS:
+                dec = 4
+            elif is_price:
+                dec = max(2, px_dec)
+            else:
+                dec = 2
             indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), dec)
         elif base == "close" and col != "close":
             # "close@1d": an MTF price rule's own series, so the chart can draw the level the rule
             # actually compared against. The base "close" stays out; it is already the candles.
             indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), px_dec)
     payload = {
-        "engine_version": 5,
+        "engine_version": 6,
         "coin": spec.symbol,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
@@ -194,6 +216,22 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
                         ("breakeven_stop", output.breakeven_level)):
         if np.isfinite(series).any():
             payload[key] = np.round(series, px_dec)
+    news_events = df.attrs.get("news_events")
+    if news_events:
+        payload["news_events"] = [
+            {
+                "id": ev.id,
+                "timestamp": _iso(ev.published_ms),
+                "title": ev.title,
+                "source": ev.source,
+                "url": ev.url,
+                "coins": list(ev.coins),
+                "sentiment": ev.sentiment,
+                "impact": ev.impact,
+                "category": ev.category,
+            }
+            for ev in news_events
+        ]
     return payload
 
 
@@ -225,7 +263,15 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    needs_atr = bool(config.trailing_stop_atr or config.stop_loss_atr or config.take_profit_atr)
+    needs_news = (
+        getattr(config, "news_block_long_below", None) is not None
+        or getattr(config, "news_block_short_above", None) is not None
+        or bool(getattr(config, "news_emergency_exit_score", None))
+    )
+    extra = [f"atr_{config.trailing_stop_atr_period}"] if needs_atr else []
+    if needs_news:
+        extra.append("news_sentiment")
     # Only the active direction's rules: switching "both" back to "long" should not keep
     # rendering the short side's indicators on the chart.
     rules = []
@@ -234,9 +280,9 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     if config.direction in ("short", "both"):
         rules += config.short_rules + config.cover_rules + config.short_filters
     try:
-        # Sentiment indicators and higher-timeframe candles are fetched on demand, so this can
-        # fail on the network too.
-        df = compute_mtf_indicators(df, rules, coin, config.timeframe, extra)
+        # Sentiment indicators, funding rates and higher-timeframe candles are fetched on demand,
+        # so this can fail on the network too.
+        df = compute_mtf_indicators(df, rules, coin, config.timeframe, extra, exchange=config.exchange)
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
@@ -245,6 +291,8 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     needs_intrabar = bool(
         config.stop_loss_pct
         or config.take_profit_pct
+        or config.stop_loss_atr
+        or config.take_profit_atr
         or config.trailing_stop_pct
         or config.trailing_stop_atr
         or config.max_drawdown_pct

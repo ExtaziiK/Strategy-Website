@@ -7,7 +7,14 @@ import { NumberInput } from "@/components/ui/number-input";
 import { Segmented, Switch } from "@/components/ui/segmented";
 import { COINS, coinMeta } from "@/lib/coins";
 import { cn, splitTimeframe } from "@/lib/format";
-import { defaultRule, newRuleId, type Draft, type DraftConfig, type DraftRule } from "@/lib/rules";
+import {
+  MAX_TIME_STOP_CANDLES,
+  defaultRule,
+  newRuleId,
+  type Draft,
+  type DraftConfig,
+  type DraftRule,
+} from "@/lib/rules";
 import {
   DIRECTIONS,
   EXCHANGES,
@@ -615,6 +622,74 @@ export function StrategyForm({
           </RiskRow>
 
           <RiskRow
+            label="Stop loss (ATR)"
+            hint="Volatility-adjusted stop loss anchored to ATR at entry (combines with % SL; tighter wins)"
+            checked={c.stop_loss_atr !== null}
+            onToggle={(on) => setConfig({ stop_loss_atr: on ? 2 : null })}
+            error={errors.stop_loss_atr}
+          >
+            {c.stop_loss_atr !== null && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Distance">
+                  <NumberInput
+                    aria-label="Stop loss distance in ATRs"
+                    suffix="× ATR"
+                    min={0.1}
+                    max={50}
+                    step={0.25}
+                    value={c.stop_loss_atr}
+                    onChange={(stop_loss_atr) => setConfig({ stop_loss_atr })}
+                  />
+                </Field>
+                <Field label="ATR period">
+                  <NumberInput
+                    aria-label="ATR period"
+                    integer
+                    min={1}
+                    max={1000}
+                    value={c.trailing_stop_atr_period}
+                    onChange={(trailing_stop_atr_period) => setConfig({ trailing_stop_atr_period })}
+                  />
+                </Field>
+              </div>
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Take profit (ATR)"
+            hint="Volatility-adjusted profit target anchored to ATR at entry (combines with % TP; nearer wins)"
+            checked={c.take_profit_atr !== null}
+            onToggle={(on) => setConfig({ take_profit_atr: on ? 4 : null })}
+            error={errors.take_profit_atr}
+          >
+            {c.take_profit_atr !== null && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Target">
+                  <NumberInput
+                    aria-label="Take profit distance in ATRs"
+                    suffix="× ATR"
+                    min={0.1}
+                    max={100}
+                    step={0.5}
+                    value={c.take_profit_atr}
+                    onChange={(take_profit_atr) => setConfig({ take_profit_atr })}
+                  />
+                </Field>
+                <Field label="ATR period">
+                  <NumberInput
+                    aria-label="ATR period"
+                    integer
+                    min={1}
+                    max={1000}
+                    value={c.trailing_stop_atr_period}
+                    onChange={(trailing_stop_atr_period) => setConfig({ trailing_stop_atr_period })}
+                  />
+                </Field>
+              </div>
+            )}
+          </RiskRow>
+
+          <RiskRow
             label="Profit-lock / breakeven stop (%)"
             hint="Once price moves this far in your favour, lock the stop at or above entry"
             checked={c.breakeven_trigger_pct !== null}
@@ -735,6 +810,28 @@ export function StrategyForm({
           <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">Time stop (candles)</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-faint">
+                  Force-exit open positions at candle close after holding this many bars (0 = off)
+                </p>
+              </div>
+              <NumberInput
+                size="sm"
+                aria-label="Maximum holding time in candles"
+                integer
+                min={0}
+                max={MAX_TIME_STOP_CANDLES}
+                value={c.time_stop_candles}
+                onChange={(time_stop_candles) => setConfig({ time_stop_candles })}
+                className="w-20 shrink-0"
+              />
+            </div>
+            {errors.time_stop_candles && <p className="mt-1.5 text-xs text-down">{errors.time_stop_candles}</p>}
+          </div>
+
+          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Re-entry cooldown</p>
                 <p className="mt-0.5 text-[11px] leading-4 text-faint">Candles to wait after closing a trade before re-entering</p>
               </div>
@@ -751,6 +848,71 @@ export function StrategyForm({
             </div>
             {errors.cooldown_candles && <p className="mt-1.5 text-xs text-down">{errors.cooldown_candles}</p>}
           </div>
+        </div>
+      </Section>
+
+      <Section
+        title="News reactor"
+        hint="Automatically react to breaking crypto & macro headlines in both backtests and live bots (zero lookahead)"
+      >
+        <div className="space-y-2">
+          <RiskRow
+            label="Block longs on bearish news"
+            hint="Pause new long entries while 24h news sentiment sits below this score (−100..+100)"
+            checked={c.news_block_long_below !== null}
+            onToggle={(on) => setConfig({ news_block_long_below: on ? -30 : null })}
+            error={errors.news_block_long_below}
+          >
+            {c.news_block_long_below !== null && (
+              <NumberInput
+                aria-label="Minimum news sentiment to allow long entries"
+                min={-100}
+                max={100}
+                step={5}
+                value={c.news_block_long_below}
+                onChange={(news_block_long_below) => setConfig({ news_block_long_below })}
+              />
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Block shorts on bullish news"
+            hint="Pause new short entries while 24h news sentiment sits above this score (−100..+100)"
+            checked={c.news_block_short_above !== null}
+            onToggle={(on) => setConfig({ news_block_short_above: on ? 30 : null })}
+            error={errors.news_block_short_above}
+          >
+            {c.news_block_short_above !== null && (
+              <NumberInput
+                aria-label="Maximum news sentiment to allow short entries"
+                min={-100}
+                max={100}
+                step={5}
+                value={c.news_block_short_above}
+                onChange={(news_block_short_above) => setConfig({ news_block_short_above })}
+              />
+            )}
+          </RiskRow>
+
+          <RiskRow
+            label="Emergency exit on news shock"
+            hint="Close longs on bearish shock (≤ −N) or shorts on bullish shock (≥ +N) — reacts live within 15s"
+            checked={c.news_emergency_exit_score !== null}
+            onToggle={(on) => setConfig({ news_emergency_exit_score: on ? 65 : null })}
+            error={errors.news_emergency_exit_score}
+          >
+            {c.news_emergency_exit_score !== null && (
+              <NumberInput
+                aria-label="Adverse news shock magnitude triggering emergency exit"
+                prefix="±"
+                min={10}
+                max={100}
+                step={5}
+                value={c.news_emergency_exit_score}
+                onChange={(news_emergency_exit_score) => setConfig({ news_emergency_exit_score })}
+              />
+            )}
+          </RiskRow>
         </div>
       </Section>
     </div>

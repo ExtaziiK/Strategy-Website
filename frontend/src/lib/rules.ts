@@ -24,11 +24,17 @@ export const INDICATOR_GROUPS: IndicatorGroup[] = [
       { value: "price", label: "Price" },
       { value: "ema", label: "EMA" },
       { value: "sma", label: "SMA" },
+      { value: "vwap", label: "VWAP (rolling)" },
+      { value: "supertrend", label: "Supertrend" },
       { value: "bb_upper", label: "Bollinger Upper" },
       { value: "bb_middle", label: "Bollinger Middle" },
       { value: "bb_lower", label: "Bollinger Lower" },
+      { value: "keltner_upper", label: "Keltner Upper" },
+      { value: "keltner_lower", label: "Keltner Lower" },
       { value: "donchian_high", label: "Donchian High" },
       { value: "donchian_low", label: "Donchian Low" },
+      { value: "ichimoku_tenkan", label: "Ichimoku Tenkan" },
+      { value: "ichimoku_kijun", label: "Ichimoku Kijun" },
     ],
   },
   {
@@ -40,21 +46,36 @@ export const INDICATOR_GROUPS: IndicatorGroup[] = [
       { value: "macd_hist", label: "MACD hist" },
       { value: "stoch_k", label: "Stochastic %K" },
       { value: "stoch_d", label: "Stochastic %D" },
+      { value: "cci", label: "CCI" },
+      { value: "williams_r", label: "Williams %R" },
+      { value: "mfi", label: "Money Flow Index (MFI)" },
+      { value: "cmf", label: "Chaikin Money Flow" },
       { value: "roc", label: "Rate of Change %" },
+      { value: "zscore", label: "Z-Score" },
     ],
   },
   {
     label: "Volatility, Trend & Volume",
     options: [
+      { value: "supertrend_dir", label: "Supertrend Direction (+1/−1)" },
       { value: "atr", label: "ATR" },
+      { value: "atr_pct", label: "ATR % of Price" },
+      { value: "bb_width", label: "Bollinger Width %" },
+      { value: "bb_pct_b", label: "Bollinger %B" },
       { value: "adx", label: "ADX" },
       { value: "volume_ratio", label: "Volume Ratio" },
       { value: "drawdown", label: "Drawdown from High %" },
     ],
   },
   {
-    label: "Sentiment",
-    options: [{ value: "fear_greed", label: "Fear & Greed Index" }],
+    label: "Sentiment & News",
+    options: [
+      { value: "news_sentiment", label: "News Sentiment (−100..+100)" },
+      { value: "news_shock", label: "News Shock (−100..+100)" },
+      { value: "news_volume", label: "News Volume Spike (×)" },
+      { value: "fear_greed", label: "Fear & Greed Index" },
+      { value: "funding_rate", label: "Perp Funding Rate (%/8h)" },
+    ],
   },
   {
     label: "Events & Cycles",
@@ -96,10 +117,27 @@ export const DEFAULT_PERIODS: Record<string, number> = {
   roc: 14,
   volume_ratio: 20,
   drawdown: 90,
+  vwap: 20,
+  supertrend: 10,
+  supertrend_dir: 10,
+  keltner_upper: 20,
+  keltner_lower: 20,
+  ichimoku_tenkan: 9,
+  ichimoku_kijun: 26,
+  cci: 20,
+  williams_r: 14,
+  mfi: 14,
+  cmf: 20,
+  atr_pct: 14,
+  bb_width: 20,
+  bb_pct_b: 20,
+  zscore: 20,
 };
 
 export const PERIOD_INDICATORS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_PERIODS));
 export const MAX_PERIOD = 1000;
+export const MAX_CONFIRM_BARS = 20;
+export const MAX_TIME_STOP_CANDLES = 2000;
 
 // ── Multi-timeframe rules (engine v5) ─────────────────────────────────────────
 
@@ -132,6 +170,7 @@ export const BOUNDED_INDICATORS: ReadonlySet<string> = new Set([
   "stoch_k",
   "stoch_d",
   "adx",
+  "mfi",
   "fear_greed",
   "drawdown",
 ]);
@@ -141,23 +180,42 @@ export type ValueKind =
   | "price"
   | "ema"
   | "sma"
+  | "vwap"
+  | "supertrend"
+  | "supertrend_dir"
   | "bb_upper"
   | "bb_middle"
   | "bb_lower"
+  | "keltner_upper"
+  | "keltner_lower"
   | "donchian_high"
   | "donchian_low"
+  | "ichimoku_tenkan"
+  | "ichimoku_kijun"
   | "rsi"
   | "stoch_k"
   | "stoch_d"
   | "macd"
   | "macd_signal"
   | "macd_hist"
+  | "cci"
+  | "williams_r"
+  | "mfi"
+  | "cmf"
   | "atr"
+  | "atr_pct"
+  | "bb_width"
+  | "bb_pct_b"
   | "adx"
   | "roc"
+  | "zscore"
   | "volume_ratio"
   | "drawdown"
   | "fear_greed"
+  | "funding_rate"
+  | "news_sentiment"
+  | "news_volume"
+  | "news_shock"
   | "halving_days"
   | "days_since_halving"
   | "days_to_halving"
@@ -170,23 +228,42 @@ const KIND_LABELS: Record<ValueKind, string> = {
   price: "Price",
   ema: "EMA",
   sma: "SMA",
+  vwap: "VWAP",
+  supertrend: "Supertrend",
+  supertrend_dir: "Supertrend Dir",
   bb_upper: "Bollinger Upper",
   bb_middle: "Bollinger Middle",
   bb_lower: "Bollinger Lower",
+  keltner_upper: "Keltner Upper",
+  keltner_lower: "Keltner Lower",
   donchian_high: "Donchian High",
   donchian_low: "Donchian Low",
+  ichimoku_tenkan: "Ichimoku Tenkan",
+  ichimoku_kijun: "Ichimoku Kijun",
   rsi: "RSI",
   stoch_k: "Stochastic %K",
   stoch_d: "Stochastic %D",
   macd: "MACD",
   macd_signal: "MACD signal",
   macd_hist: "MACD hist",
+  cci: "CCI",
+  williams_r: "Williams %R",
+  mfi: "MFI",
+  cmf: "CMF",
   atr: "ATR",
+  atr_pct: "ATR %",
+  bb_width: "Bollinger Width %",
+  bb_pct_b: "Bollinger %B",
   adx: "ADX",
   roc: "Rate of Change %",
+  zscore: "Z-Score",
   volume_ratio: "Volume Ratio",
   drawdown: "Drawdown from High %",
   fear_greed: "Fear & Greed Index",
+  funding_rate: "Funding Rate %/8h",
+  news_sentiment: "News Sentiment",
+  news_volume: "News Volume",
+  news_shock: "News Shock",
   halving_days: "Days from BTC Halving",
   days_since_halving: "Days since Halving",
   days_to_halving: "Days to next Halving",
@@ -198,15 +275,28 @@ const KIND_LABELS: Record<ValueKind, string> = {
 /** Indicators that share a unit, so a comparison (and a sensible sweep range) makes sense. */
 export type Family =
   | "price"
+  | "supertrend_dir"
   | "rsi"
   | "stoch"
   | "macd"
+  | "cci"
+  | "williams_r"
+  | "mfi"
+  | "cmf"
   | "atr"
+  | "atr_pct"
+  | "bb_width"
+  | "bb_pct_b"
   | "adx"
   | "roc"
+  | "zscore"
   | "volume_ratio"
   | "drawdown"
   | "fear_greed"
+  | "funding_rate"
+  | "news_sentiment"
+  | "news_volume"
+  | "news_shock"
   | "halving_days"
   | "halving_distance"
   | "month_of_year"
@@ -217,23 +307,42 @@ const FAMILIES: Record<string, Family> = {
   price: "price",
   ema: "price",
   sma: "price",
+  vwap: "price",
+  supertrend: "price",
+  supertrend_dir: "supertrend_dir",
   bb_upper: "price",
   bb_middle: "price",
   bb_lower: "price",
+  keltner_upper: "price",
+  keltner_lower: "price",
   donchian_high: "price",
   donchian_low: "price",
+  ichimoku_tenkan: "price",
+  ichimoku_kijun: "price",
   rsi: "rsi",
   stoch_k: "stoch",
   stoch_d: "stoch",
   macd: "macd",
   macd_signal: "macd",
   macd_hist: "macd",
+  cci: "cci",
+  williams_r: "williams_r",
+  mfi: "mfi",
+  cmf: "cmf",
   atr: "atr",
+  atr_pct: "atr_pct",
+  bb_width: "bb_width",
+  bb_pct_b: "bb_pct_b",
   adx: "adx",
   roc: "roc",
+  zscore: "zscore",
   volume_ratio: "volume_ratio",
   drawdown: "drawdown",
   fear_greed: "fear_greed",
+  funding_rate: "funding_rate",
+  news_sentiment: "news_sentiment",
+  news_volume: "news_volume",
+  news_shock: "news_shock",
   halving_days: "halving_days",
   days_since_halving: "halving_distance",
   days_to_halving: "halving_distance",
@@ -247,16 +356,45 @@ export function family(indicator: string): Family {
 }
 
 const FAMILY_KINDS: Record<Family, ValueKind[]> = {
-  price: ["number", "price", "ema", "sma", "bb_upper", "bb_middle", "bb_lower", "donchian_high", "donchian_low"],
+  price: [
+    "number",
+    "price",
+    "ema",
+    "sma",
+    "vwap",
+    "supertrend",
+    "bb_upper",
+    "bb_middle",
+    "bb_lower",
+    "keltner_upper",
+    "keltner_lower",
+    "donchian_high",
+    "donchian_low",
+    "ichimoku_tenkan",
+    "ichimoku_kijun",
+  ],
+  supertrend_dir: ["number"],
   rsi: ["number", "rsi"],
   stoch: ["number", "stoch_k", "stoch_d"],
   macd: ["number", "macd", "macd_signal", "macd_hist"],
+  cci: ["number", "cci"],
+  williams_r: ["number", "williams_r"],
+  mfi: ["number", "mfi"],
+  cmf: ["number", "cmf"],
   atr: ["number", "atr"],
+  atr_pct: ["number", "atr_pct"],
+  bb_width: ["number", "bb_width"],
+  bb_pct_b: ["number", "bb_pct_b"],
   adx: ["number", "adx"],
   roc: ["number", "roc"],
+  zscore: ["number", "zscore"],
   volume_ratio: ["number", "volume_ratio"],
   drawdown: ["number", "drawdown"],
   fear_greed: ["number"],
+  funding_rate: ["number"],
+  news_sentiment: ["number"],
+  news_volume: ["number"],
+  news_shock: ["number"],
   halving_days: ["number"],
   halving_distance: ["number", "days_since_halving", "days_to_halving"],
   month_of_year: ["number"],
@@ -280,6 +418,10 @@ const PLAIN_SERIES: ReadonlySet<string> = new Set([
   "macd_signal",
   "macd_hist",
   "fear_greed",
+  "funding_rate",
+  "news_sentiment",
+  "news_volume",
+  "news_shock",
   "halving_days",
   "days_since_halving",
   "days_to_halving",
@@ -323,16 +465,42 @@ function defaultThreshold(indicator: string): number {
       return 50;
     case "stoch":
       return 20;
+    case "cci":
+      return -100;
+    case "williams_r":
+      return -80;
+    case "mfi":
+      return 20;
+    case "cmf":
+      return 0;
+    case "supertrend_dir":
+      return 0;
     case "adx":
       return 25;
     case "roc":
       return 0;
+    case "atr_pct":
+      return 2;
+    case "bb_width":
+      return 5;
+    case "bb_pct_b":
+      return 20;
+    case "zscore":
+      return -2;
     case "volume_ratio":
       return 1.5;
     case "drawdown":
       return 20;
     case "fear_greed":
       return 25;
+    case "funding_rate":
+      return 0;
+    case "news_sentiment":
+      return 25;
+    case "news_volume":
+      return 2;
+    case "news_shock":
+      return -50;
     case "halving_days":
       return -180;
     case "halving_distance":
@@ -368,23 +536,42 @@ const DEFAULT_RULES: Record<string, [comparator: string, value: number | string]
   price: ["crosses_above", "ema_50"],
   ema: ["crosses_above", "ema_50"],
   sma: ["crosses_above", "sma_200"],
+  vwap: ["<", "price"],
+  supertrend: ["<", "price"],
+  supertrend_dir: [">", 0],
   bb_upper: ["<", "price"],
   bb_middle: ["<", "price"],
   bb_lower: [">", "price"],
+  keltner_upper: ["<", "price"],
+  keltner_lower: [">", "price"],
   donchian_high: ["<", "price"],
   donchian_low: [">", "price"],
+  ichimoku_tenkan: ["crosses_above", "ichimoku_kijun_26"],
+  ichimoku_kijun: ["<", "price"],
   rsi: ["<", 30],
   macd: ["crosses_above", "macd_signal"],
   macd_signal: ["crosses_below", "macd"],
   macd_hist: ["crosses_above", 0],
   stoch_k: ["<", 20],
   stoch_d: ["<", 20],
+  cci: ["<", -100],
+  williams_r: ["<", -80],
+  mfi: ["<", 20],
+  cmf: [">", 0],
   roc: [">", 0],
+  zscore: ["<", -2],
   atr: [">", 500],
+  atr_pct: [">", 2],
+  bb_width: ["<", 5],
+  bb_pct_b: ["<", 10],
   adx: [">", 25],
   volume_ratio: [">", 1.5],
   drawdown: [">", 20],
   fear_greed: ["<", 25],
+  funding_rate: ["<", 0],
+  news_sentiment: [">", 25],
+  news_volume: [">", 2],
+  news_shock: ["<", -50],
   halving_days: [">", -180],
   days_since_halving: ["<", 365],
   days_to_halving: ["<", 180],
@@ -415,23 +602,42 @@ const SERIES_LABELS: Record<string, string> = {
   price: "Price",
   ema: "EMA",
   sma: "SMA",
+  vwap: "VWAP",
+  supertrend: "Supertrend",
+  supertrend_dir: "Supertrend Dir",
   bb_upper: "Bollinger Upper",
   bb_middle: "Bollinger Middle",
   bb_lower: "Bollinger Lower",
+  keltner_upper: "Keltner Upper",
+  keltner_lower: "Keltner Lower",
   donchian_high: "Donchian High",
   donchian_low: "Donchian Low",
+  ichimoku_tenkan: "Tenkan-sen",
+  ichimoku_kijun: "Kijun-sen",
   rsi: "RSI",
   stoch_k: "Stoch %K",
   stoch_d: "Stoch %D",
   macd: "MACD",
   macd_signal: "MACD signal",
   macd_hist: "MACD hist",
+  cci: "CCI",
+  williams_r: "Williams %R",
+  mfi: "MFI",
+  cmf: "CMF",
   atr: "ATR",
+  atr_pct: "ATR %",
+  bb_width: "BB Width",
+  bb_pct_b: "BB %B",
   adx: "ADX",
   roc: "ROC",
+  zscore: "Z-Score",
   volume_ratio: "Volume Ratio",
   drawdown: "Drawdown",
   fear_greed: "Fear & Greed",
+  funding_rate: "Funding Rate",
+  news_sentiment: "News Sentiment",
+  news_volume: "News Volume",
+  news_shock: "News Shock",
   halving_days: "Days from Halving",
   days_since_halving: "Days since Halving",
   days_to_halving: "Days to Halving",
@@ -496,7 +702,7 @@ const COMPARATOR_TEXT: Record<string, string> = {
   crosses_below: "crosses below",
 };
 
-/** "RSI(14) < 30", "Price crosses above EMA(50) +0.5%", "[1D] EMA(50) > EMA(200)". */
+/** "RSI(14) < 30", "Price crosses above EMA(50) +0.5%", "[1D] EMA(50) > EMA(200) ×3 bars". */
 export function describeRule(rule: StrategyRule): string {
   const lhs = indicatorLabel(rule.indicator, rule.params);
   const cmp = COMPARATOR_TEXT[rule.comparator] ?? rule.comparator;
@@ -505,6 +711,10 @@ export function describeRule(rule: StrategyRule): string {
   if (rule.delta_pct && parseValue(rule.value).kind !== "number") {
     const below = rule.comparator === "<" || rule.comparator === "crosses_below";
     text += ` ${below ? "−" : "+"}${formatNumber(rule.delta_pct)}%`;
+  }
+  const confirm = Math.round(rule.confirm_bars ?? 1);
+  if (confirm > 1 && (rule.comparator === ">" || rule.comparator === "<")) {
+    text += ` ×${confirm} bars`;
   }
   return text;
 }
@@ -520,7 +730,11 @@ function protectiveExits(config: StrategyConfig): string[] {
     config.trailing_stop_atr ? `trailing stop ${formatNumber(config.trailing_stop_atr)}× ATR(${config.trailing_stop_atr_period})` : "",
     config.trailing_stop_pct ? `trailing stop ${formatNumber(config.trailing_stop_pct)}%` : "",
     config.stop_loss_pct ? `stop loss ${formatNumber(config.stop_loss_pct)}%` : "",
+    config.stop_loss_atr ? `stop loss ${formatNumber(config.stop_loss_atr)}× ATR(${config.trailing_stop_atr_period})` : "",
     config.take_profit_pct ? `take profit ${formatNumber(config.take_profit_pct)}%` : "",
+    config.take_profit_atr ? `take profit ${formatNumber(config.take_profit_atr)}× ATR(${config.trailing_stop_atr_period})` : "",
+    config.time_stop_candles ? `time stop ${config.time_stop_candles} bars` : "",
+    config.news_emergency_exit_score ? `news shock exit ±${formatNumber(config.news_emergency_exit_score)}` : "",
     config.breakeven_trigger_pct
       ? config.breakeven_offset_pct
         ? `profit-lock +${formatNumber(config.breakeven_trigger_pct)}% → +${formatNumber(config.breakeven_offset_pct)}%`
@@ -560,9 +774,18 @@ export function riskBadges(config: StrategyConfig): string[] {
   const leverage = leverageOf(config);
   if (leverage > 1) badges.push(`${formatNumber(leverage)}× leverage`);
   if (config.stop_loss_pct) badges.push(`SL ${formatNumber(config.stop_loss_pct)}%`);
+  if (config.stop_loss_atr) badges.push(`SL ${formatNumber(config.stop_loss_atr)}× ATR`);
   if (config.take_profit_pct) badges.push(`TP ${formatNumber(config.take_profit_pct)}%`);
+  if (config.take_profit_atr) badges.push(`TP ${formatNumber(config.take_profit_atr)}× ATR`);
   if (config.trailing_stop_atr) badges.push(`Trail ${formatNumber(config.trailing_stop_atr)}× ATR`);
   if (config.trailing_stop_pct) badges.push(`Trail ${formatNumber(config.trailing_stop_pct)}%`);
+  if (config.time_stop_candles) badges.push(`Time stop ${config.time_stop_candles}`);
+  if (config.news_block_long_below != null || config.news_block_short_above != null) {
+    badges.push("News guard");
+  }
+  if (config.news_emergency_exit_score) {
+    badges.push(`News exit ±${formatNumber(config.news_emergency_exit_score)}`);
+  }
   if (config.breakeven_trigger_pct) {
     badges.push(
       config.breakeven_offset_pct
@@ -608,7 +831,13 @@ type DraftOnly =
   | "breakeven_offset_pct"
   | "slippage_pct"
   | "funding_mode"
-  | "funding_rate_8h";
+  | "funding_rate_8h"
+  | "stop_loss_atr"
+  | "take_profit_atr"
+  | "time_stop_candles"
+  | "news_block_long_below"
+  | "news_block_short_above"
+  | "news_emergency_exit_score";
 
 /** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
 export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
@@ -627,6 +856,12 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   coin: CoinSymbol;
   stop_loss_pct: number | null;
   take_profit_pct: number | null;
+  stop_loss_atr: number | null;
+  take_profit_atr: number | null;
+  time_stop_candles: number;
+  news_block_long_below: number | null;
+  news_block_short_above: number | null;
+  news_emergency_exit_score: number | null;
   trailing_stop_pct: number | null;
   max_drawdown_pct: number | null;
   cooldown_candles: number;
@@ -653,12 +888,17 @@ const withId = (rule: StrategyRule): DraftRule => ({
   value: rule.value,
   delta_pct: rule.delta_pct ?? 0,
   timeframe: rule.timeframe || null,
+  confirm_bars: Math.max(1, Math.round(rule.confirm_bars ?? 1)),
   id: newRuleId(),
 });
 
 /** 0, negatives and junk all mean "off" (older configs and the editor's empty state). */
 const positive = (value: number | null | undefined): number | null =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+/** Signed thresholds (like -30 or 0) are valid; only null/undefined/NaN mean "off". */
+const finiteOrNull = (value: number | null | undefined): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
 
 const logic = (value: string | null | undefined): "and" | "or" => (value === "or" ? "or" : "and");
 
@@ -697,6 +937,12 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
       coin: coinOf(config),
       stop_loss_pct: positive(config.stop_loss_pct),
       take_profit_pct: positive(config.take_profit_pct),
+      stop_loss_atr: positive(config.stop_loss_atr),
+      take_profit_atr: positive(config.take_profit_atr),
+      time_stop_candles: count(config.time_stop_candles),
+      news_block_long_below: finiteOrNull(config.news_block_long_below),
+      news_block_short_above: finiteOrNull(config.news_block_short_above),
+      news_emergency_exit_score: positive(config.news_emergency_exit_score),
       trailing_stop_pct: positive(config.trailing_stop_pct),
       max_drawdown_pct: positive(config.max_drawdown_pct),
       cooldown_candles: count(config.cooldown_candles),
@@ -723,15 +969,20 @@ export function cloneDraft(draft: Draft, name = draft.name): Draft {
   return { ...toDraft(name, fromDraft(draft)), periodMode: draft.periodMode };
 }
 
-const stripRule = ({ indicator, params, comparator, value, delta_pct, timeframe }: DraftRule): StrategyRule => ({
-  indicator,
-  params: PERIOD_INDICATORS.has(indicator) ? { period: params.period ?? DEFAULT_PERIODS[indicator] } : {},
-  comparator,
-  value,
-  delta_pct: parseValue(value).kind === "number" ? 0 : delta_pct,
-  // The backend normalises a rule timeframe equal to the strategy's back to null itself.
-  timeframe: timeframe || null,
-});
+const stripRule = ({ indicator, params, comparator, value, delta_pct, timeframe, confirm_bars }: DraftRule): StrategyRule => {
+  const isCross = comparator === "crosses_above" || comparator === "crosses_below";
+  const bars = isCross ? 1 : Math.max(1, Math.round(confirm_bars ?? 1));
+  return {
+    indicator,
+    params: PERIOD_INDICATORS.has(indicator) ? { period: params.period ?? DEFAULT_PERIODS[indicator] } : {},
+    comparator,
+    value,
+    delta_pct: parseValue(value).kind === "number" ? 0 : delta_pct,
+    // The backend normalises a rule timeframe equal to the strategy's back to null itself.
+    timeframe: timeframe || null,
+    confirm_bars: bars,
+  };
+};
 
 /** The config to send to the API. */
 export function fromDraft(draft: Draft): StrategyConfig {
@@ -763,6 +1014,12 @@ export function fromDraft(draft: Draft): StrategyConfig {
     sell_logic: c.sell_logic,
     stop_loss_pct: c.stop_loss_pct,
     take_profit_pct: c.take_profit_pct,
+    stop_loss_atr: c.stop_loss_atr,
+    take_profit_atr: c.take_profit_atr,
+    time_stop_candles: c.time_stop_candles,
+    news_block_long_below: c.news_block_long_below,
+    news_block_short_above: c.news_block_short_above,
+    news_emergency_exit_score: c.news_emergency_exit_score,
     trailing_stop_pct: c.trailing_stop_pct,
     max_drawdown_pct: c.max_drawdown_pct,
     cooldown_candles: c.cooldown_candles,

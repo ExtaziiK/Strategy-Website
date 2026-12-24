@@ -43,6 +43,8 @@ from app.services.backtester import (
     _compile,
     _direction,
     _epoch_ms,
+    _fixed_sl_level,
+    _fixed_tp_level,
     _leverage,
     _liquidation_price,
     _logic,
@@ -51,6 +53,7 @@ from app.services.backtester import (
 )
 from app.services.data_fetcher import WEEK_ORIGIN_MS, parse_timeframe, timeframe_ms
 from app.services.indicators import compute_mtf_indicators
+from app.services.news_fetcher import compute_news_metrics_at
 
 LiveAction = Literal[
     "hold",
@@ -162,22 +165,36 @@ def closed_candles(df: pd.DataFrame, timeframe: str, now_ms: int) -> tuple[pd.Da
 
 # ── Protective exits ─────────────────────────────────────────────────────────
 
-def stop_loss_price(config: StrategyConfig, side: str, entry_price: float) -> float | None:
-    """Native-SL level for ``side``, or None when the strategy has no stop loss."""
-    pct = config.stop_loss_pct or 0.0
-    if not pct or not entry_price > 0:
-        return None
-    sign = 1.0 if side == "long" else -1.0
-    return entry_price * (1.0 - sign * pct / 100.0)
+def stop_loss_price(
+    config: StrategyConfig,
+    side: str,
+    entry_price: float,
+    atr_now: float | None = None,
+) -> float | None:
+    """Native-SL level for ``side`` (tightest of fixed % and ATR stop), or None."""
+    return _fixed_sl_level(
+        entry_price,
+        side,
+        sl_pct=config.stop_loss_pct or 0.0,
+        sl_atr=getattr(config, "stop_loss_atr", None) or 0.0,
+        entry_atr=atr_now,
+    )
 
 
-def take_profit_price(config: StrategyConfig, side: str, entry_price: float) -> float | None:
-    """Native-TP level for ``side``, or None when the strategy has no take profit."""
-    pct = config.take_profit_pct or 0.0
-    if not pct or not entry_price > 0:
-        return None
-    sign = 1.0 if side == "long" else -1.0
-    return entry_price * (1.0 + sign * pct / 100.0)
+def take_profit_price(
+    config: StrategyConfig,
+    side: str,
+    entry_price: float,
+    atr_now: float | None = None,
+) -> float | None:
+    """Native-TP level for ``side`` (nearest of fixed % and ATR target), or None."""
+    return _fixed_tp_level(
+        entry_price,
+        side,
+        tp_pct=config.take_profit_pct or 0.0,
+        tp_atr=getattr(config, "take_profit_atr", None) or 0.0,
+        entry_atr=atr_now,
+    )
 
 
 def _adverse_level(
@@ -202,7 +219,7 @@ def _adverse_level(
     sign = 1.0 if long_side else -1.0
     levels: dict[str, float | None] = {
         "liquidation": _liquidation_price(side, entry_price, leverage),
-        "stop_loss": stop_loss_price(config, side, entry_price),
+        "stop_loss": stop_loss_price(config, side, entry_price, atr_now=atr_now),
         # The watermark is persisted on every tick, so the armed level survives restarts exactly
         # as the backtester's in-memory one does.
         "breakeven_stop": _breakeven_level(
@@ -250,7 +267,7 @@ def protective_exit_reason(
     level, reason = _adverse_level(config, side, entry_price, watermark, atr_now, leverage)
     if level is not None and ((price <= level) if long_side else (price >= level)):
         return reason
-    tp_level = take_profit_price(config, side, entry_price)
+    tp_level = take_profit_price(config, side, entry_price, atr_now=atr_now)
     if tp_level is not None and ((price >= tp_level) if long_side else (price <= tp_level)):
         return "take_profit"
     return None
@@ -383,13 +400,28 @@ def evaluate_live_signal(
 
     rules = list(config.buy_rules) + list(config.sell_rules) + list(config.filters) \
         + list(config.short_rules) + list(config.cover_rules) + list(config.short_filters)
-    extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
+    needs_atr = bool(
+        config.trailing_stop_atr
+        or getattr(config, "stop_loss_atr", None)
+        or getattr(config, "take_profit_atr", None)
+    )
+    news_block_long_below = getattr(config, "news_block_long_below", None)
+    news_block_short_above = getattr(config, "news_block_short_above", None)
+    news_exit_score = float(getattr(config, "news_emergency_exit_score", None) or 0.0)
+    needs_news = (
+        news_block_long_below is not None
+        or news_block_short_above is not None
+        or news_exit_score > 0.0
+    )
+    extra = [f"atr_{config.trailing_stop_atr_period}"] if needs_atr else []
+    if needs_news:
+        extra.append("news_sentiment")
     # ``now_ms`` also strips the *higher*-timeframe candle that is still forming: a 4h bar can
     # close at 12:00 while the 1d bar containing it has eight hours left to run, and a live bot
     # must read exactly the daily value a backtest would have read at that 4h close.
     closed_df = compute_mtf_indicators(
         closed_df.copy(), rules, getattr(config, "coin", "BTC"), config.timeframe, extra,
-        now_ms=now_ms,
+        now_ms=now_ms, exchange=getattr(config, "exchange", "binance"),
     )
 
     last = len(closed_df) - 1
@@ -400,7 +432,7 @@ def evaluate_live_signal(
         else close_price
     )
     atr_now = None
-    if config.trailing_stop_atr:
+    if needs_atr:
         atr_col = f"atr_{config.trailing_stop_atr_period}"
         if atr_col in closed_df.columns:
             value = float(closed_df[atr_col].iloc[last])
@@ -454,8 +486,8 @@ def evaluate_live_signal(
             reason=reason,
             closed_candle_ms=last_closed_ms,
             reference_price=ref_px if ref_px is not None else round(reference_price, 2),
-            stop_loss_price=stop_loss_price(config, side, anchor) if side and anchor else None,
-            take_profit_price=take_profit_price(config, side, anchor) if side and anchor else None,
+            stop_loss_price=stop_loss_price(config, side, anchor, atr_now=atr_now) if side and anchor else None,
+            take_profit_price=take_profit_price(config, side, anchor, atr_now=atr_now) if side and anchor else None,
             updated_watermark=watermark,
             breakeven_stop_price=round_price(be_px, coin) if be_px is not None else None,
             breakeven_armed=be_px is not None,
@@ -463,12 +495,25 @@ def evaluate_live_signal(
             indicators_snapshot=_snapshot(closed_df, last, coin=coin),
         )
 
-    # Protective exits run on every tick, idempotent or not.
+    # Protective exits (and emergency news-shock exits) run on every tick, idempotent or not.
     protective = None
     if current_side is not None and entry_price:
         protective = protective_exit_reason(
             config, current_side, entry_price, watermark or entry_price, reference_price, atr_now,
         )
+        if protective is None and news_exit_score > 0.0:
+            c_sent = float(closed_df["news_sentiment"].iloc[last]) if "news_sentiment" in closed_df.columns else 0.0
+            c_shock = float(closed_df["news_shock"].iloc[last]) if "news_shock" in closed_df.columns else 0.0
+            c_sent = c_sent if math.isfinite(c_sent) else 0.0
+            c_shock = c_shock if math.isfinite(c_shock) else 0.0
+            live_items = list(closed_df.attrs.get("news_items") or [])
+            l_sent, _l_vol, l_shock = compute_news_metrics_at(
+                live_items, now_ms, getattr(config, "coin", "BTC"),
+            ) if live_items else (0.0, 0.0, 0.0)
+            if current_side == "long" and min(c_sent, c_shock, l_sent, l_shock) <= -news_exit_score:
+                protective = "news_shock"
+            elif current_side == "short" and max(c_sent, c_shock, l_sent, l_shock) >= news_exit_score:
+                protective = "news_shock"
 
     already_evaluated = last_candle_ms is not None and last_closed_ms <= int(last_candle_ms)
     if already_evaluated:
@@ -478,6 +523,22 @@ def evaluate_live_signal(
 
     verdict = _run_state_machine(closed_df, config, current_side)
     direction = _direction(config.direction)
+
+    # News Reactor entry guardrails mirror the backtester's zero-lookahead gate on closed candles.
+    news_sent_val = (
+        float(closed_df["news_sentiment"].iloc[last])
+        if "news_sentiment" in closed_df.columns else math.nan
+    )
+    long_news_ok = (
+        news_block_long_below is None
+        or not math.isfinite(news_sent_val)
+        or news_sent_val >= news_block_long_below
+    )
+    short_news_ok = (
+        news_block_short_above is None
+        or not math.isfinite(news_sent_val)
+        or news_sent_val <= news_block_short_above
+    )
 
     if current_side is None:
         if cooldown > 0 and last_exit_candle_ms is not None:
@@ -490,13 +551,19 @@ def evaluate_live_signal(
                     "hold",
                     f"cooldown ({remaining} candle{'s' if remaining != 1 else ''} left)",
                 )
-        long_fired = verdict.entry["long"] and verdict.gate["long"]
-        short_fired = verdict.entry["short"] and verdict.gate["short"]
+        long_raw = verdict.entry["long"] and verdict.gate["long"]
+        short_raw = verdict.entry["short"] and verdict.gate["short"]
+        long_fired = long_raw and long_news_ok
+        short_fired = short_raw and short_news_ok
         if long_fired:
             # Both sides on one candle resolves to long, deterministically, as in the backtester.
             return decide("open_long", "buy_rule")
         if short_fired:
             return decide("open_short", "short_rule")
+        if long_raw and not long_news_ok:
+            return decide("hold", "news_guard_long")
+        if short_raw and not short_news_ok:
+            return decide("hold", "news_guard_short")
         return decide("hold", "no_signal")
 
     if protective:
@@ -509,8 +576,9 @@ def evaluate_live_signal(
     close_action: LiveAction = "close_long" if current_side == "long" else "close_short"
 
     # Reversals need both sides live at once, exactly like ``direction == "both"`` in a backtest.
+    opp_news_ok = long_news_ok if opposite == "long" else short_news_ok
     flip_fired = (
-        direction == "both" and verdict.entry[opposite] and verdict.gate[opposite]
+        direction == "both" and verdict.entry[opposite] and verdict.gate[opposite] and opp_news_ok
     )
     # ``close_position`` sets ``last_exit_index = i``, so on the exit candle itself ``can_open(i)``
     # is ``i - i > cooldown`` — false for any cooldown at all. A reversal therefore only exists
@@ -519,6 +587,13 @@ def evaluate_live_signal(
     can_flip = flip_fired and cooldown == 0
     if verdict.exit[current_side]:
         return decide(flip_action if can_flip else close_action, exit_reason)
+    # Time stop: exit at candle close once the position has been held for ``time_stop_candles`` bars.
+    time_stop = max(int(getattr(config, "time_stop_candles", 0) or 0), 0)
+    if time_stop > 0 and entry_time_ms is not None:
+        entry_bar_ms = candle_open_ms(entry_time_ms, config.timeframe)
+        bars_held = (last_closed_ms - entry_bar_ms) // tf_ms
+        if bars_held >= time_stop:
+            return decide(flip_action if can_flip else close_action, "time_stop")
     if flip_fired and not verdict.has_exit_rules[current_side]:
         # With no exit rules of its own, the opposite entry signal *is* this side's exit — the
         # cooldown gates the reversal into the opposite side, never the exit.

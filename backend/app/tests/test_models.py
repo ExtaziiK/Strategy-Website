@@ -56,7 +56,7 @@ def test_event_indicators_accept_negative_thresholds():
     assert rule.params == {} and rule.value == -180.0
 
 
-@pytest.mark.parametrize("ref", ["vwap", "vwap_20", "fear_greed_20", "halving_days_14", "adx", "ema_0", "ema_1001"])
+@pytest.mark.parametrize("ref", ["vwap", "bogus_20", "fear_greed_20", "halving_days_14", "adx", "ema_0", "ema_1001"])
 def test_bad_references_are_rejected(ref):
     with pytest.raises(ValidationError):
         RuleInput(indicator="price", comparator=">", value=ref)
@@ -375,3 +375,45 @@ def test_stored_rules_without_a_timeframe_still_load():
         "indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 30,
     })
     assert rule.timeframe is None
+    assert rule.confirm_bars == 1
+
+
+# ── Engine v6 indicators & execution settings ────────────────────────────────
+
+@pytest.mark.parametrize("ref", [
+    "vwap_20", "supertrend_10", "supertrend_dir_10",
+    "keltner_upper_20", "keltner_lower_20",
+    "ichimoku_tenkan_9", "ichimoku_kijun_26",
+    "cci_20", "williams_r_14", "mfi_14", "cmf_20",
+    "atr_pct_14", "bb_width_20", "bb_pct_b_20", "zscore_20",
+    "funding_rate",
+])
+def test_v6_series_can_be_referenced_as_a_value(ref):
+    assert RuleInput(indicator="price", comparator=">", value=ref.upper()).value == ref
+
+
+def test_confirm_bars_validation_and_normalisation():
+    r = RuleInput(indicator="rsi", params={"period": 14}, comparator="<", value=30, confirm_bars=4)
+    assert r.confirm_bars == 4
+    # Crossing comparators fire on the single crossing bar, so confirm_bars normalises to 1.
+    cross = RuleInput(indicator="price", comparator="crosses_above", value="ema_50", confirm_bars=3)
+    assert cross.confirm_bars == 1
+    with pytest.raises(ValidationError):
+        RuleInput(indicator="rsi", comparator="<", value=30, confirm_bars=0)
+    with pytest.raises(ValidationError):
+        RuleInput(indicator="rsi", comparator="<", value=30, confirm_bars=21)
+
+
+def test_v6_risk_settings_validation_and_normalisation():
+    cfg = config(stop_loss_atr=2.0, take_profit_atr=4.5, time_stop_candles=24)
+    assert cfg.stop_loss_atr == 2.0
+    assert cfg.take_profit_atr == 4.5
+    assert cfg.time_stop_candles == 24
+
+    off = config(stop_loss_atr=0, take_profit_atr=-1)
+    assert off.stop_loss_atr is None and off.take_profit_atr is None
+
+    for bad in ({"stop_loss_atr": 51}, {"take_profit_atr": 101},
+                {"time_stop_candles": -1}, {"time_stop_candles": 2001}):
+        with pytest.raises(ValidationError):
+            config(**bad)

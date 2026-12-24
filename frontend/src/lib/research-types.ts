@@ -25,6 +25,9 @@ export type RuleListName = "buy_rules" | "sell_rules" | "filters" | "short_rules
 export const ALLOWED_CONFIG_PARAMS = [
   "stop_loss_pct",
   "take_profit_pct",
+  "stop_loss_atr",
+  "take_profit_atr",
+  "time_stop_candles",
   "trailing_stop_atr",
   "trailing_stop_atr_period",
   "trailing_stop_pct",

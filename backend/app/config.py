@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     allowed_origin_regex: str = r"https://.*\.vercel\.app"
     # Public market data; data-api.binance.vision is tried automatically if this is geo-blocked.
     binance_base_url: str = "https://api.binance.com"
+    # Optional CryptoPanic Developer API token; empty uses free RSS + Google News feeds only.
+    cryptopanic_api_key: str = ""
 
     # ── Trading bot (real money; see app/services/bot_auth.py) ───────────────
     # The API is published publicly over Tailscale Funnel with no user login, so every bot

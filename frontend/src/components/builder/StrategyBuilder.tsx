@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { preloadCharts } from "@/components/charts";
+import { LiveNewsPulse } from "@/components/research/LiveNewsPulse";
 import { OptimizeView } from "@/components/research/OptimizeView";
 import { PortfolioView } from "@/components/research/PortfolioView";
 import { WalkForwardView } from "@/components/research/WalkForwardView";
@@ -26,10 +27,10 @@ const SLOTS: Slot[] = ["A", "B"];
 const SLOT_COLORS: Record<Slot, string> = { A: "#56e3cf", B: "#f59e0b" };
 
 /** What the results pane is showing. Only `compare` involves Draft B at all. */
-export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "portfolio";
+export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "portfolio" | "news";
 
 export function parseWorkspace(raw: string | null | undefined): Workspace {
-  if (raw === "compare" || raw === "optimize" || raw === "walk_forward" || raw === "portfolio") {
+  if (raw === "compare" || raw === "optimize" || raw === "walk_forward" || raw === "portfolio" || raw === "news") {
     return raw;
   }
   return "single";
@@ -41,6 +42,7 @@ const WORKSPACES: { value: Workspace; label: ReactNode }[] = [
   { value: "optimize", label: <><Icon name="sparkle" size={13} />Optimize</> },
   { value: "walk_forward", label: <><Icon name="shield" size={13} />Walk-Forward</> },
   { value: "portfolio", label: <><Icon name="layers" size={13} />Multi-Coin</> },
+  { value: "news", label: <><Icon name="news" size={13} />News</> },
 ];
 
 interface Run {
@@ -403,6 +405,8 @@ export function StrategyBuilder({
               name={drafts.A.name.trim() || "Strategy A"}
               onSelectCoin={selectCoinFromPortfolio}
             />
+          ) : workspace === "news" ? (
+            <LiveNewsPulse initialCoin={coinOf(configA)} />
           ) : (
             <SingleResults run={runs.A} stale={runs.A?.status === "done" && runs.A.signature !== signatures.A} onRun={runAll} shortcut={shortcut} />
           )}

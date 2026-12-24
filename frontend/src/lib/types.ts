@@ -3,16 +3,21 @@ import type { CoinSymbol } from "./coins";
 export type { CoinSymbol };
 
 export interface StrategyRule {
-  indicator: string; // price | ema | sma | rsi | atr | macd* | bb_* | donchian_* | stoch_* | adx | roc | volume_ratio | drawdown | fear_greed | halving_days | days_since_halving | days_to_halving | month_of_year | day_of_week | day_of_month
+  indicator: string;
   params: Record<string, number>; // { period } for the indicators that take one
   comparator: string; // > | < | crosses_above | crosses_below
-  value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, fear_greed, ...
+  value: number | string; // a number, or a series: price, ema_50, vwap_20, supertrend_10, rsi_14, ...
   delta_pct: number; // offset applied to a series value, in %
   /**
    * Evaluate this rule on a *higher* timeframe than the strategy's (engine v5), e.g. a 1d EMA
    * filter on a 4h strategy. Absent/`null` means the strategy's own timeframe.
    */
   timeframe?: string | null;
+  /**
+   * Consecutive closed candles a `>` / `<` condition must hold before firing (engine v6).
+   * `1` (or omitted) means fire immediately on the first bar; ignored for crossing comparators.
+   */
+  confirm_bars?: number;
 }
 
 /** Which sides of the market a strategy is allowed to trade. */
@@ -75,6 +80,18 @@ export interface StrategyConfig {
   funding_mode?: FundingMode;
   /** % per 8h interval charged to longs when `funding_mode` is "fixed" (negative = longs earn). */
   funding_rate_8h?: number;
+  /** Fixed ATR-multiple stop loss anchored to entry ATR (engine v6); `null` = off. */
+  stop_loss_atr?: number | null;
+  /** Fixed ATR-multiple take profit anchored to entry ATR (engine v6); `null` = off. */
+  take_profit_atr?: number | null;
+  /** Exit open positions at candle close after holding this many bars (engine v6); 0 = off. */
+  time_stop_candles?: number;
+  /** News Reactor: block new longs while news_sentiment is below this score (-100..100). */
+  news_block_long_below?: number | null;
+  /** News Reactor: block new shorts while news_sentiment is above this score (-100..100). */
+  news_block_short_above?: number | null;
+  /** News Reactor: emergency-close open positions when adverse news score reaches ±this level (1..100). */
+  news_emergency_exit_score?: number | null;
 }
 
 export interface StrategySummary {
@@ -104,6 +121,8 @@ export type ExitReason =
   | "stop_loss"
   | "take_profit"
   | "breakeven_stop"
+  | "time_stop"
+  | "news_shock"
   | "max_drawdown"
   | "liquidation"
   | "end_of_data";
@@ -199,17 +218,46 @@ export interface Candles {
   volume: number[];
 }
 
+export type NewsImpact = "low" | "medium" | "high" | "critical";
+
+export interface NewsEventRecord {
+  id: string;
+  timestamp: string;
+  title: string;
+  source: string;
+  url: string;
+  coins: string[];
+  sentiment: number;
+  impact: NewsImpact;
+  category: string;
+}
+
+export interface LiveNewsResponse {
+  coin: string;
+  updated_at: string;
+  sentiment_24h: number;
+  shock_24h: number;
+  volume_24h: number;
+  regime: "euphoria" | "bullish" | "neutral" | "bearish" | "panic";
+  headline_count_24h: number;
+  bullish_count: number;
+  bearish_count: number;
+  neutral_count: number;
+  headlines: NewsEventRecord[];
+}
+
 export interface BacktestResponse {
   /**
    * Backend engine schema version: >= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown
    * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop,
-   * >= 5 adds slippage, funding rates, and multi-timeframe rules.
+   * >= 5 adds slippage, funding rates, and multi-timeframe rules, >= 6 adds pro indicators,
+   * confirm bars, ATR SL/TP, time stops, and the news reactor.
    */
   engine_version?: number;
   coin?: CoinSymbol;
   result: BacktestResult;
   candles: Candles;
-  /** ema_N, sma_N, rsi_N, bb_upper_N, stoch_k_N, adx_N, macd, fear_greed, …; aligned with candles.time. */
+  /** ema_N, sma_N, rsi_N, bb_upper_N, stoch_k_N, adx_N, macd, fear_greed, news_sentiment, …; aligned with candles.time. */
   indicators: Record<string, (number | null)[]>;
   /** Mark-to-market equity at each candle close. */
   equity: number[];
@@ -218,6 +266,8 @@ export interface BacktestResponse {
   stop_loss?: (number | null)[];
   take_profit?: (number | null)[];
   breakeven_stop?: (number | null)[];
+  /** Notable crypto/macro news events inside the backtest window when news indicators/guardrails are used. */
+  news_events?: NewsEventRecord[];
 }
 
 export const DIRECTIONS = [
@@ -292,5 +342,11 @@ export function defaultConfig(): StrategyConfig {
     slippage_pct: 0,
     funding_mode: "off",
     funding_rate_8h: 0.01,
+    stop_loss_atr: null,
+    take_profit_atr: null,
+    time_stop_candles: 0,
+    news_block_long_below: null,
+    news_block_short_above: null,
+    news_emergency_exit_score: null,
   };
 }

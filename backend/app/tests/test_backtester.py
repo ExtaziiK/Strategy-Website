@@ -2615,3 +2615,116 @@ def test_excursions_always_bracket_the_realised_return(no_fees):
     for trade in result.trades:
         assert trade.mae_pct <= trade.pnl_pct <= trade.mfe_pct
         assert trade.duration_hours >= 0.0
+
+
+# ── Engine v6 execution: confirm_bars, ATR SL/TP, time_stop_candles ──────────
+
+def test_confirm_bars_requires_consecutive_true_candles(no_fees):
+    """A 2-bar RSI dip must be ignored when confirm_bars=3; a 3-bar dip enters on the 3rd bar."""
+    df = frame(
+        [(100, 101, 99, 100)] * 8,
+        rsi_14=[50, 25, 25, 50, 25, 25, 25, 80],
+    )
+    cfg = StrategyConfig(
+        buy_rules=[StrategyRule(indicator="rsi", params={"period": 14}, comparator="<",
+                                value=30, confirm_bars=3)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, cfg).result.trades
+    # Candles 1-2 only held for 2 bars; candles 4-5-6 held for 3 bars -> entry on candle 6!
+    assert trade.entry_date == iso(df, 6)
+    assert trade.exit_date == iso(df, 7)
+    assert "×3 bars" in (trade.entry_detail or "")
+
+
+def test_atr_stop_loss_and_take_profit_anchor_to_entry_atr(no_fees):
+    """stop_loss_atr / take_profit_atr lock onto entry ATR and fire intrabar."""
+    # Entry on candle 1 at close=100 with atr_14=5 -> 2×ATR SL = 90, 3×ATR TP = 115.
+    df = frame(
+        [
+            (100, 101, 99, 100),   # 0
+            (100, 101, 99, 100),   # 1: enters long at 100 (entry_atr = 5)
+            (100, 105, 88, 95),    # 2: hits 90 SL even though atr_14 exploded to 20 on bar 2
+        ],
+        rsi_14=[50, 20, 50],
+        atr_14=[5, 5, 20],
+    )
+    cfg = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        stop_loss_atr=2.0,
+        take_profit_atr=3.0,
+        trailing_stop_atr_period=14,
+        exchange=no_fees,
+    )
+    out = run_backtest(df, cfg)
+    (trade,) = out.result.trades
+    assert trade.exit_reason == "stop_loss"
+    assert trade.exit_price == pytest.approx(90.0)
+    assert out.stop_loss_level[2] == pytest.approx(90.0)
+    assert out.take_profit_level[2] == pytest.approx(115.0)
+
+    # Now hit TP (115) instead of SL (90).
+    df_tp = frame(
+        [
+            (100, 101, 99, 100),
+            (100, 101, 99, 100),
+            (100, 120, 95, 118),
+        ],
+        rsi_14=[50, 20, 50],
+        atr_14=[5, 5, 20],
+    )
+    (trade_tp,) = run_backtest(df_tp, cfg).result.trades
+    assert trade_tp.exit_reason == "take_profit"
+    assert trade_tp.exit_price == pytest.approx(115.0)
+
+
+def test_combined_pct_and_atr_stops_pick_tighter_sl_and_nearer_tp(no_fees):
+    """When both % and ATR SL/TP are set, the tighter SL and nearer TP win."""
+    df = frame(
+        [
+            (100, 101, 99, 100),
+            (100, 101, 99, 100),   # entry at 100, ATR=2 -> 2×ATR SL = 96 (tighter than 10% = 90)
+            (100, 101, 94, 95),
+        ],
+        rsi_14=[50, 20, 50],
+        atr_14=[2, 2, 2],
+    )
+    cfg = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        stop_loss_pct=10.0,
+        stop_loss_atr=2.0,
+        trailing_stop_atr_period=14,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, cfg).result.trades
+    assert trade.exit_reason == "stop_loss"
+    assert trade.exit_price == pytest.approx(96.0)
+
+
+def test_time_stop_candles_exits_at_close_after_n_bars(no_fees):
+    """A position held for time_stop_candles bars force-exits at candle close."""
+    df = frame(
+        [
+            (100, 101, 99, 100),  # 0: entry
+            (100, 101, 99, 101),  # 1: 1 bar held
+            (101, 102, 100, 102), # 2: 2 bars held
+            (102, 104, 101, 103), # 3: 3 bars held -> time_stop exit at close=103
+            (103, 105, 102, 105), # 4: flat
+        ],
+        rsi_14=[20, 50, 50, 50, 50],
+    )
+    cfg = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[],
+        time_stop_candles=3,
+        exchange=no_fees,
+    )
+    (trade,) = run_backtest(df, cfg).result.trades
+    assert trade.entry_date == iso(df, 0)
+    assert trade.exit_date == iso(df, 3)
+    assert trade.exit_price == pytest.approx(103.0)
+    assert trade.exit_reason == "time_stop"
+    assert "3 candles" in (trade.exit_detail or "")

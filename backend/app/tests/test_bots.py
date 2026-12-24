@@ -2522,3 +2522,38 @@ def test_monitor_is_behind_authentication(client, secret, fake_db):
         "name": "guarded", "strategy_config": config().model_dump()}).json()["id"]
     assert client.get(f"/bots/{bot_id}/monitor").status_code == 401
     assert client.get("/bots/does-not-exist/monitor", headers=AUTH).status_code == 404
+
+
+def test_live_signal_enforces_atr_stop_loss_and_time_stop():
+    """Live bots honour Engine v6 stop_loss_atr and time_stop_candles identically to backtests."""
+    df = recent_candles([100.0] * 30, freq="1h")
+    now_ms = int(df["timestamp"].iloc[-1].value // 1_000_000) + 3_600_000
+    # 1) ATR stop loss: candle highs/lows are ±1 around 100 -> ATR ≈ 2.0, so 1.5×ATR SL ≈ 97.
+    cfg_atr = config(
+        buy_rules=[rule(value=50.0)],
+        sell_rules=[],
+        stop_loss_atr=1.5,
+        trailing_stop_atr_period=5,
+        timeframe="1h",
+    )
+    dec_sl = evaluate_live_signal(
+        df, cfg_atr, current_side="long", current_entry_price=100.0,
+        current_watermark=100.0, last_candle_ms=None, live_price=95.0, now_ms=now_ms,
+    )
+    assert dec_sl.action == "close_long" and dec_sl.reason == "stop_loss"
+
+    # 2) Time stop: entered 4 bars before the latest closed candle, time_stop_candles=3 -> closes!
+    last_bar_ms = int(df["timestamp"].iloc[-1].value // 1_000_000)
+    entry_ms = last_bar_ms - 3 * 3_600_000
+    cfg_ts = config(
+        buy_rules=[rule(value=50.0)],
+        sell_rules=[],
+        time_stop_candles=3,
+        timeframe="1h",
+    )
+    dec_ts = evaluate_live_signal(
+        df, cfg_ts, current_side="long", current_entry_price=100.0,
+        current_watermark=100.0, last_candle_ms=None, live_price=101.0,
+        now_ms=now_ms, entry_time_ms=entry_ms,
+    )
+    assert dec_ts.action == "close_long" and dec_ts.reason == "time_stop"

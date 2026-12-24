@@ -31,16 +31,33 @@ MAX_SLIPPAGE_PCT = 5.0
 # A funding rate per 8h interval, in percent. +1% / 8h is already ~1095% APR, so anything beyond
 # that is a typo rather than a market.
 MAX_FUNDING_RATE_8H = 1.0
+MAX_CONFIRM_BARS = 20
+MAX_TIME_STOP_CANDLES = 2000
 
 # indicator -> default period. Must stay in sync with indicators.DEFAULT_PERIODS.
 PERIOD_INDICATORS = {
     "ema": 20,
     "sma": 50,
+    "vwap": 20,
+    "supertrend": 10,
+    "supertrend_dir": 10,
+    "keltner_upper": 20,
+    "keltner_lower": 20,
+    "ichimoku_tenkan": 9,
+    "ichimoku_kijun": 26,
     "rsi": 14,
+    "cci": 20,
+    "williams_r": 14,
+    "mfi": 14,
+    "cmf": 20,
     "atr": 14,
+    "atr_pct": 14,
     "bb_upper": 20,
     "bb_middle": 20,
     "bb_lower": 20,
+    "bb_width": 20,
+    "bb_pct_b": 20,
+    "zscore": 20,
     "donchian_high": 20,
     "donchian_low": 20,
     "stoch_k": 14,
@@ -53,6 +70,8 @@ PERIOD_INDICATORS = {
 # Indicators that are a single series, with no period to choose.
 PLAIN_INDICATORS = (
     "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+    "funding_rate",
+    "news_sentiment", "news_volume", "news_shock",
     "halving_days", "days_since_halving", "days_to_halving",
     "month_of_year", "day_of_week", "day_of_month",
 )
@@ -81,6 +100,9 @@ class StrategyRule(BaseModel):
     # e.g. a 1d EMA filter on a 4h strategy. None (the default, and every rule saved before v5)
     # means the strategy's own timeframe.
     timeframe: Optional[str] = None
+    # Consecutive closed bars this level condition (>, <) must hold before firing (engine v6).
+    # 1 = immediate (the default for every rule saved before v6).
+    confirm_bars: int = 1
 
 
 class StrategyConfig(BaseModel):
@@ -120,6 +142,14 @@ class StrategyConfig(BaseModel):
     slippage_pct: float = 0.0                    # % adverse fill offset on every market order
     funding_mode: str = "off"                    # "off", "fixed" or "historical"
     funding_rate_8h: float = 0.01                # % per 8h interval, used when funding_mode="fixed"
+    # Volatility-scaled exits & time stop (engine v6). Absent from pre-v6 strategies.
+    stop_loss_atr: Optional[float] = None        # fixed SL anchored at entry: N * entry ATR
+    take_profit_atr: Optional[float] = None      # fixed TP anchored at entry: N * entry ATR
+    time_stop_candles: int = 0                   # exit after N candles in position (0 = off)
+    # News Reactor guardrails (engine v6). Absent/None from pre-v6 strategies.
+    news_block_long_below: Optional[float] = None      # block new longs when news_sentiment < threshold (-100..100)
+    news_block_short_above: Optional[float] = None     # block new shorts when news_sentiment > threshold (-100..100)
+    news_emergency_exit_score: Optional[float] = None  # close open position on adverse news shock >= score (0..100)
 
 
 # ── Validated input (strict) ─────────────────────────────────────────────────
@@ -139,16 +169,22 @@ class RuleInput(StrategyRule):
     # Kept in sync with INDICATORS by test_models.test_indicator_literal_matches_indicators.
     indicator: Literal[
         "price", "macd", "macd_signal", "macd_hist", "fear_greed",
+        "funding_rate",
+        "news_sentiment", "news_volume", "news_shock",
         "halving_days", "days_since_halving", "days_to_halving",
         "month_of_year", "day_of_week", "day_of_month",
-        "ema", "sma", "rsi", "atr",
-        "bb_upper", "bb_middle", "bb_lower",
+        "ema", "sma", "vwap", "supertrend", "supertrend_dir",
+        "keltner_upper", "keltner_lower", "ichimoku_tenkan", "ichimoku_kijun",
+        "rsi", "cci", "williams_r", "mfi", "cmf",
+        "atr", "atr_pct",
+        "bb_upper", "bb_middle", "bb_lower", "bb_width", "bb_pct_b", "zscore",
         "donchian_high", "donchian_low",
         "stoch_k", "stoch_d",
         "adx", "roc", "volume_ratio", "drawdown",
     ]
     comparator: Literal[">", "<", "crosses_above", "crosses_below"]
     delta_pct: float = Field(0.0, ge=0, le=100)
+    confirm_bars: int = Field(1, ge=1, le=MAX_CONFIRM_BARS)
 
     @field_validator("indicator", "comparator", mode="before")
     @classmethod
@@ -208,6 +244,9 @@ class RuleInput(StrategyRule):
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("Comparison value must be a finite number")
         self.value = value
+        # Crossing rules fire on the single bar that crosses; persistence only applies to > / <.
+        if self.comparator in ("crosses_above", "crosses_below"):
+            self.confirm_bars = 1
         return self
 
 
@@ -241,6 +280,12 @@ class StrategyConfigInput(StrategyConfig):
     slippage_pct: float = Field(0.0, ge=0.0, le=MAX_SLIPPAGE_PCT)
     funding_mode: Literal["off", "fixed", "historical"] = "off"
     funding_rate_8h: float = Field(0.01, ge=-MAX_FUNDING_RATE_8H, le=MAX_FUNDING_RATE_8H)
+    stop_loss_atr: Optional[float] = Field(None, le=50)
+    take_profit_atr: Optional[float] = Field(None, le=100)
+    time_stop_candles: int = Field(0, ge=0, le=MAX_TIME_STOP_CANDLES)
+    news_block_long_below: Optional[float] = Field(None, ge=-100.0, le=100.0)
+    news_block_short_above: Optional[float] = Field(None, ge=-100.0, le=100.0)
+    news_emergency_exit_score: Optional[float] = Field(None, le=100.0)
 
     @field_validator("exchange", "buy_logic", "sell_logic",
                      "direction", "short_logic", "cover_logic", mode="before")
@@ -275,7 +320,8 @@ class StrategyConfigInput(StrategyConfig):
         return f"{int(match.group(1))}{match.group(2)}"
 
     @field_validator("trailing_stop_atr", "stop_loss_pct", "take_profit_pct",
-                     "trailing_stop_pct", "max_drawdown_pct", "breakeven_trigger_pct")
+                     "trailing_stop_pct", "max_drawdown_pct", "breakeven_trigger_pct",
+                     "stop_loss_atr", "take_profit_atr", "news_emergency_exit_score")
     @classmethod
     def _off_when_not_positive(cls, v: Optional[float]) -> Optional[float]:
         # 0 / negative used to mean "off" in older saved configs (and in the editor's empty state).

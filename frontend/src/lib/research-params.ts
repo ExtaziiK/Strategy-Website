@@ -98,13 +98,19 @@ const OFF_WHEN_NOT_POSITIVE: ReadonlySet<string> = new Set([
   "trailing_stop_atr",
   "stop_loss_pct",
   "take_profit_pct",
+  "stop_loss_atr",
+  "take_profit_atr",
   "trailing_stop_pct",
   "max_drawdown_pct",
   "breakeven_trigger_pct",
 ]);
 
 /** Fields the backend rounds to a whole number (`optimizer.INTEGER_CONFIG_PARAMS`). */
-const INTEGER_CONFIG_PARAMS: ReadonlySet<string> = new Set(["cooldown_candles", "trailing_stop_atr_period"]);
+const INTEGER_CONFIG_PARAMS: ReadonlySet<string> = new Set([
+  "cooldown_candles",
+  "trailing_stop_atr_period",
+  "time_stop_candles",
+]);
 
 const positive = (value: number | null | undefined) => typeof value === "number" && value > 0;
 
@@ -125,6 +131,30 @@ const CONFIG_META: Record<ConfigParamField, ConfigMeta> = {
     fallback: [4, 20],
     isOn: (c) => positive(c.take_profit_pct),
   },
+  stop_loss_atr: {
+    label: "ATR stop loss (× ATR)",
+    hard: [0, 50],
+    step: 0.5,
+    integer: false,
+    fallback: [1, 4],
+    isOn: (c) => positive(c.stop_loss_atr),
+  },
+  take_profit_atr: {
+    label: "ATR take profit (× ATR)",
+    hard: [0, 100],
+    step: 0.5,
+    integer: false,
+    fallback: [2, 8],
+    isOn: (c) => positive(c.take_profit_atr),
+  },
+  time_stop_candles: {
+    label: "Time stop (candles)",
+    hard: [0, 2000],
+    step: 6,
+    integer: true,
+    fallback: [12, 72],
+    isOn: (c) => positive(c.time_stop_candles),
+  },
   trailing_stop_atr: {
     label: "Trailing stop (× ATR)",
     hard: [0, 50],
@@ -134,12 +164,12 @@ const CONFIG_META: Record<ConfigParamField, ConfigMeta> = {
     isOn: (c) => positive(c.trailing_stop_atr),
   },
   trailing_stop_atr_period: {
-    label: "Trailing stop ATR period",
+    label: "ATR period",
     hard: [1, 1000],
     step: 7,
     integer: true,
     fallback: [7, 35],
-    isOn: (c) => positive(c.trailing_stop_atr),
+    isOn: (c) => positive(c.trailing_stop_atr) || positive(c.stop_loss_atr) || positive(c.take_profit_atr),
   },
   trailing_stop_pct: {
     label: "Trailing stop (%)",
@@ -265,10 +295,33 @@ function thresholdRange(indicator: string, value: number): { min: number; max: n
   switch (family(indicator)) {
     case "rsi":
     case "stoch":
+    case "mfi":
     case "adx":
     case "fear_greed":
     case "drawdown":
       return bounded(5);
+    case "williams_r":
+      return { min: Math.max(-100, round6(value - 20)), max: Math.min(0, round6(value + 20)), step: 5, integer: false };
+    case "cci":
+      return { min: round6(value - 100), max: round6(value + 100), step: 25, integer: false };
+    case "cmf":
+      return { min: Math.max(-1, round6(value - 0.2)), max: Math.min(1, round6(value + 0.2)), step: 0.05, integer: false };
+    case "zscore":
+      return { min: round6(value - 1.5), max: round6(value + 1.5), step: 0.5, integer: false };
+    case "supertrend_dir":
+      return { min: -1, max: 1, step: 1, integer: true };
+    case "atr_pct":
+    case "bb_width":
+      return { min: Math.max(0, round6(value - 2)), max: round6(value + 2), step: 0.5, integer: false };
+    case "bb_pct_b":
+      return { min: round6(value - 20), max: round6(value + 20), step: 10, integer: false };
+    case "funding_rate":
+      return { min: round6(value - 0.02), max: round6(value + 0.02), step: 0.005, integer: false };
+    case "news_sentiment":
+    case "news_shock":
+      return { min: Math.max(-100, round6(value - 40)), max: Math.min(100, round6(value + 40)), step: 10, integer: false };
+    case "news_volume":
+      return { min: Math.max(0, round6(value - 1.5)), max: Math.min(10, round6(value + 1.5)), step: 0.5, integer: false };
     case "volume_ratio":
       return { min: Math.max(0, round6(value - 1)), max: round6(value + 1), step: 0.25, integer: false };
     case "roc":

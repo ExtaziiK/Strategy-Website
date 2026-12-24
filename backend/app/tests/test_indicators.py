@@ -283,17 +283,22 @@ def test_column_naming():
     assert indicator_column("month_of_year", {}) == "month_of_year"
     assert indicator_column("day_of_week", {}) == "day_of_week"
     assert indicator_column("day_of_month", {}) == "day_of_month"
-    assert indicator_column("vwap", {}) is None
+    assert indicator_column("vwap", {}) == "vwap_20"
+    assert indicator_column("supertrend", {"period": 14}) == "supertrend_14"
+    assert indicator_column("funding_rate", {}) == "funding_rate"
+    assert indicator_column("bogus", {}) is None
     assert value_column("ema_200") == "ema_200"
     assert value_column(" Price ") == "close"
     assert value_column("Fear_Greed") == "fear_greed"
+    assert value_column("Funding_Rate") == "funding_rate"
     assert value_column("Halving_Days") == "halving_days"
     assert value_column("days_to_halving") == "days_to_halving"
     assert value_column("donchian_high_55") == "donchian_high_55"
     assert value_column("volume_ratio_20") == "volume_ratio_20"
+    assert value_column("vwap_20") == "vwap_20"
     assert value_column(30) is None
     assert value_column("30") is None
-    assert value_column("vwap_20") is None
+    assert value_column("bogus_20") is None
 
 
 def test_default_periods_match_the_api_models():
@@ -331,7 +336,7 @@ def test_compute_covers_every_new_indicator(monkeypatch):
 
 def test_ensure_column_rejects_unknown():
     with pytest.raises(ValueError):
-        ensure_column(make_candles(10), "vwap_20")
+        ensure_column(make_candles(10), "bogus_20")
     with pytest.raises(ValueError):
         ensure_column(make_candles(10), "fear_greed_20")
     with pytest.raises(ValueError):
@@ -544,3 +549,92 @@ def test_compute_mtf_indicators_on_an_empty_frame_is_a_no_op(fake_htf):
     out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
 
     assert len(out) == 0 and calls == []
+
+
+# ── Engine v6 pro indicators ─────────────────────────────────────────────────
+
+def test_v6_oscillator_bounds_and_properties():
+    df = make_candles(120, seed=42)
+    for col in (
+        "vwap_20", "supertrend_10", "supertrend_dir_10",
+        "keltner_upper_20", "keltner_lower_20",
+        "ichimoku_tenkan_9", "ichimoku_kijun_26",
+        "cci_20", "williams_r_14", "mfi_14", "cmf_20",
+        "atr_pct_14", "bb_width_20", "bb_pct_b_20", "zscore_20",
+    ):
+        df = ensure_column(df, col)
+
+    # Williams %R stays in [-100, 0]; MFI in [0, 100]; CMF in [-1, 1]; Supertrend dir in {-1, +1}.
+    wr = df["williams_r_14"].dropna()
+    assert len(wr) > 90 and wr.min() >= -100.0 - 1e-9 and wr.max() <= 0.0 + 1e-9
+
+    mfi = df["mfi_14"].dropna()
+    assert len(mfi) > 90 and mfi.min() >= 0.0 - 1e-9 and mfi.max() <= 100.0 + 1e-9
+
+    cmf = df["cmf_20"].dropna()
+    assert len(cmf) > 90 and cmf.min() >= -1.0 - 1e-9 and cmf.max() <= 1.0 + 1e-9
+
+    st_dir = df["supertrend_dir_10"].dropna()
+    assert set(st_dir.unique()) <= {-1.0, 1.0}
+
+    # Keltner upper strictly above lower when volatility > 0; ATR % and BB width non-negative.
+    kc_valid = df[["keltner_upper_20", "keltner_lower_20"]].dropna()
+    assert (kc_valid["keltner_upper_20"] >= kc_valid["keltner_lower_20"]).all()
+    assert (df["atr_pct_14"].dropna() >= 0.0).all()
+    assert (df["bb_width_20"].dropna() >= 0.0).all()
+
+    # Ichimoku Tenkan/Kijun stay inside the window's [low, high].
+    assert df["ichimoku_tenkan_9"].iloc[8:].notna().all()
+    assert df["ichimoku_kijun_26"].iloc[25:].notna().all()
+
+
+def test_supertrend_flips_on_clear_trend_reversal():
+    # Steady uptrend followed by a sharp breakdown flips supertrend_dir from +1 to -1.
+    prices = [100 + i * 2.0 for i in range(25)] + [148 - i * 4.0 for i in range(25)]
+    ts = pd.date_range("2024-01-01", periods=len(prices), freq="1h", tz="UTC")
+    df = pd.DataFrame({
+        "timestamp": ts,
+        "open": prices,
+        "high": [p + 1.0 for p in prices],
+        "low": [p - 1.0 for p in prices],
+        "close": prices,
+        "volume": [1000.0] * len(prices),
+    })
+    df = ind.add_supertrend(df, 10)
+    assert df["supertrend_dir_10"].iloc[20] == 1.0
+    assert df["supertrend_dir_10"].iloc[-1] == -1.0
+    # In uptrend supertrend line sits below price; in downtrend it sits above price.
+    assert df["supertrend_10"].iloc[20] < df["close"].iloc[20]
+    assert df["supertrend_10"].iloc[-1] > df["close"].iloc[-1]
+
+
+def test_funding_rate_indicator_is_zero_lookahead_and_normalised(monkeypatch):
+    ts = pd.date_range("2024-01-01", periods=10, freq="1h", tz="UTC")
+    df = pd.DataFrame({
+        "timestamp": ts,
+        "open": [100.0] * 10, "high": [101.0] * 10, "low": [99.0] * 10,
+        "close": [100.0] * 10, "volume": [100.0] * 10,
+    })
+    t0_ms = int(ts[0].value // 1_000_000)
+    hour_ms = 3_600_000
+    # Hyperliquid publishes hourly rates (scaled by 8 into %/8h).
+    # First rate prints at candle 3's close (t0 + 4h); hourly updates then flip at candle 7's close (t0 + 8h).
+    rate_times = np.array([
+        t0_ms + 4 * hour_ms,
+        t0_ms + 5 * hour_ms,
+        t0_ms + 6 * hour_ms,
+        t0_ms + 7 * hour_ms,
+        t0_ms + 8 * hour_ms,
+    ], dtype=np.int64)
+    # 0.0000125 per hour * 8 * 100 = 0.01 %/8h; -0.000025 per hour * 8 * 100 = -0.02 %/8h.
+    rates = np.array([0.0000125, 0.0000125, 0.0000125, 0.0000125, -0.000025], dtype=np.float64)
+    monkeypatch.setattr(ind, "get_funding_rates", lambda *a, **kw: (rate_times, rates))
+
+    out = ind.add_funding_rate(df.copy(), coin="BTC", exchange="hyperliquid")
+    vals = out["funding_rate"].to_numpy()
+    # Candles 0..2 close BEFORE the first funding event -> strictly NaN (zero lookahead!).
+    assert np.isnan(vals[:3]).all()
+    # Candles 3..6 see the first funding rate (+0.01 %/8h).
+    assert np.allclose(vals[3:7], 0.01)
+    # Candles 7..9 see the second funding rate (-0.02 %/8h).
+    assert np.allclose(vals[7:], -0.02)

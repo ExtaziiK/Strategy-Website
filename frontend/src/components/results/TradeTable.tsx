@@ -21,6 +21,8 @@ const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn"
   stop_loss: { label: "Stop loss", tone: "down" },
   take_profit: { label: "Take profit", tone: "up" },
   breakeven_stop: { label: "Profit lock", tone: "up" },
+  time_stop: { label: "Time stop", tone: "warn" },
+  news_shock: { label: "News shock", tone: "down" },
   max_drawdown: { label: "Max drawdown", tone: "warn" },
   liquidation: { label: "Liquidation", tone: "down" },
   end_of_data: { label: "End of data", tone: "warn" },

@@ -29,7 +29,7 @@ import type {
   WalkForwardRequest,
   WalkForwardResponse,
 } from "./research-types";
-import type { BacktestResponse, CoinSymbol, Strategy, StrategyConfig } from "./types";
+import type { BacktestResponse, CoinSymbol, LiveNewsResponse, Strategy, StrategyConfig } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
@@ -168,6 +168,13 @@ export const api = {
   /** One backtest per coin, run in parallel on the server, combined into one portfolio curve. */
   portfolio: (payload: PortfolioRequest, signal?: AbortSignal) =>
     request<PortfolioResponse>("/backtest/portfolio", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
+  /** Live 24h crypto news sentiment pulse and scored breaking headlines. */
+  getLiveNews: (coin?: string | null, limit = 25, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (coin && coin !== "ALL") params.set("coin", coin);
+    params.set("limit", String(limit));
+    return request<LiveNewsResponse>(`/news/?${params.toString()}`, { signal, skipAuth: true, timeoutMs: 25_000 });
+  },
 };
 
 /**

@@ -1,5 +1,14 @@
 import { coinMeta } from "./coins";
-import { MAX_PERIOD, PERIOD_INDICATORS, parseValue, timeframeToMs, type Draft, type DraftRule } from "./rules";
+import {
+  MAX_CONFIRM_BARS,
+  MAX_PERIOD,
+  MAX_TIME_STOP_CANDLES,
+  PERIOD_INDICATORS,
+  parseValue,
+  timeframeToMs,
+  type Draft,
+  type DraftRule,
+} from "./rules";
 import { MAX_LEVERAGE } from "./types";
 
 export type FormErrors = Partial<Record<string, string>>;
@@ -25,6 +34,11 @@ function ruleError(rule: DraftRule, baseTimeframe: string): string | null {
       return `Rule timeframe cannot be shorter than the strategy timeframe (${baseTimeframe}).`;
     }
   }
+  if (rule.confirm_bars !== undefined) {
+    if (!Number.isInteger(rule.confirm_bars) || rule.confirm_bars < 1 || rule.confirm_bars > MAX_CONFIRM_BARS) {
+      return `Confirmation bars must be a whole number from 1 to ${MAX_CONFIRM_BARS}.`;
+    }
+  }
   return null;
 }
 
@@ -44,7 +58,15 @@ export function validateDraft(draft: Draft): FormErrors {
   const dir = c.direction ?? "long";
   // A profit-lock stop is conditional on first reaching its trigger, so it is deliberately not
   // counted here: on its own it is not an unconditional way out of a position.
-  const hasProt = Boolean(c.trailing_stop_atr || c.trailing_stop_pct || c.stop_loss_pct || c.take_profit_pct);
+  const hasProt = Boolean(
+    c.trailing_stop_atr ||
+      c.trailing_stop_pct ||
+      c.stop_loss_pct ||
+      c.take_profit_pct ||
+      c.stop_loss_atr ||
+      c.take_profit_atr ||
+      c.time_stop_candles > 0,
+  );
   const rules: DraftRule[] = [];
 
   if (dir === "long" || dir === "both") {
@@ -71,16 +93,34 @@ export function validateDraft(draft: Draft): FormErrors {
     errors.leverage = `Leverage must be between 1× and ${MAX_LEVERAGE}×.`;
   }
 
-  const bounds: [keyof typeof c, number][] = [
-    ["stop_loss_pct", 99],
-    ["take_profit_pct", 10_000],
-    ["trailing_stop_pct", 99],
-    ["max_drawdown_pct", 99],
-    ["breakeven_trigger_pct", 1000],
+  const bounds: [keyof typeof c, number, string][] = [
+    ["stop_loss_pct", 99, "%"],
+    ["take_profit_pct", 10_000, "%"],
+    ["stop_loss_atr", 50, "× ATR"],
+    ["take_profit_atr", 100, "× ATR"],
+    ["trailing_stop_pct", 99, "%"],
+    ["max_drawdown_pct", 99, "%"],
+    ["breakeven_trigger_pct", 1000, "%"],
+    ["news_emergency_exit_score", 100, ""],
   ];
-  for (const [key, max] of bounds) {
-    const message = rangeError(c[key] as number | null, max);
+  for (const [key, max, unit] of bounds) {
+    const message = rangeError(c[key] as number | null, max, unit);
     if (message) errors[key] = message;
+  }
+  if (c.news_block_long_below !== null && !(Number.isFinite(c.news_block_long_below) && c.news_block_long_below >= -100 && c.news_block_long_below <= 100)) {
+    errors.news_block_long_below = "Enter a sentiment score between −100 and +100.";
+  }
+  if (c.news_block_short_above !== null && !(Number.isFinite(c.news_block_short_above) && c.news_block_short_above >= -100 && c.news_block_short_above <= 100)) {
+    errors.news_block_short_above = "Enter a sentiment score between −100 and +100.";
+  }
+  if (
+    !(
+      Number.isInteger(c.time_stop_candles) &&
+      c.time_stop_candles >= 0 &&
+      c.time_stop_candles <= MAX_TIME_STOP_CANDLES
+    )
+  ) {
+    errors.time_stop_candles = `Time stop must be a whole number of candles from 0 to ${MAX_TIME_STOP_CANDLES}.`;
   }
   // The armed stop has to sit behind the price that arms it, or it would fire on that very tick.
   if (c.breakeven_trigger_pct !== null) {
