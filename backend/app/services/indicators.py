@@ -2,16 +2,29 @@
 
 Every indicator covers the full range (min_periods=1, RSI seeds with a neutral 50), so chart
 overlays start at the first candle.
+
+Multi-timeframe (engine v5)
+A rule may carry a ``timeframe`` higher than the strategy's own — "enter on 4h, but only while the
+1d EMA 200 is rising". Those series live in ``<column>@<timeframe>`` columns, computed from real
+higher-timeframe candles and then aligned back onto the base candles by
+:func:`align_htf_series` with **strict zero lookahead**: a base candle only ever sees the last
+higher-timeframe candle that had already *closed* when it opened.
 """
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 
+from app.coins import get_coin_spec
+from app.services.data_fetcher import get_market_data, timeframe_ms
 from app.services.sentiment_fetcher import get_fear_greed_series
+
+log = logging.getLogger(__name__)
 
 MACD_COLUMNS = ("macd", "macd_signal", "macd_hist")
 SENTIMENT_COLUMNS = ("fear_greed",)
@@ -86,6 +99,20 @@ def value_column(value) -> str | None:
     if ref in PLAIN_COLUMNS or _PERIOD_REF_RE.match(ref):
         return ref
     return None
+
+
+def mtf_column(col: str, timeframe: str | None) -> str:
+    """``("ema_200", "1d") -> "ema_200@1d"``; the plain column name for a base-timeframe rule."""
+    return f"{col}@{timeframe}" if timeframe else col
+
+
+def rule_columns_for_rule(rule) -> tuple[str | None, str | None]:
+    """``(lhs_column, rhs_column)`` of one rule, each carrying the rule's ``@timeframe`` suffix."""
+    timeframe = getattr(rule, "timeframe", None)
+    lhs = indicator_column(rule.indicator, rule.params)
+    rhs = value_column(rule.value)
+    return (mtf_column(lhs, timeframe) if lhs else None,
+            mtf_column(rhs, timeframe) if rhs else None)
 
 
 def required_columns(rules: Iterable) -> set[str]:
@@ -387,4 +414,179 @@ def compute_indicators(df: pd.DataFrame, rules: Iterable, extra_columns: Iterabl
     """Add every indicator column the rules (plus ``extra_columns``) need."""
     for col in sorted(required_columns(rules) | set(extra_columns)):
         df = ensure_column(df, col)
+    return df
+
+
+# ── Multi-timeframe ──────────────────────────────────────────────────────────
+
+# An EMA/RSI/ATR seeded from a short window only *decays* towards its true value, so a
+# higher-timeframe series needs the same 3x-period warm-up a live bot needs (see
+# ``live_signals.WARMUP_MULTIPLIER``) before it agrees with one computed over full history.
+HTF_WARMUP_MULTIPLIER = 3
+HTF_WARMUP_BUFFER = 50
+MIN_HTF_WARMUP_BARS = 100
+
+
+def align_htf_series(
+    base_close_ms: np.ndarray, htf_close_ms: np.ndarray, htf_values: np.ndarray,
+) -> np.ndarray:
+    """Higher-timeframe values as seen from each base candle, with strict zero lookahead.
+
+    Both inputs are candle **close** times. A base candle closing at ``t`` may only use a
+    higher-timeframe candle that closed at or before ``t`` — never the one still forming around it,
+    whose own close is in the future. Base candles earlier than the first closed HTF candle get
+    ``NaN`` (and every rule reading a NaN is simply false, as elsewhere in this engine).
+    """
+    base_close_ms = np.asarray(base_close_ms, dtype=np.int64)
+    out = np.full(len(base_close_ms), np.nan, dtype=np.float64)
+    htf_close_ms = np.asarray(htf_close_ms, dtype=np.int64)
+    if len(base_close_ms) == 0 or len(htf_close_ms) == 0:
+        return out
+    idx = np.searchsorted(htf_close_ms, base_close_ms, side="right") - 1
+    known = idx >= 0
+    out[known] = np.asarray(htf_values, dtype=np.float64)[idx[known]]
+    return out
+
+
+def _max_rule_period(rules: Iterable) -> int:
+    """Longest indicator period the rules need, on either side of the comparison."""
+    periods = [1]
+    for rule in rules:
+        period = (getattr(rule, "params", None) or {}).get("period")
+        if period is not None:
+            try:
+                periods.append(int(period))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(rule.value, str):
+            match = _PERIOD_REF_RE.match(rule.value.strip().lower())
+            if match:
+                periods.append(int(match.group(2)))
+    return max(periods)
+
+
+def _reads_price(rules: Iterable) -> bool:
+    """Does any rule compare against the raw close? (``close`` is not an indicator column.)"""
+    for rule in rules:
+        if str(rule.indicator).strip().lower() == "price":
+            return True
+        if isinstance(rule.value, str) and rule.value.strip().lower() == "price":
+            return True
+    return False
+
+
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _split_by_timeframe(rules: Iterable, base_timeframe: str) -> tuple[list, dict[str, list]]:
+    """``(base_tf_rules, {higher_timeframe: rules})``."""
+    base_rules: list = []
+    htf_rules: dict[str, list] = {}
+    base = base_timeframe.strip().lower()
+    for rule in rules:
+        timeframe = getattr(rule, "timeframe", None)
+        if not timeframe or str(timeframe).strip().lower() == base:
+            base_rules.append(rule)
+        else:
+            htf_rules.setdefault(str(timeframe).strip().lower(), []).append(rule)
+    return base_rules, htf_rules
+
+
+def compute_mtf_indicators(
+    df: pd.DataFrame,
+    rules: Iterable,
+    coin: str,
+    base_timeframe: str,
+    extra_columns: Iterable[str] = (),
+    now_ms: int | None = None,
+    htf_cache: dict | None = None,
+) -> pd.DataFrame:
+    """:func:`compute_indicators`, plus a ``<column>@<tf>`` series per higher-timeframe rule.
+
+    Each distinct higher timeframe is downloaded as real candles (with its own warm-up history),
+    has its indicators computed on that timeframe, and is then aligned back onto ``df``'s candles
+    by :func:`align_htf_series`.
+
+    ``now_ms`` drops the higher-timeframe candle that is still forming, which is what keeps a live
+    bot in parity with a backtest: a backtest's last base candle is closed by construction, but a
+    live 4h candle can close at 12:00 while the 1d candle it sits in has eight hours left to run.
+
+    ``htf_cache`` is a caller-owned dict that keeps the fetched (and progressively indicator-filled)
+    higher-timeframe frames across calls. A parameter sweep runs this hundreds of times over the
+    same candles, and without it every run would re-download the same 1d history.
+    """
+    rules = list(rules)
+    base_rules, htf_groups = _split_by_timeframe(rules, base_timeframe)
+    df = compute_indicators(df, base_rules, extra_columns)
+    if not htf_groups or len(df) == 0:
+        return df
+
+    spec = get_coin_spec(coin)
+    base_tf_ms = timeframe_ms(base_timeframe)
+    base_open_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+    base_close_ms = base_open_ms + base_tf_ms
+
+    for htf, htf_rules in htf_groups.items():
+        htf_tf_ms = timeframe_ms(htf)
+        warmup_bars = max(
+            MIN_HTF_WARMUP_BARS,
+            _max_rule_period(htf_rules) * HTF_WARMUP_MULTIPLIER + HTF_WARMUP_BUFFER,
+        )
+        fetch_start_ms = max(spec.listing_ms, int(base_open_ms[0]) - warmup_bars * htf_tf_ms)
+        fetch_end_ms = int(base_open_ms[-1]) + base_tf_ms
+
+        needed = sorted(required_columns(htf_rules))
+        if _reads_price(htf_rules):
+            needed.append("close")
+        if all(f"{col}@{htf}" in df.columns for col in needed):
+            continue  # already aligned onto these candles by an earlier call
+
+        # Keyed on everything that changes the frame's contents, so a cache hit is never a
+        # shorter warm-up (or a differently truncated tail) than the caller asked for.
+        cache_key = (spec.symbol, htf, warmup_bars, now_ms)
+        htf_df = htf_cache.get(cache_key) if htf_cache is not None else None
+        if htf_df is None:
+            try:
+                htf_df = get_market_data(
+                    spec.symbol, htf,
+                    start_date=_iso(fetch_start_ms), end_date=_iso(fetch_end_ms),
+                )
+            except ValueError:
+                # The warm-up window can start before the coin's first candle of *this* timeframe
+                # (a 1w bucket only opens on the Monday after the listing). Ask for everything.
+                try:
+                    htf_df = get_market_data(
+                        spec.symbol, htf,
+                        start_date=spec.listing_date, end_date=_iso(fetch_end_ms),
+                    )
+                except ValueError as exc:
+                    log.warning("No %s %s candles for the MTF rules of this backtest: %s",
+                                spec.symbol, htf, exc)
+                    # An empty frame is cached too: the history does not appear mid-sweep.
+                    htf_df = pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
+            if len(htf_df) > 0 and now_ms is not None:
+                opens = (htf_df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+                closed = opens + htf_tf_ms <= int(now_ms)
+                if not closed.all():
+                    htf_df = htf_df.iloc[: int(closed.sum())].reset_index(drop=True)
+            if htf_cache is not None:
+                htf_cache[cache_key] = htf_df
+
+        if len(htf_df) == 0:
+            for col in needed:
+                df[f"{col}@{htf}"] = np.nan
+            continue
+
+        htf_open_ms = (htf_df["timestamp"].astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+        # Mutates the cached frame in place, so the next sweep iteration reuses these columns.
+        compute_indicators(htf_df, htf_rules)
+        htf_close_ms = htf_open_ms + htf_tf_ms
+        for col in needed:
+            if col not in htf_df.columns:
+                df[f"{col}@{htf}"] = np.nan
+                continue
+            df[f"{col}@{htf}"] = align_htf_series(
+                base_close_ms, htf_close_ms, htf_df[col].to_numpy(dtype=np.float64),
+            )
     return df

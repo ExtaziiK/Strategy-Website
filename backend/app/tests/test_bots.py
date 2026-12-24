@@ -565,6 +565,90 @@ def test_indicator_snapshot_and_warmup():
         config(filters=[rule("ema", ">", 10.0, period=400)])) == 1250
 
 
+# ── Live signals: multi-timeframe parity (engine v5) ─────────────────────────
+
+def daily_filter(value=150.0, comparator=">"):
+    """``[1D] Price > 150`` — a filter that reads only the last *closed* daily close."""
+    return {"indicator": "price", "comparator": comparator, "value": value,
+            "params": {}, "delta_pct": 0.0, "timeframe": "1d"}
+
+
+def mtf_config(daily_closes, monkeypatch, **overrides):
+    """A 1h strategy gated by a daily filter, with the daily candles served from memory."""
+    from app.services import indicators as ind
+
+    daily = candles(daily_closes, freq="1D")
+    monkeypatch.setattr(ind, "get_market_data", lambda *_a, **_k: daily.copy())
+    return config(
+        buy_rules=[rule(value=100.0)],
+        sell_rules=[rule(comparator=">", value=1000.0)],
+        filters=[daily_filter()],
+        **overrides,
+    )
+
+
+def test_live_signal_evaluates_mtf_rules_in_parity_with_the_backtester(monkeypatch):
+    """A 1h bot gated by a daily filter must decide exactly what a backtest decides.
+
+    The 300 hourly candles end at 2024-01-13 12:00, so the daily candle for Jan 13 is still
+    forming. The gate therefore reads Jan 12's close (200 > 150) and the long is allowed.
+    """
+    from app.services import indicators as ind
+    from app.services.live_signals import closed_candles
+
+    cfg = mtf_config([200.0] * 12 + [100.0], monkeypatch)
+    df = candles(LONG_CLOSES)
+    now_ms = last_ms(df) + HOUR_MS
+
+    decision = evaluate_live_signal(df, cfg, None, None, None, None, now_ms=now_ms)
+    assert decision.action == "open_long" and decision.reason == "buy_rule"
+    # The daily series the gate read is exposed for the UI, suffixed with its timeframe.
+    assert decision.indicators_snapshot["close@1d"] == pytest.approx(200.0)
+
+    # The backtester, over exactly the same closed candles and the same alignment, agrees.
+    rules = list(cfg.buy_rules) + list(cfg.sell_rules) + list(cfg.filters)
+    closed_df, _times = closed_candles(df, cfg.timeframe, now_ms)
+    warmed = ind.compute_mtf_indicators(closed_df.copy(), rules, "BTC", cfg.timeframe,
+                                        now_ms=now_ms)
+    (trade,) = run_backtest(warmed, cfg).result.trades
+    assert trade.side == "long" and trade.entry_price == pytest.approx(90.0)
+    assert trade.entry_date == df["timestamp"].iloc[-1].strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_daily_filter_blocks_a_live_entry(monkeypatch):
+    """The same hourly signal, with the daily gate shut, must not trade."""
+    from app.services import indicators as ind
+    from app.services.live_signals import closed_candles
+
+    cfg = mtf_config([100.0] * 13, monkeypatch)
+    df = candles(LONG_CLOSES)
+    now_ms = last_ms(df) + HOUR_MS
+
+    decision = evaluate_live_signal(df, cfg, None, None, None, None, now_ms=now_ms)
+    assert decision.action == "hold" and decision.reason == "no_signal"
+
+    rules = list(cfg.buy_rules) + list(cfg.sell_rules) + list(cfg.filters)
+    closed_df, _times = closed_candles(df, cfg.timeframe, now_ms)
+    warmed = ind.compute_mtf_indicators(closed_df.copy(), rules, "BTC", cfg.timeframe,
+                                        now_ms=now_ms)
+    assert run_backtest(warmed, cfg).result.total_trades == 0
+
+
+def test_a_live_mtf_filter_never_reads_the_forming_daily_candle(monkeypatch):
+    """Jan 13 closes at 500 — far above the gate — but that day has not closed yet.
+
+    The bot may only read Jan 12's close of 100, which keeps the gate shut. Reading the forming
+    day instead would open a position the backtest could never have taken.
+    """
+    cfg = mtf_config([200.0] * 11 + [100.0, 500.0], monkeypatch)
+    df = candles(LONG_CLOSES)
+    now_ms = last_ms(df) + HOUR_MS
+
+    decision = evaluate_live_signal(df, cfg, None, None, None, None, now_ms=now_ms)
+    assert decision.action == "hold" and decision.reason == "no_signal"
+    assert decision.indicators_snapshot["close@1d"] == pytest.approx(100.0)
+
+
 def test_evaluation_requires_a_closed_candle():
     df = candles([100.0, 101.0])
     with pytest.raises(ValueError):

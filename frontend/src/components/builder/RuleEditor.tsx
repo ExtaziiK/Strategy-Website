@@ -14,6 +14,7 @@ import {
   changeIndicator,
   defaultValue,
   describeRule,
+  higherTimeframeOptions,
   parseValue,
   seriesLabel,
   valueKindsFor,
@@ -86,11 +87,14 @@ export function RuleEditor({
   onChange,
   onRemove,
   error,
+  baseTimeframe,
 }: {
   rule: DraftRule;
   onChange: (rule: DraftRule) => void;
   onRemove: () => void;
   error?: string;
+  /** The strategy's own timeframe; a rule may only be lifted onto a higher one. */
+  baseTimeframe: string;
 }) {
   const value = parseValue(rule.value);
   const hasPeriod = PERIOD_INDICATORS.has(rule.indicator);
@@ -99,6 +103,11 @@ export function RuleEditor({
   const [minBound, maxBound] = bounded ? [0, 100] : (BOUNDS[rule.indicator] ?? [-Infinity, Infinity]);
   const integerValue = INTEGER_INDICATORS.has(rule.indicator);
   const hint = HINTS[rule.indicator];
+  // A 1w strategy has nothing higher to offer, so the picker is hidden entirely — unless the rule
+  // already carries a timeframe, which must stay visible (and removable).
+  const timeframeOptions = higherTimeframeOptions(baseTimeframe);
+  const ruleTimeframe = rule.timeframe ?? "";
+  const showTimeframe = timeframeOptions.length > 0 || ruleTimeframe !== "";
 
   const setKind = (kind: ValueKind) =>
     onChange({
@@ -153,6 +162,27 @@ export function RuleEditor({
             </option>
           ))}
         </Select>
+        {showTimeframe && (
+          <Select
+            size="sm"
+            aria-label="Rule timeframe"
+            title="Evaluate this condition on a higher timeframe (zero lookahead: only closed bars)"
+            value={ruleTimeframe}
+            onChange={(e) => onChange({ ...rule, timeframe: e.target.value || null })}
+            className="w-[5.25rem] shrink-0"
+          >
+            <option value="">Same TF</option>
+            {/* A saved timeframe outside the presets stays selectable instead of silently resetting. */}
+            {ruleTimeframe !== "" && !timeframeOptions.some((t) => t.value === ruleTimeframe) && (
+              <option value={ruleTimeframe}>{ruleTimeframe.toUpperCase()}</option>
+            )}
+            {timeframeOptions.map((tf) => (
+              <option key={tf.value} value={tf.value}>
+                {tf.label}
+              </option>
+            ))}
+          </Select>
+        )}
         <Button size="xs" variant="danger-ghost" icon="x" aria-label={`Remove condition: ${describeRule(rule)}`} title="Remove" onClick={onRemove} />
       </div>
       <div className="mt-1.5 flex items-center gap-1.5">

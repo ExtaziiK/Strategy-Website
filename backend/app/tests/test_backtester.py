@@ -2063,3 +2063,555 @@ def test_trade_trigger_details_cover_reversals_trailing_stops_and_liquidation(no
     (t_liq,) = run_backtest(df_liq, leveraged_config(no_fees, "long", 5.0)).result.trades
     assert t_liq.exit_reason == "liquidation"
     assert "5× leverage" in t_liq.exit_detail and "$80.10" in t_liq.exit_detail
+
+
+# ── Engine v5: simulated slippage ────────────────────────────────────────────
+
+def flat_frame(rows, start="2024-01-01", freq="1h", **columns):
+    """``frame()`` with a configurable start and spacing, for funding-boundary arithmetic."""
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
+    df.insert(0, "timestamp", pd.date_range(start, periods=len(rows), freq=freq, tz="UTC"))
+    df["volume"] = 1.0
+    for name, values in columns.items():
+        df[name] = np.asarray(values, dtype=float)
+    return df
+
+
+def test_slippage_moves_a_long_against_the_trader(no_fees):
+    """Buys fill above the close, sells below it; the gap is reported as total_slippage."""
+    df = flat_frame([(100, 100, 100, 100), (110, 110, 110, 110), (130, 130, 130, 130)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 105)],
+        sell_rules=[rule("price", ">", 125)],
+        exchange=no_fees,
+        slippage_pct=1.0,
+        initial_balance=10000.0,
+        cooldown_candles=1,  # the entry rule still holds at the exit, so block the re-entry
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    assert trade.entry_price == 111.1   # 110 * 1.01
+    assert trade.exit_price == 128.7    # 130 * 0.99
+    qty = 10000.0 / 111.1
+    assert out.result.total_slippage == round((1.1 + 1.3) * qty, 2)
+    assert out.result.final_balance == round(qty * 128.7, 2)
+
+
+def test_slippage_moves_a_short_against_the_trader(no_fees):
+    """A short sells low on the way in and buys high on the way out."""
+    df = flat_frame([(100, 100, 100, 100), (90, 90, 90, 90), (70, 70, 70, 70)])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", "<", 95)],
+        cover_rules=[rule("price", "<", 75)],
+        exchange=no_fees,
+        slippage_pct=1.0,
+        initial_balance=10000.0,
+        cooldown_candles=1,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    assert trade.side == "short"
+    assert trade.entry_price == 89.1   # 90 * 0.99
+    assert trade.exit_price == 70.7    # 70 * 1.01
+    qty = 10000.0 / 89.1
+    assert out.result.total_slippage == round((0.9 + 0.7) * qty, 2)
+
+
+def test_zero_slippage_is_identical_to_the_v4_engine(no_fees):
+    """The default must not perturb a single number: fills land exactly on the printed price."""
+    df = flat_frame([(100, 100, 100, 100), (110, 115, 105, 110), (130, 130, 130, 130)])
+    kwargs = dict(
+        buy_rules=[rule("price", ">", 105)],
+        sell_rules=[rule("price", ">", 125)],
+        exchange=no_fees,
+        leverage=3.0,
+        stop_loss_pct=50.0,
+        initial_balance=10000.0,
+        cooldown_candles=1,
+    )
+    implicit = run_backtest(df, StrategyConfig(**kwargs)).result          # field absent entirely
+    explicit = run_backtest(df, StrategyConfig(**kwargs, slippage_pct=0.0)).result
+
+    assert implicit.model_dump() == explicit.model_dump()
+    assert implicit.total_slippage == 0.0
+    (trade,) = implicit.trades
+    assert (trade.entry_price, trade.exit_price) == (110.0, 130.0)
+
+
+def test_slippage_is_not_charged_on_a_liquidation(no_fees):
+    """The exchange closes a liquidated position itself; the trader's fill quality never applies."""
+    df = flat_frame([(100, 100, 100, 100), (100, 100, 70, 75)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 99)],
+        sell_rules=[],
+        exchange=no_fees,
+        leverage=5.0,
+        slippage_pct=1.0,
+        initial_balance=10000.0,
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    assert trade.exit_reason == "liquidation"
+    # Only the entry slipped: 100 -> 101.
+    qty = 10000.0 * 5.0 / 101.0
+    assert out.result.total_slippage == round(1.0 * qty, 2)
+
+
+# ── Engine v5: perpetual funding ─────────────────────────────────────────────
+
+def funding_frame(hours=24, price=100.0, start="2024-01-01"):
+    """A perfectly flat market, so every funding settlement marks at the same price."""
+    return flat_frame([(price, price, price, price)] * hours, start=start)
+
+
+def hold_forever(no_fees, **patch) -> StrategyConfig:
+    """Open on the first candle's close and never exit on a rule."""
+    return StrategyConfig(
+        buy_rules=[rule("price", ">", 99)],
+        sell_rules=[],
+        exchange=no_fees,
+        initial_balance=10000.0,
+        **patch,
+    )
+
+
+def test_fixed_funding_is_paid_by_a_long(no_fees):
+    """Entry at 01:00, held to 24:00: the 08:00, 16:00 and 24:00 settlements all apply."""
+    out = run_backtest(funding_frame(), hold_forever(
+        no_fees, funding_mode="fixed", funding_rate_8h=0.01,
+    ))
+    (trade,) = out.result.trades
+    # qty 100 at a mark of 100 is $10,000 of notional; 0.01% of it, three times.
+    assert trade.funding_pnl == -3.0
+    assert out.result.total_funding == -3.0
+    assert out.result.final_balance == round(10000.0 - 3.0, 2)
+
+
+def test_fixed_funding_is_earned_by_a_short(no_fees):
+    """A short is on the other side of the same payment."""
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("price", "<", 101)],
+        cover_rules=[],
+        exchange=no_fees,
+        initial_balance=10000.0,
+        funding_mode="fixed",
+        funding_rate_8h=0.01,
+    )
+    out = run_backtest(funding_frame(), config)
+    (trade,) = out.result.trades
+    assert trade.side == "short" and trade.funding_pnl == 3.0
+    assert out.result.total_funding == 3.0
+
+
+def test_negative_fixed_funding_pays_the_long(no_fees):
+    """In a bearish funding regime the sign flips and longs are paid to hold."""
+    out = run_backtest(funding_frame(), hold_forever(
+        no_fees, funding_mode="fixed", funding_rate_8h=-0.01,
+    ))
+    (trade,) = out.result.trades
+    assert trade.funding_pnl == 3.0 and out.result.total_funding == 3.0
+
+
+def test_funding_mode_off_books_nothing(no_fees):
+    """``funding_rate_8h`` is meaningless unless a mode asks for it."""
+    out = run_backtest(funding_frame(), hold_forever(no_fees, funding_rate_8h=0.5))
+    (trade,) = out.result.trades
+    assert trade.funding_pnl == 0.0 and out.result.total_funding == 0.0
+    assert out.result.final_balance == 10000.0
+
+
+def test_no_funding_on_a_close_filled_entry_bar(no_fees):
+    """A position opened *at* a candle's close did not exist while that candle was printing.
+
+    The 07:00-08:00 bar contains the 08:00 settlement at its very close, and the position opens at
+    that same instant — so it owes nothing for it.
+    """
+    out = run_backtest(
+        funding_frame(hours=2, start="2024-01-01T07:00:00Z"),
+        hold_forever(no_fees, funding_mode="fixed", funding_rate_8h=0.01),
+    )
+    (trade,) = out.result.trades
+    assert trade.entry_date == "2024-01-01T07:00:00Z"
+    assert trade.funding_pnl == 0.0 and out.result.total_funding == 0.0
+
+
+def test_historical_funding_replays_the_published_schedule(no_fees):
+    """Only events strictly inside the hold window count, each at that segment's mark price."""
+    times = np.array([
+        _ms("2024-01-01T00:30:00Z"),   # before the entry fill at 01:00
+        _ms("2024-01-01T05:00:00Z"),
+        _ms("2024-01-01T12:00:00Z"),
+        _ms("2024-01-02T06:00:00Z"),   # after the run ends at 24:00
+    ], dtype=np.int64)
+    rates = np.array([0.0050, 0.0002, -0.0001, 0.0050])
+
+    out = run_backtest(
+        funding_frame(),
+        hold_forever(no_fees, funding_mode="historical"),
+        funding_rates=(times, rates),
+    )
+    (trade,) = out.result.trades
+    # $10,000 notional: -0.02% then +0.01% -> -2.0 + 1.0.
+    assert trade.funding_pnl == -1.0
+    assert out.result.total_funding == -1.0
+
+
+def test_historical_funding_without_a_series_books_nothing(no_fees):
+    """A coin whose perpetual did not exist yet degrades to "no funding", never to a crash."""
+    empty = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64))
+    for rates in (None, empty):
+        out = run_backtest(funding_frame(), hold_forever(no_fees, funding_mode="historical"),
+                           funding_rates=rates)
+        assert out.result.total_funding == 0.0
+        assert out.result.final_balance == 10000.0
+
+
+def test_funding_shows_up_in_the_equity_curve(no_fees):
+    """Funding is settled before each mark-to-market, so the curve carries the cost of holding."""
+    out = run_backtest(funding_frame(), hold_forever(
+        no_fees, funding_mode="fixed", funding_rate_8h=0.01,
+    ))
+    # Settlements at 08:00, 16:00 and 24:00 land on the candles closing at those instants.
+    assert out.equity[6] == pytest.approx(10000.0)     # candle 6 closes at 07:00
+    assert out.equity[7] == pytest.approx(9999.0)      # candle 7 closes at 08:00
+    assert out.equity[15] == pytest.approx(9998.0)     # candle 15 closes at 16:00
+    assert out.equity[23] == pytest.approx(9997.0)
+
+
+def _ms(iso: str) -> int:
+    return int(pd.Timestamp(iso).value // 1_000_000)
+
+
+# ── Engine v5: multi-timeframe rules ─────────────────────────────────────────
+
+def mtf_rule(indicator, comparator, value, timeframe, period=None):
+    return StrategyRule(
+        indicator=indicator,
+        params={"period": period} if period else {},
+        comparator=comparator,
+        value=value,
+        delta_pct=0.0,
+        timeframe=timeframe,
+    )
+
+
+def test_mtf_rule_fires_only_once_the_higher_timeframe_candle_closes(no_fees, monkeypatch):
+    """A 4h strategy gated by a daily cross, with the whole MTF pipeline in the loop.
+
+    Daily closes 100 -> 90 -> 200 -> 210 put the daily close above its own EMA(2) for the first
+    time on day 2. Day 2 closes at 00:00 of day 3, which is the close of the 20:00-24:00 four hour
+    candle (index 17) — so that is the first base candle allowed to act on it, and the entry fills
+    at *its close*, never at an earlier wick inside day 2.
+    """
+    from app.services import indicators as ind
+
+    daily = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=4, freq="1D", tz="UTC"),
+        "open": [100.0, 90.0, 200.0, 210.0], "high": [100.0, 90.0, 200.0, 210.0],
+        "low": [100.0, 90.0, 200.0, 210.0], "close": [100.0, 90.0, 200.0, 210.0],
+        "volume": [1.0] * 4,
+    })
+    monkeypatch.setattr(ind, "get_market_data", lambda *a, **k: daily.copy())
+
+    n = 24
+    base = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="4h", tz="UTC"),
+        "open": np.full(n, 50.0), "close": np.full(n, 50.0),
+        # Wide wicks everywhere: an MTF rule must never fill against one of them.
+        "high": np.full(n, 500.0), "low": np.full(n, 5.0),
+        "volume": np.ones(n),
+    })
+    rules = [mtf_rule("price", "crosses_above", "ema_2", "1d", period=None)]
+    df = ind.compute_mtf_indicators(base, rules, "BTC", "4h")
+    assert {"close@1d", "ema_2@1d"} <= set(df.columns)
+
+    config = StrategyConfig(
+        buy_rules=rules, sell_rules=[], timeframe="4h", exchange=no_fees, initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+
+    assert trade.entry_date == "2024-01-03T20:00:00Z"   # candle 17 opens here
+    assert trade.entry_price == 50.0                    # its close, not the 500 high
+    assert trade.entry_detail.startswith("[1D] ")
+
+
+def test_mtf_rule_reads_the_higher_timeframe_on_both_sides(no_fees):
+    """``[1D] EMA(50) > EMA(200)`` compares two daily series, not a daily one against a 4h one."""
+    n = 6
+    df = flat_frame(
+        [(100, 100, 100, 100)] * n,
+        freq="4h",
+        **{
+            "ema_50@1d": [np.nan, 10.0, 10.0, 30.0, 30.0, 30.0],
+            "ema_200@1d": [np.nan, 20.0, 20.0, 20.0, 20.0, 20.0],
+        },
+    )
+    config = StrategyConfig(
+        buy_rules=[mtf_rule("ema", ">", "ema_200", "1d", period=50)],
+        sell_rules=[],
+        timeframe="4h",
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # Candles 1-2 read 10 < 20 and stay flat; candle 3 is the first where 30 > 20.
+    assert trade.entry_date == "2024-01-01T12:00:00Z"
+
+
+def test_an_mtf_price_rule_never_fills_intrabar(no_fees):
+    """A daily level is only published at the daily close, so no base-bar wick may fill against it."""
+    df = flat_frame(
+        [(100, 100, 100, 100), (100, 900, 10, 100), (100, 900, 10, 100), (100, 900, 10, 100)],
+        freq="4h",
+        **{"close@1d": [np.nan, 100.0, 100.0, 100.0], "ema_2@1d": [np.nan, 150.0, 90.0, 90.0]},
+    )
+    config = StrategyConfig(
+        buy_rules=[mtf_rule("price", "crosses_above", "ema_2", "1d")],
+        sell_rules=[],
+        timeframe="4h",
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    # The daily close crosses its daily EMA at candle 2 (100 > 90, having been 100 < 150).
+    assert trade.entry_date == "2024-01-01T08:00:00Z"
+    assert trade.entry_price == 100.0  # the base candle's close, not the 900 high
+
+
+# ── Funding on candle-close exits ────────────────────────────────────────────
+
+def test_a_candle_close_exit_still_owes_the_exit_candle_s_funding(no_fees):
+    """``exit_date`` names the exit candle by its *open*, but the bar was held to its close.
+
+    Day 0's close opens the position (which owes nothing for day 0) and day 1's close exits it, so
+    day 1's three UTC settlements — 08:00, 16:00 and 24:00 — are all owed.
+    """
+    df = flat_frame([(100, 100, 100, 100)] * 2, freq="1D")
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 99)],
+        sell_rules=[rule("price", ">", 99)],
+        exchange=no_fees,
+        initial_balance=10000.0,
+        funding_mode="fixed",
+        funding_rate_8h=0.01,
+        cooldown_candles=1,  # the entry rule still holds at the exit, so block the re-entry
+    )
+    out = run_backtest(df, config)
+    (trade,) = out.result.trades
+    assert (trade.entry_date, trade.exit_date) == ("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z")
+    # $10,000 of notional, 0.01% three times over.
+    assert trade.funding_pnl == -3.0
+    assert out.result.total_funding == -3.0
+
+
+def test_a_close_to_close_reversal_charges_funding_to_the_closing_side_only(no_fees):
+    """The long held day 1 and pays for it; the short opened at its close and owes nothing."""
+    df = flat_frame([(100, 100, 100, 100)] * 2, freq="1D", rsi_14=[50.0, 80.0])
+    config = StrategyConfig(
+        direction="both",
+        buy_rules=[rule("rsi", "<", 60, period=14)],
+        sell_rules=[],
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[],
+        exchange=no_fees,
+        initial_balance=10000.0,
+        funding_mode="fixed",
+        funding_rate_8h=0.01,
+    )
+    out = run_backtest(df, config)
+    closing, opened = out.result.trades
+    assert closing.side == "long" and closing.funding_pnl == -3.0
+    assert opened.side == "short" and opened.funding_pnl == 0.0
+    assert out.result.total_funding == -3.0
+
+
+# ── Portfolio quant analytics ────────────────────────────────────────────────
+
+def test_sortino_only_penalises_downside_deviation(no_fees):
+    """Sharpe punishes the big up-days too; Sortino measures only what actually lost money."""
+    prices = [100.0, 110.0, 108.0, 130.0, 128.0, 160.0]
+    out = run_backtest(flat_frame([(p, p, p, p) for p in prices], freq="1D"),
+                       hold_forever(no_fees))
+
+    returns = out.equity[1:] / out.equity[:-1] - 1.0
+    downside_dev = np.sqrt(np.mean(np.minimum(0.0, returns) ** 2))
+    expected = float(returns.mean() / downside_dev * np.sqrt(365.0))
+    assert out.result.sortino_ratio == pytest.approx(round(expected, 2), abs=0.01)
+    assert out.result.sortino_ratio > out.result.sharpe_ratio
+
+
+def test_sortino_is_undefined_without_a_single_losing_candle(no_fees):
+    """No downside at all means no downside deviation to divide by."""
+    out = run_backtest(flat_frame([(p, p, p, p) for p in (100.0, 110.0, 120.0, 130.0)], freq="1D"),
+                       hold_forever(no_fees))
+    assert out.result.sortino_ratio is None
+    assert out.result.sharpe_ratio is not None
+
+
+def test_cagr_and_calmar_over_a_full_year(no_fees):
+    """A span of exactly 365 days annualises to the run's own return, and Calmar divides by maxDD."""
+    prices = [100.0] * 366
+    prices[100] = 80.0   # a 20% dip in the equity curve while the position is held
+    prices[-1] = 150.0   # +50% by the final close
+    result = run_backtest(flat_frame([(p, p, p, p) for p in prices], freq="1D"),
+                          hold_forever(no_fees)).result
+
+    assert result.roi_pct == 50.0
+    assert result.max_drawdown == 20.0
+    assert result.cagr_pct == pytest.approx(result.roi_pct, abs=0.01)
+    assert result.calmar_ratio == 2.5
+
+
+def test_cagr_needs_at_least_thirty_days_of_history(no_fees):
+    """Annualising a single day of trading says nothing about a year, so it says nothing at all."""
+    result = run_backtest(funding_frame(), hold_forever(no_fees)).result
+    assert result.cagr_pct is None
+    assert result.calmar_ratio is None
+
+
+def test_trade_aggregates_report_wins_losses_streaks_and_excursions(no_fees):
+    """Six round trips of +10, +20, -5, -10, -20 and 0% exercise every trade-level aggregate."""
+    prices = [100, 110, 100, 120, 100, 95, 100, 90, 100, 80, 100, 100]
+    df = frame([(p, p, p, p) for p in prices], rsi_14=[20, 80] * 6)
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 30, period=14)],
+        sell_rules=[rule("rsi", ">", 70, period=14)],
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    result = run_backtest(df, config).result
+
+    assert [t.pnl_pct for t in result.trades] == [10.0, 20.0, -5.0, -10.0, -20.0, 0.0]
+    assert result.avg_win_pct == 15.0           # (10 + 20) / 2
+    assert result.avg_loss_pct == -11.67        # (-5 - 10 - 20) / 3
+    assert result.best_trade_pct == 20.0
+    assert result.worst_trade_pct == -20.0
+    assert result.expectancy_pct == -0.83       # -5 / 6
+    # The flat trade breaks both runs, so the losing streak stops at three.
+    assert (result.max_consecutive_wins, result.max_consecutive_losses) == (2, 3)
+    assert result.avg_trade_duration_hours == 1.0
+    assert result.avg_mfe_pct == 5.0            # (10 + 20) / 6
+    assert result.avg_mae_pct == -5.83          # (-5 - 10 - 20) / 6
+
+
+def test_monthly_returns_compound_across_month_and_year_boundaries(no_fees):
+    """Each month starts from the previous month's close, so the chain reproduces the run."""
+    prices = [100.0] * 62
+    prices[1] = 110.0    # 2023-12-31
+    prices[32] = 121.0   # 2024-01-31
+    prices[61] = 108.9   # 2024-02-29
+    result = run_backtest(
+        flat_frame([(p, p, p, p) for p in prices], start="2023-12-30", freq="1D"),
+        hold_forever(no_fees),
+    ).result
+
+    assert [(m.year, m.month, m.return_pct) for m in result.monthly_returns] == [
+        (2023, 12, 10.0), (2024, 1, 10.0), (2024, 2, -10.0),
+    ]
+    compounded = 1.0
+    for month in result.monthly_returns:
+        compounded *= 1.0 + month.return_pct / 100.0
+    assert (compounded - 1.0) * 100.0 == pytest.approx(result.roi_pct, abs=0.01)
+
+
+# ── Per-trade MAE / MFE ──────────────────────────────────────────────────────
+
+def test_mae_and_mfe_track_the_wicks_of_a_long(no_fees):
+    """Entered at 100, wicked up to 130 and down to 85, exited at 110."""
+    df = frame([(100, 100, 100, 100), (100, 130, 85, 110)], rsi_14=[20, 80])
+
+    def config(**patch):
+        return StrategyConfig(
+            buy_rules=[rule("rsi", "<", 30, period=14)],
+            sell_rules=[rule("rsi", ">", 70, period=14)],
+            exchange=no_fees,
+            initial_balance=10000.0,
+            **patch,
+        )
+
+    (trade,) = run_backtest(df, config()).result.trades
+    assert (trade.mfe_pct, trade.mae_pct) == (30.0, -15.0)
+    assert trade.mae_pct <= trade.pnl_pct <= trade.mfe_pct
+    assert trade.duration_hours == 1.0
+
+    # Leverage scales both excursions, exactly like it scales the realised return.
+    (lev,) = run_backtest(df, config(leverage=2.0)).result.trades
+    assert (lev.mfe_pct, lev.mae_pct) == (60.0, -30.0)
+
+
+def test_mae_and_mfe_mirror_for_a_short(no_fees):
+    """A short's favourable direction is down, so the 85 low is its MFE and the 130 high its MAE."""
+    df = frame([(100, 100, 100, 100), (100, 130, 85, 90)], rsi_14=[80, 20])
+    config = StrategyConfig(
+        direction="short",
+        short_rules=[rule("rsi", ">", 70, period=14)],
+        cover_rules=[rule("rsi", "<", 30, period=14)],
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.side == "short"
+    assert (trade.mfe_pct, trade.mae_pct) == (15.0, -30.0)
+    assert trade.mae_pct <= trade.pnl_pct <= trade.mfe_pct
+
+
+def test_an_intrabar_entry_never_inherits_the_wick_that_printed_before_it(no_fees):
+    """Zero lookahead: the 70 low printed before the resting order filled at 105."""
+    df = flat_frame([(100, 100, 100, 100), (100, 120, 70, 110)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", "crosses_above", 105)],
+        sell_rules=[],
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.entry_price == 105.0
+    assert trade.mae_pct == 0.0     # nothing printed against it after the fill
+    assert trade.mfe_pct == 14.29   # the 120 high, measured from 105
+
+
+def test_adverse_excursion_stops_at_the_level_the_stop_filled_at(no_fees):
+    """A wick below the stop fill printed when the position no longer existed."""
+    df = flat_frame([(100, 100, 100, 100), (100, 100, 60, 70)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 99)],
+        sell_rules=[],
+        stop_loss_pct=10.0,
+        exchange=no_fees,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.exit_reason == "stop_loss" and trade.exit_price == 90.0
+    assert trade.mae_pct == -10.0   # the stop fill, never the 60 low
+
+
+def test_a_liquidated_trade_reports_a_total_adverse_excursion(no_fees):
+    """Isolated margin is gone in full, whatever level the exchange closed the position at."""
+    df = flat_frame([(100, 100, 100, 100), (100, 100, 70, 75)])
+    config = StrategyConfig(
+        buy_rules=[rule("price", ">", 99)],
+        sell_rules=[],
+        exchange=no_fees,
+        leverage=5.0,
+        initial_balance=10000.0,
+    )
+    (trade,) = run_backtest(df, config).result.trades
+    assert trade.exit_reason == "liquidation"
+    assert trade.mae_pct == -100.0 and trade.pnl_pct == -100.0
+
+
+def test_excursions_always_bracket_the_realised_return(no_fees):
+    """``mae_pct <= pnl_pct <= mfe_pct`` holds on every trade of a real run, fees aside."""
+    df = add_rsi(make_test_df(), 14)
+    config = StrategyConfig(
+        buy_rules=[rule("rsi", "<", 45, period=14)],
+        sell_rules=[rule("rsi", ">", 55, period=14)],
+        exchange=no_fees,
+    )
+    result = run_backtest(df, config).result
+    assert result.total_trades > 0
+    for trade in result.trades:
+        assert trade.mae_pct <= trade.pnl_pct <= trade.mfe_pct
+        assert trade.duration_hours >= 0.0

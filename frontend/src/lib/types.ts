@@ -8,10 +8,18 @@ export interface StrategyRule {
   comparator: string; // > | < | crosses_above | crosses_below
   value: number | string; // a number, or a series: price, ema_50, rsi_14, macd_signal, fear_greed, ...
   delta_pct: number; // offset applied to a series value, in %
+  /**
+   * Evaluate this rule on a *higher* timeframe than the strategy's (engine v5), e.g. a 1d EMA
+   * filter on a 4h strategy. Absent/`null` means the strategy's own timeframe.
+   */
+  timeframe?: string | null;
 }
 
 /** Which sides of the market a strategy is allowed to trade. */
 export type Direction = "long" | "short" | "both";
+
+/** How a backtest books perpetual funding (engine v5). */
+export type FundingMode = "off" | "fixed" | "historical";
 
 /**
  * Everything added after the first release is optional, so strategies saved by an older version
@@ -61,6 +69,12 @@ export interface StrategyConfig {
   breakeven_trigger_pct?: number | null;
   /** % profit from entry the armed stop sits at; 0 = plain breakeven. */
   breakeven_offset_pct?: number;
+  /** % adverse offset applied to every market fill (engine v5); 0 = perfect fills. */
+  slippage_pct?: number;
+  /** Perpetual funding model (engine v5); "off" on everything saved before it. */
+  funding_mode?: FundingMode;
+  /** % per 8h interval charged to longs when `funding_mode` is "fixed" (negative = longs earn). */
+  funding_rate_8h?: number;
 }
 
 export interface StrategySummary {
@@ -108,6 +122,21 @@ export interface TradeRecord {
   entry_reason?: string | null;
   entry_detail?: string | null;
   exit_detail?: string | null;
+  /** Net funding earned (+) or paid (−) in USD while the position was open (engine v5). */
+  funding_pnl?: number;
+  /** Maximum Adverse Excursion: worst leveraged return against the entry while open; `<= 0`. */
+  mae_pct?: number | null;
+  /** Maximum Favorable Excursion: best leveraged return in favour while open; `>= 0`. */
+  mfe_pct?: number | null;
+  /** Holding time from the entry fill to the exit fill, in hours. */
+  duration_hours?: number | null;
+}
+
+/** One calendar month (UTC) of the equity curve, compounded from the previous month's close. */
+export interface MonthlyReturn {
+  year: number;
+  month: number; // 1-12
+  return_pct: number;
 }
 
 export interface BacktestResult {
@@ -134,6 +163,29 @@ export interface BacktestResult {
   /** The max-drawdown circuit breaker liquidated the position and stopped the run. */
   halted_by_drawdown?: boolean;
   drawdown_halt_date?: string | null;
+  /** Net funding P&L across the run in USD (engine v5); positive = earned, negative = paid. */
+  total_funding?: number;
+  /** Estimated total slippage drag in USD across every fill (engine v5); always >= 0. */
+  total_slippage?: number;
+  /**
+   * Deeper quant analytics. Every field is optional: a result stored by an older backend simply
+   * omits them, and the UI hides whatever is missing rather than rendering a hole.
+   */
+  sortino_ratio?: number | null;
+  calmar_ratio?: number | null;
+  /** `null` for windows shorter than 30 days, where annualising says nothing. */
+  cagr_pct?: number | null;
+  expectancy_pct?: number | null;
+  avg_win_pct?: number | null;
+  avg_loss_pct?: number | null;
+  best_trade_pct?: number | null;
+  worst_trade_pct?: number | null;
+  max_consecutive_wins?: number;
+  max_consecutive_losses?: number;
+  avg_trade_duration_hours?: number | null;
+  avg_mae_pct?: number | null;
+  avg_mfe_pct?: number | null;
+  monthly_returns?: MonthlyReturn[];
   trades: TradeRecord[];
 }
 
@@ -150,7 +202,8 @@ export interface Candles {
 export interface BacktestResponse {
   /**
    * Backend engine schema version: >= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown
-   * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop.
+   * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop,
+   * >= 5 adds slippage, funding rates, and multi-timeframe rules.
    */
   engine_version?: number;
   coin?: CoinSymbol;
@@ -236,5 +289,8 @@ export function defaultConfig(): StrategyConfig {
     cooldown_candles: 0,
     breakeven_trigger_pct: null,
     breakeven_offset_pct: 0,
+    slippage_pct: 0,
+    funding_mode: "off",
+    funding_rate_8h: 0.01,
   };
 }

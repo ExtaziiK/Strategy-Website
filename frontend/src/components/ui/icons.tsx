@@ -39,6 +39,7 @@ const PATHS = {
   key: "M15.5 3a5.5 5.5 0 1 0-4.1 9.17L4 19.57V22h2.43l1.2-1.2v-1.8h1.8l1.2-1.2v-1.8h1.77l1.03-1.03A5.5 5.5 0 0 0 15.5 3zM16.6 7.4h.01",
   external: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
   mail: "M3 6.5h18v11H3zM3.5 7l8.5 6 8.5-6",
+  layers: "M12 3L3 8l9 5 9-5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5",
 } as const;
 
 export type IconName = keyof typeof PATHS;

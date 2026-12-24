@@ -84,6 +84,8 @@ interface OverlayPart {
   label: string;
   color: string;
   style: LineStyle;
+  /** Multi-timeframe series only update when their own candle closes, so they are drawn stepped. */
+  stepped?: boolean;
 }
 
 /** A group of price-pane lines behind a single toggle chip. */
@@ -115,6 +117,8 @@ interface PaneSpec {
   /** "macd" also draws the histogram; everything else is plain lines. */
   kind: "lines" | "macd";
   series: PaneSeries[];
+  /** Histogram column for a "macd" pane ("macd_hist", or "macd_hist@1d" for an MTF one). */
+  histKey?: string;
   levels: number[];
   /** Fixed price range, for the 0–100 oscillators. */
   range?: [number, number];
@@ -136,16 +140,42 @@ interface Model {
   hasShorts: boolean;
 }
 
-/** "bb_upper_20" -> 20 (the period is always the last segment). */
-const periodOf = (key: string) => Number(key.slice(key.lastIndexOf("_") + 1));
-const byPeriod = (a: string, b: string) => periodOf(a) - periodOf(b);
-const keysWith = (keys: string[], prefix: string) => keys.filter((k) => k.startsWith(prefix)).sort(byPeriod);
+/**
+ * A multi-timeframe column is "<indicator>@<timeframe>" (engine v5). Everything that classifies a
+ * column by what it *is* reads `baseOf`; everything that labels it reads the suffix too.
+ */
+const baseOf = (key: string) => {
+  const at = key.indexOf("@");
+  return at < 0 ? key : key.slice(0, at);
+};
+const tfOf = (key: string) => {
+  const at = key.indexOf("@");
+  return at < 0 ? "" : key.slice(at + 1);
+};
 
-/** Distinct periods across a family's prefixes, ascending. */
-function periodsOf(keys: string[], prefixes: string[]): number[] {
-  const periods = new Set<number>();
-  for (const prefix of prefixes) for (const key of keysWith(keys, prefix)) periods.add(periodOf(key));
-  return [...periods].sort((a, b) => a - b);
+/** "bb_upper_20" / "bb_upper_20@1d" -> 20 (the period is the last segment of the base name). */
+const periodOf = (key: string) => {
+  const base = baseOf(key);
+  return Number(base.slice(base.lastIndexOf("_") + 1));
+};
+const byPeriod = (a: string, b: string) => periodOf(a) - periodOf(b) || a.localeCompare(b);
+const keysWith = (keys: string[], prefix: string) =>
+  keys.filter((k) => baseOf(k).startsWith(prefix)).sort(byPeriod);
+
+/** Every column of exactly this indicator: the base-timeframe one first, then each "@tf" variant. */
+const keysNamed = (keys: string[], name: string) =>
+  keys.filter((k) => baseOf(k) === name).sort((a, b) => tfOf(a).localeCompare(tfOf(b)));
+
+/** Distinct `(period, timeframe)` groups across a band family's prefixes, ascending. */
+function bandGroups(keys: string[], prefixes: string[]): { period: number; tf: string }[] {
+  const seen = new Map<string, { period: number; tf: string }>();
+  for (const prefix of prefixes) {
+    for (const key of keysWith(keys, prefix)) {
+      const group = { period: periodOf(key), tf: tfOf(key) };
+      seen.set(`${group.period}@${group.tf}`, group);
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.period - b.period || a.tf.localeCompare(b.tf));
 }
 
 const decimals = (precision: number) => (value: number) => value.toFixed(precision);
@@ -154,8 +184,12 @@ const decimals = (precision: number) => (value: number) => value.toFixed(precisi
 function ruleColumns(config: StrategyConfig): Set<string> {
   const cols = new Set<string>();
   for (const rule of activeRules(config)) {
-    if (rule.indicator in DEFAULT_PERIODS) cols.add(`${rule.indicator}_${rule.params.period ?? DEFAULT_PERIODS[rule.indicator]}`);
-    if (typeof rule.value === "string") cols.add(rule.value.toLowerCase());
+    // A multi-timeframe rule reads "<column>@<tf>", so both sides carry the rule's own suffix.
+    const suffix = rule.timeframe ? `@${rule.timeframe}` : "";
+    if (rule.indicator in DEFAULT_PERIODS) {
+      cols.add(`${rule.indicator}_${rule.params.period ?? DEFAULT_PERIODS[rule.indicator]}${suffix}`);
+    }
+    if (typeof rule.value === "string") cols.add(`${rule.value.toLowerCase()}${suffix}`);
   }
   return cols;
 }
@@ -181,29 +215,53 @@ function rsiLevels(config: StrategyConfig): number[] {
 
 function priceOverlays(keys: string[]): Overlay[] {
   const overlays: Overlay[] = [];
-  keysWith(keys, "ema_").forEach((key, i) => {
-    const color = emaColor(key, i);
-    overlays.push({ key, label: seriesLabel(key), color, dashed: false, parts: [{ key, label: seriesLabel(key), color, style: LineStyle.Solid }] });
-  });
-  keysWith(keys, "sma_").forEach((key, i) => {
-    const color = smaColor(i);
-    overlays.push({ key, label: seriesLabel(key), color, dashed: false, parts: [{ key, label: seriesLabel(key), color, style: LineStyle.Solid }] });
+  /** A single-line overlay; a higher-timeframe series reads dashed and stepped. */
+  const single = (key: string, color: string): Overlay => {
+    const htf = tfOf(key) !== "";
+    const label = seriesLabel(key);
+    return {
+      key,
+      label,
+      color,
+      dashed: htf,
+      parts: [{ key, label, color, style: htf ? LineStyle.Dashed : LineStyle.Solid, stepped: htf }],
+    };
+  };
+  keysWith(keys, "ema_").forEach((key, i) => overlays.push(single(key, emaColor(baseOf(key), i))));
+  keysWith(keys, "sma_").forEach((key, i) => overlays.push(single(key, smaColor(i))));
+  // An MTF price rule's own series ("close@1d"): the exact level the rule compared against.
+  keysWith(keys, "close").forEach((key) => {
+    if (tfOf(key) !== "") overlays.push(single(key, CHART.bbMiddle));
   });
   // Bollinger Bands: one chip per period toggles the upper, middle and lower lines together.
-  for (const period of periodsOf(keys, ["bb_upper_", "bb_middle_", "bb_lower_"])) {
+  for (const { period, tf } of bandGroups(keys, ["bb_upper_", "bb_middle_", "bb_lower_"])) {
+    const sfx = tf ? `@${tf}` : "";
     const parts: OverlayPart[] = [
-      { key: `bb_upper_${period}`, label: "Upper", color: CHART.bbUpper, style: LineStyle.Dashed },
-      { key: `bb_middle_${period}`, label: "Mid", color: CHART.bbMiddle, style: LineStyle.Dotted },
-      { key: `bb_lower_${period}`, label: "Lower", color: CHART.bbLower, style: LineStyle.Dashed },
+      { key: `bb_upper_${period}${sfx}`, label: "Upper", color: CHART.bbUpper, style: LineStyle.Dashed, stepped: !!tf },
+      { key: `bb_middle_${period}${sfx}`, label: "Mid", color: CHART.bbMiddle, style: LineStyle.Dotted, stepped: !!tf },
+      { key: `bb_lower_${period}${sfx}`, label: "Lower", color: CHART.bbLower, style: LineStyle.Dashed, stepped: !!tf },
     ].filter((part) => keys.includes(part.key));
-    overlays.push({ key: `bb:${period}`, label: `BB ${period}`, color: CHART.bbUpper, dashed: true, parts });
+    overlays.push({
+      key: `bb:${period}${sfx}`,
+      label: `BB ${period}${tf ? ` (${tf.toUpperCase()})` : ""}`,
+      color: CHART.bbUpper,
+      dashed: true,
+      parts,
+    });
   }
-  for (const period of periodsOf(keys, ["donchian_high_", "donchian_low_"])) {
+  for (const { period, tf } of bandGroups(keys, ["donchian_high_", "donchian_low_"])) {
+    const sfx = tf ? `@${tf}` : "";
     const parts: OverlayPart[] = [
-      { key: `donchian_high_${period}`, label: "High", color: CHART.donchianHigh, style: LineStyle.Dashed },
-      { key: `donchian_low_${period}`, label: "Low", color: CHART.donchianLow, style: LineStyle.Dashed },
+      { key: `donchian_high_${period}${sfx}`, label: "High", color: CHART.donchianHigh, style: LineStyle.Dashed, stepped: !!tf },
+      { key: `donchian_low_${period}${sfx}`, label: "Low", color: CHART.donchianLow, style: LineStyle.Dashed, stepped: !!tf },
     ].filter((part) => keys.includes(part.key));
-    overlays.push({ key: `donchian:${period}`, label: `Donchian ${period}`, color: CHART.donchianHigh, dashed: true, parts });
+    overlays.push({
+      key: `donchian:${period}${sfx}`,
+      label: `Donchian ${period}${tf ? ` (${tf.toUpperCase()})` : ""}`,
+      color: CHART.donchianHigh,
+      dashed: true,
+      parts,
+    });
   }
   return overlays;
 }
@@ -226,16 +284,21 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("macd") && keys.includes("macd_signal")) {
+  // One MACD pane per timeframe: the base one plus any "@tf" variant an MTF rule asked for.
+  for (const macdKey of keysNamed(keys, "macd")) {
+    const tf = tfOf(macdKey);
+    const sfx = tf ? `@${tf}` : "";
+    if (!keys.includes(`macd_signal${sfx}`)) continue;
     const sample = data.candles.close[data.candles.close.length - 1] ?? 100;
     const macdPrec = sample > 0 && sample < 1 ? 5 : 2;
     panes.push({
-      id: "macd",
+      id: `macd${sfx}`,
       kind: "macd",
       series: [
-        { key: "macd", label: "MACD", color: CHART.macd },
-        { key: "macd_signal", label: "Signal", color: CHART.signal },
+        { key: macdKey, label: seriesLabel(macdKey), color: CHART.macd },
+        { key: `macd_signal${sfx}`, label: seriesLabel(`macd_signal${sfx}`), color: CHART.signal },
       ],
+      histKey: `macd_hist${sfx}`,
       levels: [],
       precision: macdPrec,
       format: decimals(macdPrec),
@@ -256,11 +319,12 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("fear_greed")) {
+  const fearGreedKeys = keysNamed(keys, "fear_greed");
+  if (fearGreedKeys.length) {
     panes.push({
       id: "fear_greed",
       kind: "lines",
-      series: [{ key: "fear_greed", label: "Fear & Greed", color: CHART.fearGreed }],
+      series: fearGreedKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.fearGreed })),
       levels: [25, 75],
       range: [0, 100],
       precision: 0,
@@ -330,11 +394,12 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("halving_days")) {
+  const halvingKeys = keysNamed(keys, "halving_days");
+  if (halvingKeys.length) {
     panes.push({
       id: "halving_days",
       kind: "lines",
-      series: [{ key: "halving_days", label: "Days from Halving", color: CHART.halving }],
+      series: halvingKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.halving })),
       levels: ruleLevels(config, ["halving_days"], [-180, 0, 365, 730], [0]),
       precision: 0,
       format: (v) => {
@@ -344,13 +409,10 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  const halvingDistanceSeries: PaneSeries[] = [];
-  if (keys.includes("days_since_halving")) {
-    halvingDistanceSeries.push({ key: "days_since_halving", label: "Days since Halving", color: CHART.halving });
-  }
-  if (keys.includes("days_to_halving")) {
-    halvingDistanceSeries.push({ key: "days_to_halving", label: "Days to Halving", color: CHART.halvingTo });
-  }
+  const halvingDistanceSeries: PaneSeries[] = [
+    ...keysNamed(keys, "days_since_halving").map((key) => ({ key, label: seriesLabel(key), color: CHART.halving })),
+    ...keysNamed(keys, "days_to_halving").map((key) => ({ key, label: seriesLabel(key), color: CHART.halvingTo })),
+  ];
   if (halvingDistanceSeries.length) {
     panes.push({
       id: "halving_distance",
@@ -362,11 +424,12 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("month_of_year")) {
+  const monthKeys = keysNamed(keys, "month_of_year");
+  if (monthKeys.length) {
     panes.push({
       id: "month_of_year",
       kind: "lines",
-      series: [{ key: "month_of_year", label: "Month", color: CHART.calendar }],
+      series: monthKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.calendar })),
       levels: ruleLevels(config, ["month_of_year"], []),
       range: [1, 12],
       precision: 0,
@@ -374,11 +437,12 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("day_of_week")) {
+  const dayOfWeekKeys = keysNamed(keys, "day_of_week");
+  if (dayOfWeekKeys.length) {
     panes.push({
       id: "day_of_week",
       kind: "lines",
-      series: [{ key: "day_of_week", label: "Day of Week", color: CHART.calendar }],
+      series: dayOfWeekKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.calendar })),
       levels: ruleLevels(config, ["day_of_week"], []),
       range: [1, 7],
       precision: 0,
@@ -386,11 +450,12 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  if (keys.includes("day_of_month")) {
+  const dayOfMonthKeys = keysNamed(keys, "day_of_month");
+  if (dayOfMonthKeys.length) {
     panes.push({
       id: "day_of_month",
       kind: "lines",
-      series: [{ key: "day_of_month", label: "Day of Month", color: CHART.calendar }],
+      series: dayOfMonthKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.calendar })),
       levels: ruleLevels(config, ["day_of_month"], []),
       range: [1, 31],
       precision: 0,
@@ -505,6 +570,9 @@ function mountChart(
         ...lineBase,
         color: part.color,
         lineStyle: part.style,
+        // A higher-timeframe series holds its value until its own candle closes; drawing it
+        // stepped shows exactly that, instead of interpolating a level that never existed.
+        ...(part.stepped ? { lineType: LineType.WithSteps } : {}),
         priceFormat,
         title: seriesLabel(part.key),
         lastValueVisible: overlay.parts.length === 1,
@@ -590,7 +658,7 @@ function mountChart(
 
     if (spec.kind === "macd") {
       const hist = chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, priceFormat: format }, pane);
-      const h = indicators.macd_hist ?? [];
+      const h = indicators[spec.histKey ?? "macd_hist"] ?? [];
       const histData = new Array<HistogramData<Time> | WhitespaceData<Time>>(n);
       for (let i = 0; i < n; i++) {
         const v = h[i];

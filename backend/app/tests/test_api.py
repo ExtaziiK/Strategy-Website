@@ -93,7 +93,7 @@ def test_rules_are_normalised(api):
     }
     saved = create(api, config=config)["config"]
     assert saved["buy_rules"][0] == {"indicator": "ema", "params": {"period": 50}, "comparator": "crosses_above",
-                                     "value": "ema_200", "delta_pct": 0.0}
+                                     "value": "ema_200", "delta_pct": 0.0, "timeframe": None}
     assert saved["sell_rules"][0]["params"] == {} and saved["sell_rules"][0]["value"] == 100.5
     assert saved["trailing_stop_atr"] is None
 
@@ -367,7 +367,7 @@ def test_short_only_strategy_round_trips_without_buy_rules(api):
 
 def test_short_backtest_reports_engine_v3_and_short_trades(api):
     body = api.post("/backtest/", json={"config": SHORT_CONFIG}).json()
-    assert body["engine_version"] == 4
+    assert body["engine_version"] == 5
     result = body["result"]
     assert result["total_trades"] > 0
     assert (result["long_trades"], result["short_trades"]) == (0, result["total_trades"])
@@ -499,3 +499,138 @@ def test_backtest_trades_include_entry_and_exit_trigger_details(api):
         assert t["entry_reason"] == "buy_rule"
         assert isinstance(t["entry_detail"], str) and "RSI(14)" in t["entry_detail"]
         assert isinstance(t["exit_detail"], str) and len(t["exit_detail"]) > 0
+
+
+# ── Engine v5 ────────────────────────────────────────────────────────────────
+
+MTF_CONFIG = {
+    "buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 40}],
+    "sell_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 60}],
+    "filters": [{"indicator": "ema", "params": {"period": 20}, "comparator": "<",
+                 "value": "price", "timeframe": "1d"}],
+    "timeframe": "1h",
+}
+
+
+@pytest.fixture
+def fake_htf_market(monkeypatch):
+    """Serve synthetic daily candles to ``compute_mtf_indicators`` instead of calling Binance."""
+    from app.services import indicators as ind
+    from app.tests.conftest import make_candles
+
+    calls = []
+
+    def fake_get_market_data(coin="BTC", timeframe="1h", lookback_days=365,
+                             start_date=None, end_date=None):
+        calls.append(timeframe)
+        return make_candles(120, seed=11, freq="1D", start="2023-11-01")
+
+    monkeypatch.setattr(ind, "get_market_data", fake_get_market_data)
+    return calls
+
+
+def test_backtest_reports_engine_v5(api):
+    body = api.post("/backtest/", json={"config": RSI_CONFIG}).json()
+    assert body["engine_version"] == 5
+    assert body["result"]["total_funding"] == 0.0
+    assert body["result"]["total_slippage"] == 0.0
+    assert all(t["funding_pnl"] == 0.0 for t in body["result"]["trades"])
+
+
+def test_backtest_reports_the_quant_analytics(api):
+    """Every deeper-analytics field serialises cleanly, with no nulls where a number is promised."""
+    result = api.post("/backtest/", json={"config": RSI_CONFIG}).json()["result"]
+    assert result["total_trades"] > 0
+
+    for key in ("sortino_ratio", "calmar_ratio", "cagr_pct", "expectancy_pct", "avg_win_pct",
+                "avg_loss_pct", "best_trade_pct", "worst_trade_pct", "avg_trade_duration_hours",
+                "avg_mae_pct", "avg_mfe_pct"):
+        assert key in result, key
+    assert isinstance(result["max_consecutive_wins"], int)
+    assert isinstance(result["max_consecutive_losses"], int)
+    assert result["expectancy_pct"] == result["avg_trade_pct"]
+    assert result["worst_trade_pct"] <= result["avg_trade_pct"] <= result["best_trade_pct"]
+    assert result["avg_mae_pct"] <= 0.0 <= result["avg_mfe_pct"]
+
+    # 400 hourly candles from 2024-01-01 cover a little over two weeks of one month...
+    assert [(m["year"], m["month"]) for m in result["monthly_returns"]] == [(2024, 1)]
+    # ...which is far too short a window to honestly annualise.
+    assert result["cagr_pct"] is None and result["calmar_ratio"] is None
+
+    for trade in result["trades"]:
+        assert trade["mae_pct"] <= 0.0 <= trade["mfe_pct"]
+        assert trade["duration_hours"] >= 0.0
+
+
+def test_backtest_returns_multi_timeframe_indicator_series(api, fake_htf_market):
+    body = api.post("/backtest/", json={"config": MTF_CONFIG})
+    assert body.status_code == 200, body.text
+    payload = body.json()
+    assert fake_htf_market == ["1d"]  # exactly one higher-timeframe fetch
+
+    indicators = payload["indicators"]
+    bars = len(payload["candles"]["time"])
+    # The daily EMA the filter reads, plus the daily close it compares against.
+    assert "ema_20@1d" in indicators and "close@1d" in indicators and "rsi_14" in indicators
+    assert len(indicators["ema_20@1d"]) == bars and len(indicators["close@1d"]) == bars
+    # The strategy's own close stays out of `indicators`: it is already in `candles`.
+    assert "close" not in indicators
+
+
+def test_a_rule_timeframe_below_the_strategy_timeframe_is_rejected_by_the_api(api):
+    # A 1d rule on a 1w strategy looks *down*, which cannot be done without lookahead.
+    resp = api.post("/backtest/", json={"config": {**MTF_CONFIG, "timeframe": "1w"}})
+    assert resp.status_code == 422
+    assert "cannot be shorter" in resp.text
+
+
+def test_a_rule_timeframe_equal_to_the_strategy_timeframe_is_accepted_by_the_api(api):
+    """It is simply a base-timeframe rule, so no higher-timeframe fetch happens at all."""
+    resp = api.post("/backtest/", json={"config": {**MTF_CONFIG, "timeframe": "1d"}})
+    assert resp.status_code == 200, resp.text
+    assert "ema_20@1d" not in resp.json()["indicators"]
+    assert "ema_20" in resp.json()["indicators"]
+
+
+def test_slippage_reaches_the_engine(api):
+    body = api.post("/backtest/", json={"config": {**RSI_CONFIG, "slippage_pct": 0.1}}).json()
+    assert body["result"]["total_slippage"] > 0.0
+    # Worse fills cannot improve the outcome of the very same signals.
+    clean = api.post("/backtest/", json={"config": RSI_CONFIG}).json()
+    assert body["result"]["final_balance"] < clean["result"]["final_balance"]
+
+
+def test_historical_funding_is_fetched_and_passed_to_the_engine(api, monkeypatch):
+    """The router asks ``funding_fetcher`` for the window it is about to simulate."""
+    calls = []
+
+    def fake_get_funding_rates(coin, start_ms, end_ms, exchange="binance"):
+        calls.append((coin, start_ms, end_ms, exchange))
+        # One settlement every 8h across the whole window, all charged to longs.
+        times = np.arange(start_ms, end_ms, 28_800_000, dtype=np.int64)
+        return times, np.full(len(times), 0.0001)
+
+    monkeypatch.setattr(backtest_router, "get_funding_rates", fake_get_funding_rates)
+    config = {**RSI_CONFIG, "funding_mode": "historical", "exchange": "hyperliquid"}
+    body = api.post("/backtest/", json={"config": config}).json()
+
+    assert len(calls) == 1
+    coin, start_ms, end_ms, exchange = calls[0]
+    assert coin == "BTC" and exchange == "hyperliquid"
+    # 400 hourly candles, and the window runs to the end of the last one.
+    assert end_ms - start_ms == 400 * 3_600_000
+    # A long-only strategy can only ever pay a positive funding rate.
+    assert body["result"]["total_funding"] < 0.0
+
+
+@pytest.mark.parametrize("funding_mode", ["off", "fixed"])
+def test_funding_history_is_not_fetched_unless_it_is_asked_for(api, monkeypatch, funding_mode):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("funding history must not be fetched for this mode")
+
+    monkeypatch.setattr(backtest_router, "get_funding_rates", fail)
+    config = {**RSI_CONFIG, "funding_mode": funding_mode, "funding_rate_8h": 0.01}
+    resp = api.post("/backtest/", json={"config": config})
+    assert resp.status_code == 200, resp.text
+    # "fixed" needs no history at all; it charges the configured rate on the 8h grid.
+    assert resp.json()["result"]["total_funding"] <= 0.0

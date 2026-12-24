@@ -147,6 +147,7 @@ def _isolated(monkeypatch, tmp_path):
         bot_runner,
         bot_store,
         data_fetcher,
+        funding_fetcher,
         hyperliquid_client,
         sentiment_fetcher,
     )
@@ -159,6 +160,7 @@ def _isolated(monkeypatch, tmp_path):
 
     _patch_db(monkeypatch, no_db)
     monkeypatch.setattr(data_fetcher, "_http", no_network)
+    monkeypatch.setattr(funding_fetcher, "_http", no_network)
     monkeypatch.setattr(sentiment_fetcher, "_http", no_network)
     monkeypatch.setattr(hyperliquid_client, "_http", no_network)
     # Google's JWKS is never fetched for real: test_auth.py installs its own fake keypair.
@@ -192,9 +194,11 @@ def _isolated(monkeypatch, tmp_path):
     auth_service.reset_jwks_cache()
 
     data_fetcher.clear_cache()
+    funding_fetcher.clear_cache()
     sentiment_fetcher.clear_cache()
     yield
     data_fetcher.clear_cache()
+    funding_fetcher.clear_cache()
     sentiment_fetcher.clear_cache()
     bot_store.reset_store()
     bot_runner.reset_runner()

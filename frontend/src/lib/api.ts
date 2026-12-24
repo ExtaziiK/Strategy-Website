@@ -21,6 +21,14 @@ import type {
   UserProfile,
   WalletNonceResponse,
 } from "./auth-types";
+import type {
+  OptimizeRequest,
+  OptimizeResponse,
+  PortfolioRequest,
+  PortfolioResponse,
+  WalkForwardRequest,
+  WalkForwardResponse,
+} from "./research-types";
 import type { BacktestResponse, CoinSymbol, Strategy, StrategyConfig } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
@@ -151,6 +159,15 @@ export const api = {
   /** Long histories on a cold cache take a few seconds to download from Binance. */
   runBacktest: (params: { strategy_id: string } | { config: StrategyConfig }, signal?: AbortSignal) =>
     request<BacktestResponse>("/backtest/", { method: "POST", body: params, signal, timeoutMs: 180_000 }),
+  /** Up to 100 backtests over one history; the candles are downloaded once, but it still takes a while. */
+  optimize: (payload: OptimizeRequest, signal?: AbortSignal) =>
+    request<OptimizeResponse>("/backtest/optimize", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
+  /** Up to 250 backtests across the folds, plus one out-of-sample run each. */
+  walkForward: (payload: WalkForwardRequest, signal?: AbortSignal) =>
+    request<WalkForwardResponse>("/backtest/walk-forward", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
+  /** One backtest per coin, run in parallel on the server, combined into one portfolio curve. */
+  portfolio: (payload: PortfolioRequest, signal?: AbortSignal) =>
+    request<PortfolioResponse>("/backtest/portfolio", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
 };
 
 /**

@@ -5,6 +5,7 @@ const q = (id: string) => encodeURIComponent(id);
 export const routes = {
   results: (id: string) => `/strategy/results?id=${q(id)}`,
   edit: (id: string) => `/strategy/edit?id=${q(id)}`,
+  portfolio: (id: string) => `/strategy/edit?id=${q(id)}&workspace=portfolio`,
   duplicate: (id: string) => `/strategy/new?from=${q(id)}`,
   bots: (strategyId?: string) => (strategyId ? `/bots?strategy=${q(strategyId)}` : "/bots"),
   profile: "/profile",

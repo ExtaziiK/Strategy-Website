@@ -223,3 +223,155 @@ def test_stored_trade_records_without_a_side_still_load():
         "max_drawdown": 0.0, "total_fees": 0.0, "trades": [],
     })
     assert (result.long_trades, result.short_trades, result.liquidations) == (0, 0, 0)
+
+
+# ── Engine v5: slippage & funding ────────────────────────────────────────────
+
+def test_execution_and_funding_default_to_off():
+    cfg = config()
+    assert cfg.slippage_pct == 0.0
+    assert cfg.funding_mode == "off"
+    assert cfg.funding_rate_8h == 0.01
+
+
+@pytest.mark.parametrize("slippage", [0.0, 0.01, 0.05, 2.5, 5.0])
+def test_slippage_in_range_is_accepted(slippage):
+    assert config(slippage_pct=slippage).slippage_pct == slippage
+
+
+@pytest.mark.parametrize("slippage", [-0.01, 5.01, 100])
+def test_out_of_range_slippage_is_rejected(slippage):
+    with pytest.raises(ValidationError, match="slippage_pct"):
+        config(slippage_pct=slippage)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("FIXED", "fixed"), (" Historical ", "historical"), ("off", "off"),
+    (None, "off"), ("", "off"), ("   ", "off"),
+])
+def test_funding_mode_is_normalised(raw, expected):
+    """Legacy configs carry no funding mode at all, and the editor's empty state sends ""."""
+    assert config(funding_mode=raw).funding_mode == expected
+
+
+def test_unknown_funding_mode_is_rejected():
+    with pytest.raises(ValidationError, match="funding_mode"):
+        config(funding_mode="quarterly")
+
+
+@pytest.mark.parametrize("rate", [-1.0, -0.01, 0.0, 0.01, 1.0])
+def test_funding_rate_in_range_is_accepted(rate):
+    """A negative 8h rate is real: in a bearish funding regime longs are *paid* to hold."""
+    assert config(funding_mode="fixed", funding_rate_8h=rate).funding_rate_8h == rate
+
+
+@pytest.mark.parametrize("rate", [-1.01, 1.01, 50])
+def test_out_of_range_funding_rate_is_rejected(rate):
+    with pytest.raises(ValidationError, match="funding_rate_8h"):
+        config(funding_mode="fixed", funding_rate_8h=rate)
+
+
+def test_stored_configs_without_v5_settings_still_load():
+    """Every strategy saved before engine v5 runs with perfect fills and no funding."""
+    from app.models import StrategyConfig
+
+    cfg = StrategyConfig.model_validate({"buy_rules": [], "sell_rules": []})
+    assert cfg.slippage_pct == 0.0 and cfg.funding_mode == "off" and cfg.funding_rate_8h == 0.01
+
+
+def test_stored_results_without_v5_totals_still_load():
+    from app.models import BacktestResultResponse, TradeRecord
+
+    trade = TradeRecord.model_validate({
+        "entry_date": "2024-01-01T00:00:00Z", "exit_date": "2024-01-02T00:00:00Z",
+        "entry_price": 100.0, "exit_price": 110.0, "pnl": 10.0, "pnl_pct": 10.0,
+    })
+    assert trade.funding_pnl == 0.0
+    result = BacktestResultResponse.model_validate({
+        "final_balance": 1.0, "roi_pct": 0.0, "win_rate": 0.0, "total_trades": 0,
+        "max_drawdown": 0.0, "total_fees": 0.0, "trades": [],
+    })
+    assert result.total_funding == 0.0 and result.total_slippage == 0.0
+
+
+# ── Engine v5: multi-timeframe rules ─────────────────────────────────────────
+
+def mtf_rule(timeframe, indicator="ema", period=200, comparator=">", value="ema_50"):
+    rule = {"indicator": indicator, "comparator": comparator, "value": value}
+    if period is not None:
+        rule["params"] = {"period": period}
+    if timeframe is not _OMITTED:
+        rule["timeframe"] = timeframe
+    return rule
+
+
+_OMITTED = object()
+
+
+def test_rule_timeframe_defaults_to_none():
+    assert config().buy_rules[0].timeframe is None
+
+
+@pytest.mark.parametrize("raw", [None, "", "   "])
+def test_blank_rule_timeframe_means_the_strategy_timeframe(raw):
+    cfg = config(timeframe="4h", buy_rules=[mtf_rule(raw)])
+    assert cfg.buy_rules[0].timeframe is None
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("1D", "1d"), (" 4h ", "4h"), ("01w", "1w"), ("3d", "3d"),
+])
+def test_rule_timeframe_is_normalised(raw, expected):
+    cfg = config(timeframe="1h", buy_rules=[mtf_rule(raw)])
+    assert cfg.buy_rules[0].timeframe == expected
+
+
+@pytest.mark.parametrize("raw", ["15m", "1y", "0d", "1001h", "banana", 4])
+def test_invalid_rule_timeframe_is_rejected(raw):
+    with pytest.raises(ValidationError, match="timeframe"):
+        config(timeframe="1h", buy_rules=[mtf_rule(raw)])
+
+
+@pytest.mark.parametrize("field", [
+    "buy_rules", "sell_rules", "filters", "short_rules", "cover_rules", "short_filters",
+])
+def test_a_rule_timeframe_below_the_strategy_timeframe_is_rejected(field):
+    """Looking *down* would need to read inside a candle the strategy never sees."""
+    patch = {
+        "timeframe": "1d",
+        "direction": "both",
+        "buy_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 30}],
+        "short_rules": [{"indicator": "rsi", "params": {"period": 14}, "comparator": ">", "value": 70}],
+        field: [mtf_rule("4h")],
+    }
+    with pytest.raises(ValidationError, match="cannot be shorter than strategy timeframe '1d'"):
+        config(**patch)
+
+
+@pytest.mark.parametrize("base, rule_tf", [("1d", "1d"), ("4h", "4h"), ("2w", "2w")])
+def test_a_rule_timeframe_equal_to_the_strategy_timeframe_normalises_to_none(base, rule_tf):
+    """It *is* a base-timeframe rule, so the engine should not align a series against itself."""
+    cfg = config(timeframe=base, buy_rules=[mtf_rule(rule_tf)])
+    assert cfg.buy_rules[0].timeframe is None
+
+
+@pytest.mark.parametrize("base, rule_tf", [("1h", "1d"), ("4h", "1w"), ("1d", "3d"), ("6h", "12h")])
+def test_a_higher_rule_timeframe_is_accepted(base, rule_tf):
+    cfg = config(timeframe=base, buy_rules=[mtf_rule(rule_tf)])
+    assert cfg.buy_rules[0].timeframe == rule_tf
+
+
+def test_mixed_units_are_compared_by_duration_not_by_unit():
+    """36h is longer than 1d, and 25h is longer than 1d, even though "h" < "d" as text."""
+    assert config(timeframe="1d", buy_rules=[mtf_rule("36h")]).buy_rules[0].timeframe == "36h"
+    with pytest.raises(ValidationError, match="cannot be shorter"):
+        config(timeframe="1d", buy_rules=[mtf_rule("23h")])
+
+
+def test_stored_rules_without_a_timeframe_still_load():
+    from app.models import StrategyRule
+
+    rule = StrategyRule.model_validate({
+        "indicator": "rsi", "params": {"period": 14}, "comparator": "<", "value": 30,
+    })
+    assert rule.timeframe is None

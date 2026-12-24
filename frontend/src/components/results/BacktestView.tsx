@@ -5,8 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Card, CardHeader } from "@/components/ui/misc";
 import { cn, isIntraday } from "@/lib/format";
+import { activeRules } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
 import { MetricsPanel } from "./MetricsPanel";
+import { MonthlyReturnsHeatmap } from "./MonthlyReturnsHeatmap";
 import { TradeTable, downloadTradesCsv } from "./TradeTable";
 
 interface Props {
@@ -40,21 +42,32 @@ function usesV4Settings(config: StrategyConfig): boolean {
   return Boolean(config.breakeven_trigger_pct);
 }
 
+function usesV5Settings(config: StrategyConfig): boolean {
+  return Boolean(
+    (config.slippage_pct ?? 0) > 0 ||
+      (config.funding_mode && config.funding_mode !== "off") ||
+      activeRules(config).some((rule) => rule.timeframe),
+  );
+}
+
 export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
   const engine = data.engine_version ?? 1;
+  const staleV5 = usesV5Settings(config) && engine < 5;
   const staleV4 = usesV4Settings(config) && engine < 4;
   const staleV3 = usesV3Settings(config) && engine < 3;
-  const staleBackend = staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
+  const staleBackend = staleV5 || staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
 
   return (
     <div className="space-y-4">
       {staleBackend && (
         <Alert tone="error" title="Backend API is running an older version">
-          {staleV4
+          {staleV5
+            ? "This backtest ignored your Slippage, Funding rate and multi-timeframe rule settings because the API server hasn't been updated yet — it ran with perfect fills, no funding, and every rule on the strategy's own timeframe. Pull and rebuild the backend on your VPS to enable them."
+            : staleV4
             ? "This backtest ignored your Profit-lock / breakeven stop because the API server hasn't been updated yet — the position was held without it. Pull and rebuild the backend on your VPS to enable it."
             : staleV3
               ? "This backtest ignored your Long/Short direction and Leverage settings because the API server hasn't been updated yet — it ran as an unleveraged long-only strategy. Pull and rebuild the backend on your VPS to enable them."
@@ -75,6 +88,10 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
           intraday={intraday}
         />
       </Card>
+
+      {(data.result.monthly_returns?.length ?? 0) >= 2 && (
+        <MonthlyReturnsHeatmap returns={data.result.monthly_returns ?? []} />
+      )}
 
       <Card>
         <div className="flex min-h-12 items-center gap-3 px-4 py-2">

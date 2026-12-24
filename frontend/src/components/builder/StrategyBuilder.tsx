@@ -1,6 +1,9 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { preloadCharts } from "@/components/charts";
+import { OptimizeView } from "@/components/research/OptimizeView";
+import { PortfolioView } from "@/components/research/PortfolioView";
+import { WalkForwardView } from "@/components/research/WalkForwardView";
 import { BacktestView } from "@/components/results/BacktestView";
 import { CompareView, type CompareSlot } from "@/components/results/CompareView";
 import { ResultsSkeleton } from "@/components/states";
@@ -8,8 +11,9 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, CoinBadge, Kbd, Spinner } from "@/components/ui/misc";
+import { Segmented } from "@/components/ui/segmented";
 import { api } from "@/lib/api";
-import { coinOf } from "@/lib/coins";
+import { coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, periodLabel, timeframeLabel } from "@/lib/format";
 import { cloneDraft, fromDraft, toDraft, type Draft } from "@/lib/rules";
 import { TEMPLATES } from "@/lib/templates";
@@ -20,6 +24,24 @@ import { StrategyForm } from "./StrategyForm";
 type Slot = "A" | "B";
 const SLOTS: Slot[] = ["A", "B"];
 const SLOT_COLORS: Record<Slot, string> = { A: "#56e3cf", B: "#f59e0b" };
+
+/** What the results pane is showing. Only `compare` involves Draft B at all. */
+export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "portfolio";
+
+export function parseWorkspace(raw: string | null | undefined): Workspace {
+  if (raw === "compare" || raw === "optimize" || raw === "walk_forward" || raw === "portfolio") {
+    return raw;
+  }
+  return "single";
+}
+
+const WORKSPACES: { value: Workspace; label: ReactNode }[] = [
+  { value: "single", label: <><Icon name="chart" size={13} />Backtest</> },
+  { value: "compare", label: <><Icon name="compare" size={13} />Compare</> },
+  { value: "optimize", label: <><Icon name="sparkle" size={13} />Optimize</> },
+  { value: "walk_forward", label: <><Icon name="shield" size={13} />Walk-Forward</> },
+  { value: "portfolio", label: <><Icon name="layers" size={13} />Multi-Coin</> },
+];
 
 interface Run {
   status: "running" | "done" | "error";
@@ -44,16 +66,26 @@ interface Props {
   initialConfig: StrategyConfig;
   /** Run a backtest as soon as the page opens (editing, templates, duplicates). */
   autoRun?: boolean;
+  /** Starting workspace tab (e.g. "portfolio" when opened from Results -> All coins). */
+  initialWorkspace?: Workspace;
   onSave: (name: string, config: StrategyConfig) => Promise<void>;
   actions?: ReactNode;
 }
 
-export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = false, onSave, actions }: Props) {
+export function StrategyBuilder({
+  mode,
+  initialName,
+  initialConfig,
+  autoRun = false,
+  initialWorkspace = "single",
+  onSave,
+  actions,
+}: Props) {
   const [drafts, setDrafts] = useState<Record<Slot, Draft>>(() => {
     const a = toDraft(initialName, initialConfig);
     return { A: a, B: cloneDraft(a, initialName ? `${initialName} (B)` : "Variant B") };
   });
-  const [compare, setCompare] = useState(false);
+  const [workspace, setWorkspace] = useState<Workspace>(initialWorkspace);
   const [active, setActive] = useState<Slot>("A");
   const [panelOpen, setPanelOpen] = useState(true);
   const [runs, setRuns] = useState<Runs>(() => (autoRun ? { A: { status: "running" } } : {}));
@@ -67,6 +99,7 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
   const bEdited = useRef(false);
   const isMac = useSyncExternalStore(subscribeNoop, isMacPlatform, () => false);
 
+  const compare = workspace === "compare";
   const slot: Slot = compare ? active : "A";
   const draft = drafts[slot];
   const errors = useMemo<FormErrors>(() => {
@@ -138,7 +171,11 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
     [drafts, compare, startRun],
   );
 
-  const runAll = useCallback(() => run(compare ? SLOTS : ["A"]), [run, compare]);
+  const runAll = useCallback(() => {
+    // "Run backtest" should always land you on the backtest, even from a research tab.
+    if (workspace !== "single" && workspace !== "compare") setWorkspace("single");
+    run(compare ? SLOTS : ["A"]);
+  }, [run, compare, workspace]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -162,18 +199,38 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
     setActive("B");
   };
 
-  const toggleCompare = () => {
-    if (!compare) {
-      if (!bEdited.current) {
-        setDrafts((d) => ({ ...d, B: cloneDraft(d.A, d.A.name.trim() ? `${d.A.name.trim()} (B)` : "Variant B") }));
-      }
-      setActive("B");
-    } else {
-      setActive("A");
+  const switchWorkspace = (next: Workspace) => {
+    if (next === "compare" && !bEdited.current) {
+      // Seed B from A the first time, so the two panels start from the same strategy.
+      setDrafts((d) => ({ ...d, B: cloneDraft(d.A, d.A.name.trim() ? `${d.A.name.trim()} (B)` : "Variant B") }));
     }
+    setActive(next === "compare" ? "B" : "A");
     setNotice(null);
-    setCompare(!compare);
+    setWorkspace(next);
   };
+
+  /**
+   * A cell the user picked in the optimizer becomes Draft A, and is backtested straight away: the
+   * whole point of the screen is to go from "this combination wins" to "show me its equity curve"
+   * in one click.
+   */
+  const applyResearchConfig = useCallback(
+    (next: StrategyConfig) => {
+      const runName = drafts.A.name.trim() || "Strategy A";
+      setDrafts((d) => ({ ...d, A: { ...toDraft(d.A.name, next), periodMode: d.A.periodMode } }));
+      setShowErrors((v) => ({ ...v, A: false }));
+      setNotice(null);
+      setActive("A");
+      setWorkspace("single");
+      preloadCharts();
+      setRuns((r) => patch(r, "A", { ...r.A, status: "running", error: undefined }));
+      startRun("A", next, runName);
+      if (window.matchMedia("(max-width: 1023px)").matches) {
+        resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    },
+    [drafts.A.name, startRun],
+  );
 
   const applyTemplate = (key: string) => {
     const template = TEMPLATES.find((t) => t.key === key);
@@ -203,9 +260,15 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
     }
   };
 
+  // Draft A is the subject of the research tabs: Compare is the only mode that involves Draft B.
+  const configA = useMemo(() => fromDraft(drafts.A), [drafts.A]);
+  const selectCoinFromPortfolio = useCallback(
+    (coin: CoinSymbol) => applyResearchConfig({ ...configA, coin }),
+    [applyResearchConfig, configA],
+  );
   const signatures = useMemo(
-    () => ({ A: JSON.stringify(fromDraft(drafts.A)), B: JSON.stringify(fromDraft(drafts.B)) }),
-    [drafts],
+    () => ({ A: JSON.stringify(configA), B: JSON.stringify(fromDraft(drafts.B)) }),
+    [configA, drafts.B],
   );
   const running = SLOTS.some((s) => runs[s]?.status === "running");
   const slots = SLOTS.map(
@@ -252,9 +315,7 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
               </option>
             ))}
           </Select>
-          <Button size="sm" variant={compare ? "primary" : "secondary"} icon="compare" aria-pressed={compare} onClick={toggleCompare}>
-            {compare ? "Exit compare" : "Compare A/B"}
-          </Button>
+          <Segmented label="Workspace" value={workspace} onChange={switchWorkspace} options={WORKSPACES} className="h-8" />
           <div className="hidden lg:block">
             <Button size="sm" variant="secondary" icon="panel" aria-pressed={panelOpen} onClick={() => setPanelOpen((v) => !v)}>
               {panelOpen ? "Hide settings" : "Show settings"}
@@ -322,12 +383,26 @@ export function StrategyBuilder({ mode, initialName, initialConfig, autoRun = fa
         </aside>
 
         <section ref={resultsRef} aria-label="Results" className="min-w-0 scroll-mt-20 lg:col-start-1 lg:row-start-2">
-          {compare ? (
+          {workspace === "compare" ? (
             slots.some((s) => s.status) ? (
               <CompareView slots={slots} />
             ) : (
               <EmptyResults compare onRun={runAll} shortcut={shortcut} />
             )
+          ) : workspace === "optimize" ? (
+            <OptimizeView
+              config={configA}
+              name={drafts.A.name.trim() || "Strategy A"}
+              onApplyConfig={applyResearchConfig}
+            />
+          ) : workspace === "walk_forward" ? (
+            <WalkForwardView config={configA} name={drafts.A.name.trim() || "Strategy A"} />
+          ) : workspace === "portfolio" ? (
+            <PortfolioView
+              config={configA}
+              name={drafts.A.name.trim() || "Strategy A"}
+              onSelectCoin={selectCoinFromPortfolio}
+            />
           ) : (
             <SingleResults run={runs.A} stale={runs.A?.status === "done" && runs.A.signature !== signatures.A} onRun={runAll} shortcut={shortcut} />
           )}

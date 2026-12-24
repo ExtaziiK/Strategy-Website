@@ -338,3 +338,209 @@ def test_ensure_column_rejects_unknown():
         ensure_column(make_candles(10), "halving_days_14")
     with pytest.raises(ValueError):
         ensure_column(make_candles(10), "adx")  # a period indicator needs its suffix
+
+
+# ── Multi-timeframe (engine v5) ──────────────────────────────────────────────
+
+def test_mtf_column_names():
+    assert ind.mtf_column("ema_200", "1d") == "ema_200@1d"
+    assert ind.mtf_column("close", None) == "close"
+    assert ind.mtf_column("close", "") == "close"
+
+
+def test_rule_columns_for_rule_carries_the_timeframe():
+    plain = StrategyRule(indicator="ema", params={"period": 50}, comparator=">", value="ema_200")
+    assert ind.rule_columns_for_rule(plain) == ("ema_50", "ema_200")
+    htf = StrategyRule(indicator="ema", params={"period": 50}, comparator=">", value="ema_200",
+                       timeframe="1d")
+    assert ind.rule_columns_for_rule(htf) == ("ema_50@1d", "ema_200@1d")
+    price = StrategyRule(indicator="price", params={}, comparator=">", value=100.0, timeframe="1w")
+    assert ind.rule_columns_for_rule(price) == ("close@1w", None)
+
+
+def test_align_htf_series_is_strictly_zero_lookahead():
+    """A base candle may only read a higher-timeframe candle that had already closed."""
+    htf_close = np.array([100, 200, 300], dtype=np.int64)
+    htf_values = np.array([1.0, 2.0, 3.0])
+    base_close = np.array([50, 99, 100, 101, 199, 200, 201, 300, 301], dtype=np.int64)
+    out = ind.align_htf_series(base_close, htf_close, htf_values)
+    # Before the first HTF close there is nothing to read; at exactly that close it is readable.
+    assert np.isnan(out[0]) and np.isnan(out[1])
+    assert list(out[2:]) == [1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+
+
+def test_align_htf_series_handles_empty_inputs():
+    empty_i = np.empty(0, dtype=np.int64)
+    empty_f = np.empty(0, dtype=np.float64)
+    assert len(ind.align_htf_series(empty_i, np.array([1], dtype=np.int64), np.array([1.0]))) == 0
+    out = ind.align_htf_series(np.array([1, 2], dtype=np.int64), empty_i, empty_f)
+    assert len(out) == 2 and np.isnan(out).all()
+
+
+def _daily_frame(closes, start="2024-01-01"):
+    """One candle per UTC day, each with an unmistakable close."""
+    n = len(closes)
+    return pd.DataFrame({
+        "timestamp": pd.date_range(start, periods=n, freq="1D", tz="UTC"),
+        "open": closes, "high": closes, "low": closes, "close": closes,
+        "volume": [1.0] * n,
+    })
+
+
+def _four_hour_frame(days, start="2024-01-01"):
+    n = days * 6
+    return pd.DataFrame({
+        "timestamp": pd.date_range(start, periods=n, freq="4h", tz="UTC"),
+        "open": np.arange(n, dtype=float), "high": np.arange(n, dtype=float),
+        "low": np.arange(n, dtype=float), "close": np.arange(n, dtype=float),
+        "volume": np.ones(n),
+    })
+
+
+@pytest.fixture
+def fake_htf(monkeypatch):
+    """Serve a fixed higher-timeframe frame instead of calling the market data backends."""
+    calls = []
+
+    def install(frame):
+        def fake_get_market_data(coin="BTC", timeframe="1h", lookback_days=365,
+                                 start_date=None, end_date=None):
+            calls.append((coin, timeframe, start_date, end_date))
+            return frame.copy()
+
+        monkeypatch.setattr(ind, "get_market_data", fake_get_market_data)
+        return calls
+
+    return install
+
+
+def test_compute_mtf_indicators_never_sees_the_forming_daily_candle(fake_htf):
+    """A 4h candle inside day D reads day D-1's daily close, never day D's own.
+
+    Day D's daily candle only closes at 00:00 of day D+1 - the very instant the 20:00-24:00 four
+    hour candle closes too - so that is the first base candle allowed to read it.
+    """
+    fake_htf(_daily_frame([100.0, 200.0, 300.0]))
+    df = _four_hour_frame(days=3)
+    rules = [StrategyRule(indicator="price", params={}, comparator=">", value="sma_1",
+                          timeframe="1d")]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert "close@1d" in out.columns and "sma_1@1d" in out.columns
+    daily_close = out["close@1d"].to_numpy()
+    # Day 0: nothing has closed yet except on the very last 4h bar, which ends when day 0 does.
+    assert np.isnan(daily_close[:5]).all()
+    assert daily_close[5] == 100.0
+    # Day 1 reads day 0 all the way to its own close, then day 1.
+    assert list(daily_close[6:11]) == [100.0] * 5
+    assert daily_close[11] == 200.0
+    # Day 2 likewise.
+    assert list(daily_close[12:17]) == [200.0] * 5
+    assert daily_close[17] == 300.0
+    # sma_1 over a daily frame is the daily close itself, aligned identically.
+    np.testing.assert_array_equal(
+        np.nan_to_num(out["sma_1@1d"].to_numpy(), nan=-1.0),
+        np.nan_to_num(daily_close, nan=-1.0),
+    )
+
+
+def test_compute_mtf_indicators_drops_the_still_forming_htf_candle(fake_htf):
+    """``now_ms`` is what keeps a live bot in parity: a forming daily bar must not be read."""
+    fake_htf(_daily_frame([100.0, 200.0, 300.0]))
+    df = _four_hour_frame(days=3)
+    rules = [StrategyRule(indicator="price", params={}, comparator=">", value="sma_1",
+                          timeframe="1d")]
+    # Noon on day 2: day 2's candle is still forming, so only days 0 and 1 have closed.
+    now_ms = int(pd.Timestamp("2024-01-03T12:00:00Z").value // 1_000_000)
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h", now_ms=now_ms)
+
+    daily_close = out["close@1d"].to_numpy()
+    assert daily_close[11] == 200.0
+    # Day 2's own close is never published, not even on the bar where the day ends.
+    assert list(daily_close[12:]) == [200.0] * 6
+
+
+def test_compute_mtf_indicators_leaves_base_timeframe_rules_alone(fake_htf):
+    calls = fake_htf(_daily_frame([100.0]))
+    df = _four_hour_frame(days=2)
+    rules = [StrategyRule(indicator="rsi", params={"period": 14}, comparator="<", value=30)]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert "rsi_14" in out.columns
+    assert not [c for c in out.columns if "@" in c]
+    assert calls == []  # no higher-timeframe fetch at all
+
+
+def test_compute_mtf_indicators_treats_an_equal_timeframe_as_the_base(fake_htf):
+    """``StrategyConfigInput`` normalises this away, but a stored config may still carry it."""
+    calls = fake_htf(_daily_frame([100.0]))
+    df = _four_hour_frame(days=2)
+    rules = [StrategyRule(indicator="rsi", params={"period": 14}, comparator="<", value=30,
+                          timeframe="4h")]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert "rsi_14" in out.columns and "rsi_14@4h" not in out.columns
+    assert calls == []
+
+
+def test_compute_mtf_indicators_fetches_warmup_history(fake_htf):
+    """A daily EMA 200 needs ~3x its period of daily history to match a full-history run."""
+    calls = fake_htf(_daily_frame([100.0] * 10))
+    df = _four_hour_frame(days=1)
+    rules = [StrategyRule(indicator="ema", params={"period": 200}, comparator=">", value="ema_50",
+                          timeframe="1d")]
+
+    ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert len(calls) == 1
+    _coin, timeframe, start_date, _end = calls[0]
+    assert timeframe == "1d"
+    # 200 * 3 + 50 = 650 daily bars before the backtest's first candle.
+    expected = pd.Timestamp("2024-01-01", tz="UTC") - pd.Timedelta(days=650)
+    assert start_date == expected.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_compute_mtf_indicators_tolerates_missing_htf_history(monkeypatch):
+    """A window before the coin's listing must leave NaN columns, not kill the backtest."""
+    def no_data(*_args, **_kwargs):
+        raise ValueError("No BTC/USDT data for this period")
+
+    monkeypatch.setattr(ind, "get_market_data", no_data)
+    df = _four_hour_frame(days=1)
+    rules = [StrategyRule(indicator="ema", params={"period": 20}, comparator=">", value="price",
+                          timeframe="1d")]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert out["ema_20@1d"].isna().all() and out["close@1d"].isna().all()
+
+
+def test_compute_mtf_indicators_handles_several_timeframes(fake_htf):
+    fake_htf(_daily_frame([100.0, 200.0, 300.0]))
+    df = _four_hour_frame(days=3)
+    rules = [
+        StrategyRule(indicator="ema", params={"period": 2}, comparator=">", value="price",
+                     timeframe="1d"),
+        StrategyRule(indicator="rsi", params={"period": 14}, comparator="<", value=30,
+                     timeframe="1w"),
+        StrategyRule(indicator="rsi", params={"period": 14}, comparator="<", value=30),
+    ]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert {"ema_2@1d", "close@1d", "rsi_14@1w", "rsi_14"} <= set(out.columns)
+
+
+def test_compute_mtf_indicators_on_an_empty_frame_is_a_no_op(fake_htf):
+    calls = fake_htf(_daily_frame([100.0]))
+    df = _four_hour_frame(days=1).iloc[:0]
+    rules = [StrategyRule(indicator="rsi", params={"period": 14}, comparator="<", value=30,
+                          timeframe="1d")]
+
+    out = ind.compute_mtf_indicators(df, rules, "BTC", "4h")
+
+    assert len(out) == 0 and calls == []

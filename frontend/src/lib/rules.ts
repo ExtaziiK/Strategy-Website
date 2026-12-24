@@ -1,7 +1,7 @@
 import { coinOf, type CoinSymbol } from "./coins";
 import { formatNumber, splitTimeframe } from "./format";
 import { detectPeriodMode, type PeriodMode } from "./period-windows";
-import { DIRECTIONS, type Direction, type StrategyConfig, type StrategyRule } from "./types";
+import { DIRECTIONS, type Direction, type FundingMode, type StrategyConfig, type StrategyRule } from "./types";
 
 // Period windows live in their own module, but stay importable from here (where they started).
 export * from "./period-windows";
@@ -101,6 +101,31 @@ export const DEFAULT_PERIODS: Record<string, number> = {
 export const PERIOD_INDICATORS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_PERIODS));
 export const MAX_PERIOD = 1000;
 
+// ── Multi-timeframe rules (engine v5) ─────────────────────────────────────────
+
+/** Must stay in sync with models.UNIT_MS. */
+const TIMEFRAME_UNIT_MS: Record<string, number> = { h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+const TIMEFRAME_RE = /^(\d+)([hdw])$/;
+
+/** `"4h"` -> 14_400_000. `0` for anything unparseable, so comparisons stay safe. */
+export function timeframeToMs(tf: string): number {
+  const match = TIMEFRAME_RE.exec(tf.trim().toLowerCase());
+  if (!match) return 0;
+  return Number(match[1]) * TIMEFRAME_UNIT_MS[match[2]];
+}
+
+/** The presets a rule may be lifted onto, so a rule can only ever look *up* from the strategy. */
+const HIGHER_TIMEFRAMES = ["1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w"] as const;
+
+/** Timeframe presets strictly higher than `baseTf`, as `<Select>` options. */
+export function higherTimeframeOptions(baseTf: string): { value: string; label: string }[] {
+  const baseMs = timeframeToMs(baseTf);
+  return HIGHER_TIMEFRAMES.filter((tf) => timeframeToMs(tf) > baseMs).map((tf) => ({
+    value: tf,
+    label: tf.toUpperCase(),
+  }));
+}
+
 /** Indicators whose natural range is 0–100, so number inputs can be clamped. */
 export const BOUNDED_INDICATORS: ReadonlySet<string> = new Set([
   "rsi",
@@ -170,7 +195,8 @@ const KIND_LABELS: Record<ValueKind, string> = {
   day_of_month: "Day of Month",
 };
 
-type Family =
+/** Indicators that share a unit, so a comparison (and a sensible sweep range) makes sense. */
+export type Family =
   | "price"
   | "rsi"
   | "stoch"
@@ -216,7 +242,7 @@ const FAMILIES: Record<string, Family> = {
   day_of_month: "day_of_month",
 };
 
-function family(indicator: string): Family {
+export function family(indicator: string): Family {
   return FAMILIES[indicator] ?? "price";
 }
 
@@ -420,8 +446,18 @@ export function indicatorLabel(indicator: string, params?: Record<string, number
   return `${base}(${params?.period ?? DEFAULT_PERIODS[indicator]})`;
 }
 
-/** "ema_50" -> "EMA 50", "bb_upper_20" -> "Bollinger Upper 20", "macd_signal" -> "MACD signal". */
+/**
+ * "ema_50" -> "EMA 50", "bb_upper_20" -> "Bollinger Upper 20", "macd_signal" -> "MACD signal".
+ * A multi-timeframe column carries its timeframe: "ema_200@1d" -> "EMA 200 (1D)",
+ * "close@1d" -> "Price (1D)".
+ */
 export function seriesLabel(key: string): string {
+  const at = key.indexOf("@");
+  if (at >= 0) {
+    const suffix = ` (${key.slice(at + 1).toUpperCase()})`;
+    return `${seriesLabel(key.slice(0, at))}${suffix}`;
+  }
+  if (key === "close") return SERIES_LABELS.price;
   const match = PERIOD_RE.exec(key);
   if (match) return `${SERIES_LABELS[match[1]]} ${match[2]}`;
   return SERIES_LABELS[key] ?? key;
@@ -460,11 +496,12 @@ const COMPARATOR_TEXT: Record<string, string> = {
   crosses_below: "crosses below",
 };
 
-/** "RSI(14) < 30", "Price crosses above EMA(50) +0.5%". */
+/** "RSI(14) < 30", "Price crosses above EMA(50) +0.5%", "[1D] EMA(50) > EMA(200)". */
 export function describeRule(rule: StrategyRule): string {
   const lhs = indicatorLabel(rule.indicator, rule.params);
   const cmp = COMPARATOR_TEXT[rule.comparator] ?? rule.comparator;
-  let text = `${lhs} ${cmp} ${valueLabel(rule.value)}`;
+  const prefix = rule.timeframe ? `[${rule.timeframe.toUpperCase()}] ` : "";
+  let text = `${prefix}${lhs} ${cmp} ${valueLabel(rule.value)}`;
   if (rule.delta_pct && parseValue(rule.value).kind !== "number") {
     const below = rule.comparator === "<" || rule.comparator === "crosses_below";
     text += ` ${below ? "−" : "+"}${formatNumber(rule.delta_pct)}%`;
@@ -535,6 +572,12 @@ export function riskBadges(config: StrategyConfig): string[] {
   }
   if (config.max_drawdown_pct) badges.push(`Max DD ${formatNumber(config.max_drawdown_pct)}%`);
   if (config.cooldown_candles) badges.push(`Cooldown ${config.cooldown_candles}`);
+  if (config.slippage_pct) badges.push(`Slip ${formatNumber(config.slippage_pct)}%`);
+  if (config.funding_mode === "historical") badges.push("Funding Hist");
+  else if (config.funding_mode === "fixed" && config.funding_rate_8h) {
+    const rate = config.funding_rate_8h;
+    badges.push(`Funding ${rate > 0 ? "+" : "−"}${formatNumber(Math.abs(rate))}%/8h`);
+  }
   return badges;
 }
 
@@ -562,7 +605,10 @@ type DraftOnly =
   | "max_drawdown_pct"
   | "cooldown_candles"
   | "breakeven_trigger_pct"
-  | "breakeven_offset_pct";
+  | "breakeven_offset_pct"
+  | "slippage_pct"
+  | "funding_mode"
+  | "funding_rate_8h";
 
 /** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
 export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
@@ -586,6 +632,9 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   cooldown_candles: number;
   breakeven_trigger_pct: number | null;
   breakeven_offset_pct: number;
+  slippage_pct: number;
+  funding_mode: FundingMode;
+  funding_rate_8h: number;
 }
 
 export interface Draft {
@@ -603,6 +652,7 @@ const withId = (rule: StrategyRule): DraftRule => ({
   comparator: rule.comparator,
   value: rule.value,
   delta_pct: rule.delta_pct ?? 0,
+  timeframe: rule.timeframe || null,
   id: newRuleId(),
 });
 
@@ -617,6 +667,13 @@ const count = (value: number | null | undefined): number =>
 
 const asDirection = (value: string | null | undefined): Direction =>
   value === "short" || value === "both" ? value : "long";
+
+const asFundingMode = (value: string | null | undefined): FundingMode =>
+  value === "fixed" || value === "historical" ? value : "off";
+
+/** 0 is a valid setting here (perfect fills / zero funding), so `positive` is the wrong filter. */
+const nonNegative = (value: number | null | undefined, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 
 export function toDraft(name: string, config: StrategyConfig): Draft {
   return {
@@ -651,6 +708,13 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
         config.breakeven_offset_pct >= 0
           ? config.breakeven_offset_pct
           : 0,
+      slippage_pct: nonNegative(config.slippage_pct, 0),
+      funding_mode: asFundingMode(config.funding_mode),
+      // A negative 8h rate is meaningful (longs are paid to hold), so only junk falls back.
+      funding_rate_8h:
+        typeof config.funding_rate_8h === "number" && Number.isFinite(config.funding_rate_8h)
+          ? config.funding_rate_8h
+          : 0.01,
     },
   };
 }
@@ -659,12 +723,14 @@ export function cloneDraft(draft: Draft, name = draft.name): Draft {
   return { ...toDraft(name, fromDraft(draft)), periodMode: draft.periodMode };
 }
 
-const stripRule = ({ indicator, params, comparator, value, delta_pct }: DraftRule): StrategyRule => ({
+const stripRule = ({ indicator, params, comparator, value, delta_pct, timeframe }: DraftRule): StrategyRule => ({
   indicator,
   params: PERIOD_INDICATORS.has(indicator) ? { period: params.period ?? DEFAULT_PERIODS[indicator] } : {},
   comparator,
   value,
   delta_pct: parseValue(value).kind === "number" ? 0 : delta_pct,
+  // The backend normalises a rule timeframe equal to the strategy's back to null itself.
+  timeframe: timeframe || null,
 });
 
 /** The config to send to the API. */
@@ -703,6 +769,9 @@ export function fromDraft(draft: Draft): StrategyConfig {
     breakeven_trigger_pct: c.breakeven_trigger_pct,
     // The backend rejects an offset >= the trigger, so a disabled trigger always sends 0.
     breakeven_offset_pct: c.breakeven_trigger_pct !== null ? c.breakeven_offset_pct : 0,
+    slippage_pct: c.slippage_pct,
+    funding_mode: c.funding_mode,
+    funding_rate_8h: c.funding_rate_8h,
   };
 }
 

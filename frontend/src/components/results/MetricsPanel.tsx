@@ -1,6 +1,27 @@
+import type { ReactNode } from "react";
 import { Alert, Badge } from "@/components/ui/misc";
-import { cn, formatDateUTC, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
+import { cn, formatDateUTC, formatDuration, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import type { BacktestResult } from "@/lib/types";
+
+interface Stat {
+  label: string;
+  value: ReactNode;
+  title?: string;
+  tone?: "up" | "down";
+}
+
+/** "+8.40% / −3.10%": two signed percentages side by side, each coloured by its own sign. */
+function pairPct(a: number | null | undefined, b: number | null | undefined): ReactNode {
+  const cell = (v: number | null | undefined) =>
+    v == null ? <span className="text-faint">—</span> : <span className={v < 0 ? "text-down" : "text-up"}>{formatPct(v)}</span>;
+  return (
+    <>
+      {cell(a)}
+      <span className="text-faint"> / </span>
+      {cell(b)}
+    </>
+  );
+}
 
 interface Tile {
   label: string;
@@ -66,12 +87,73 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
       pill: liquidations > 0 ? `${liquidations} liquidated` : undefined,
     },
   ];
-  const stats = [
+  const funding = result.total_funding ?? 0;
+  const slippage = result.total_slippage ?? 0;
+  const traded = result.total_trades > 0;
+  const stats: Stat[] = [
     { label: "Profit factor", value: profitFactorText(result), title: "Gross profit divided by gross loss" },
     { label: "Sharpe ratio", value: result.sharpe_ratio?.toFixed(2) ?? "—", title: "Annualized, from candle-to-candle equity returns" },
-    { label: "Time in market", value: `${result.exposure_pct.toFixed(1)}%`, title: "Share of candles spent in an open position" },
-    { label: "Fees paid", value: formatUsd(result.total_fees), title: "Exchange fees on entries and exits" },
+    { label: "Sortino ratio", value: result.sortino_ratio?.toFixed(2) ?? "—", title: "Like Sharpe, but only losing candles count towards the risk" },
+    { label: "Calmar ratio", value: result.calmar_ratio?.toFixed(2) ?? "—", title: "Annualized return divided by max drawdown" },
   ];
+  if (result.cagr_pct != null) {
+    stats.push({
+      label: "CAGR",
+      value: formatPct(result.cagr_pct),
+      tone: result.cagr_pct >= 0 ? "up" : "down",
+      title: "Compound annual growth rate over the tested period",
+    });
+  }
+  stats.push(
+    {
+      label: "Expectancy",
+      value: traded && result.expectancy_pct != null ? formatPct(result.expectancy_pct) : "—",
+      title: "Average return per trade, as a share of the margin it committed",
+    },
+    {
+      label: "Avg win / loss",
+      value: traded ? pairPct(result.avg_win_pct, result.avg_loss_pct) : "—",
+      title: "Mean return of the winning trades and of the losing ones",
+    },
+    {
+      label: "Max streak",
+      value: traded ? `${result.max_consecutive_wins ?? 0}W / ${result.max_consecutive_losses ?? 0}L` : "—",
+      title: "Longest run of consecutive winning and losing trades",
+    },
+    { label: "Time in market", value: `${result.exposure_pct.toFixed(1)}%`, title: "Share of candles spent in an open position" },
+    {
+      label: "Avg hold",
+      value:
+        result.avg_trade_duration_hours != null && traded
+          ? formatDuration(result.avg_trade_duration_hours * 3_600_000)
+          : "—",
+      title: "Mean time a position stayed open",
+    },
+  );
+  if (result.avg_mae_pct != null || result.avg_mfe_pct != null) {
+    stats.push({
+      label: "Avg MAE / MFE",
+      value: pairPct(result.avg_mae_pct, result.avg_mfe_pct),
+      title: "How far the average trade ran against you, and how far in your favour, before it closed",
+    });
+  }
+  stats.push({ label: "Fees paid", value: formatUsd(result.total_fees), title: "Exchange fees on entries and exits" });
+  if (funding !== 0) {
+    stats.push({
+      label: "Net funding",
+      value: formatSignedUsd(funding),
+      tone: funding > 0 ? "up" : "down",
+      title: "Perpetual funding earned (+) or paid (−) across the run",
+    });
+  }
+  if (slippage > 0) {
+    stats.push({
+      label: "Slippage drag",
+      value: formatUsd(slippage),
+      tone: "down",
+      title: "Estimated cost of filling every order away from the printed price",
+    });
+  }
 
   return (
     <div className="@container space-y-3">
@@ -106,11 +188,18 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
           </div>
         ))}
       </dl>
-      <dl className="panel-highlight flex flex-wrap gap-x-8 gap-y-2 rounded-xl border border-line bg-panel px-4 py-2.5 text-sm">
+      <dl className="panel-highlight grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-xl border border-line bg-panel px-4 py-3 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-6">
         {stats.map((stat) => (
-          <div key={stat.label} title={stat.title} className="flex items-baseline gap-2">
-            <dt className="font-mono text-[10px] uppercase tracking-[0.12em] text-faint">{stat.label}</dt>
-            <dd className="font-mono font-medium tabular-nums text-fg">{stat.value}</dd>
+          <div key={stat.label} title={stat.title} className="min-w-0">
+            <dt className="truncate font-mono text-[10px] uppercase tracking-[0.12em] text-faint">{stat.label}</dt>
+            <dd
+              className={cn(
+                "mt-0.5 truncate font-mono text-[13px] font-medium tabular-nums",
+                stat.tone === "up" ? "text-up" : stat.tone === "down" ? "text-down" : "text-fg",
+              )}
+            >
+              {stat.value}
+            </dd>
           </div>
         ))}
       </dl>

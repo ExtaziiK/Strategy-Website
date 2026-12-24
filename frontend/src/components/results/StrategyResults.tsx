@@ -89,10 +89,13 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
           )}
         </dl>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" icon="refresh" onClick={onRerun} disabled={running} title="Run again on the latest candles">
           Run again
         </Button>
+        <ButtonLink href={routes.portfolio(id)} size="sm" variant="secondary" icon="layers" title="Test this strategy across all 6 coins at once">
+          All coins
+        </ButtonLink>
         <ButtonLink href={routes.duplicate(id)} size="sm" variant="secondary" icon="copy">
           Duplicate
         </ButtonLink>

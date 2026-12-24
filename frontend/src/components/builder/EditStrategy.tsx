@@ -9,9 +9,9 @@ import { errorMessage } from "@/lib/format";
 import { routes } from "@/lib/routes";
 import { cachedStrategy, rememberStrategy } from "@/lib/store";
 import type { Strategy, StrategyConfig } from "@/lib/types";
-import { StrategyBuilder } from "./StrategyBuilder";
+import { StrategyBuilder, type Workspace } from "./StrategyBuilder";
 
-export default function EditStrategy({ id }: { id: string }) {
+export default function EditStrategy({ id, initialWorkspace = "single" }: { id: string; initialWorkspace?: Workspace }) {
   const router = useRouter();
   const [strategy, setStrategy] = useState<Strategy | null>(() => cachedStrategy(id));
   const [error, setError] = useState<{ message: string; notFound: boolean } | null>(null);
@@ -57,11 +57,12 @@ export default function EditStrategy({ id }: { id: string }) {
 
   return (
     <StrategyBuilder
-      key={strategy.id}
+      key={`${strategy.id}:${initialWorkspace}`}
       mode="edit"
       initialName={strategy.name}
       initialConfig={strategy.config}
-      autoRun
+      initialWorkspace={initialWorkspace}
+      autoRun={initialWorkspace === "single"}
       onSave={onSave}
       actions={
         <ButtonLink href={routes.results(id)} size="sm" variant="ghost" icon="arrowLeft">

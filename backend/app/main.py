@@ -11,7 +11,13 @@ from fastapi.responses import ORJSONResponse
 from app.coins import all_coin_metadata
 from app.config import settings
 from app.routers import auth, backtest, bots, strategies
-from app.services import auth_service, data_fetcher, hyperliquid_client, sentiment_fetcher
+from app.services import (
+    auth_service,
+    data_fetcher,
+    funding_fetcher,
+    hyperliquid_client,
+    sentiment_fetcher,
+)
 from app.services.bot_runner import get_runner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -32,6 +38,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await runner.stop()
         data_fetcher.close()
+        funding_fetcher.close()
         sentiment_fetcher.close()
         hyperliquid_client.close()
         auth_service.close()

@@ -41,6 +41,10 @@ export function downloadTradesCsv(trades: TradeRecord[], filename: string): void
     "exit_price",
     "pnl_usd",
     "pnl_pct",
+    "funding_pnl_usd",
+    "mae_pct",
+    "mfe_pct",
+    "duration_hours",
     "exit_reason",
     "entry_detail",
     "exit_detail",
@@ -55,6 +59,10 @@ export function downloadTradesCsv(trades: TradeRecord[], filename: string): void
       t.exit_price,
       t.pnl,
       t.pnl_pct,
+      t.funding_pnl ?? 0,
+      t.mae_pct ?? "",
+      t.mfe_pct ?? "",
+      t.duration_hours ?? "",
       t.exit_reason ?? "",
       t.entry_detail ?? "",
       t.exit_detail ?? "",
@@ -96,6 +104,9 @@ export function TradeTable({
   );
   // Long-only runs keep the original columns; the Side column only appears once shorts exist.
   const showSide = useMemo(() => trades.some((t) => t.side === "short"), [trades]);
+  // Excursions and funding only exist on results produced by a backend that reports them.
+  const showExcursion = useMemo(() => trades.some((t) => t.mae_pct != null), [trades]);
+  const showFunding = useMemo(() => trades.some((t) => (t.funding_pnl ?? 0) !== 0), [trades]);
   // Show HH:MM even on daily/weekly charts when intrabar stops executed mid-candle.
   const showTime = useMemo(
     () => intraday || trades.some((t) => !t.entry_date.endsWith("T00:00:00Z") || !t.exit_date.endsWith("T00:00:00Z")),
@@ -145,7 +156,10 @@ export function TradeTable({
   return (
     <div>
       <div className="overflow-x-auto">
-        <table className={cn("w-full text-[13px] tabular-nums", showSide ? "min-w-[940px]" : "min-w-[860px]")}>
+        <table
+          className="w-full text-[13px] tabular-nums"
+          style={{ minWidth: `${860 + (showSide ? 80 : 0) + (showFunding ? 90 : 0) + (showExcursion ? 130 : 0)}px` }}
+        >
           <thead className="border-y border-line bg-canvas/40 text-xs text-muted">
             <tr>
               {header("index", "#", "left")}
@@ -157,6 +171,16 @@ export function TradeTable({
               <th scope="col" className="px-3 py-2 text-right font-medium">Exit price</th>
               {header("pnl", "P&L")}
               {header("pnl_pct", "Return")}
+              {showFunding && (
+                <th scope="col" className="px-3 py-2 text-right font-medium" title="Perpetual funding earned (+) or paid (−) while this position was open">
+                  Funding
+                </th>
+              )}
+              {showExcursion && (
+                <th scope="col" className="px-3 py-2 text-right font-medium" title="How far this trade ran against you, and how far in your favour, before it closed">
+                  MAE / MFE
+                </th>
+              )}
               <th scope="col" className="px-3 py-2 text-left font-medium">Exit</th>
             </tr>
           </thead>
@@ -207,6 +231,29 @@ export function TradeTable({
                   <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.exit_price)}</td>
                   <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatSignedUsd(t.pnl)}</td>
                   <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatPct(t.pnl_pct)}</td>
+                  {showFunding && (
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-right",
+                        (t.funding_pnl ?? 0) > 0 ? "text-up" : (t.funding_pnl ?? 0) < 0 ? "text-down" : "text-faint",
+                      )}
+                    >
+                      {t.funding_pnl ? formatSignedUsd(t.funding_pnl) : "—"}
+                    </td>
+                  )}
+                  {showExcursion && (
+                    <td className="whitespace-nowrap px-3 py-2 text-right">
+                      {t.mae_pct == null && t.mfe_pct == null ? (
+                        <span className="text-faint">—</span>
+                      ) : (
+                        <>
+                          <span className="text-down">{t.mae_pct != null ? formatPct(t.mae_pct) : "—"}</span>
+                          <span className="text-faint"> / </span>
+                          <span className="text-up">{t.mfe_pct != null ? formatPct(t.mfe_pct) : "—"}</span>
+                        </>
+                      )}
+                    </td>
+                  )}
                   <td className="px-3 py-2" title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : undefined}>
                     {reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}
                   </td>

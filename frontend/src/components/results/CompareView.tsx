@@ -41,9 +41,27 @@ const ROWS: Row[] = [
     better: "high",
   },
   { label: "Sharpe ratio", value: (r) => r.sharpe_ratio, format: (v) => v.toFixed(2), better: "high" },
+  { label: "Sortino ratio", value: (r) => r.sortino_ratio ?? null, format: (v) => v.toFixed(2), better: "high" },
+  { label: "Calmar ratio", value: (r) => r.calmar_ratio ?? null, format: (v) => v.toFixed(2), better: "high" },
+  { label: "CAGR", value: (r) => r.cagr_pct ?? null, format: (v) => formatPct(v), better: "high" },
+  { label: "Expectancy", value: (r) => (r.total_trades ? r.expectancy_pct ?? null : null), format: (v) => formatPct(v), better: "high" },
+  {
+    label: "Max loss streak",
+    value: (r) => (r.total_trades ? r.max_consecutive_losses ?? null : null),
+    format: (v) => `${v} in a row`,
+    better: "low",
+  },
   { label: "Time in market", value: (r) => r.exposure_pct, format: (v) => `${v.toFixed(1)}%` },
   { label: "Fees paid", value: (r) => r.total_fees, format: (v) => formatUsd(v), better: "low" },
 ];
+
+/** Shown only once a run actually booked funding — it is meaningless on a spot-style backtest. */
+const FUNDING_ROW: Row = {
+  label: "Net funding",
+  value: (r) => r.total_funding ?? 0,
+  format: (v) => formatSignedUsd(v),
+  better: "high",
+};
 
 function winner(row: Row, a?: CompareSlot, b?: CompareSlot): "A" | "B" | null {
   if (!row.better || !a?.data || !b?.data || !a.config || !b.config) return null;
@@ -76,6 +94,10 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
 
   const intraday = slots.some((s) => s.config && isIntraday(s.config.timeframe));
   const selected = detail === "A" ? a : b;
+  const rows = useMemo(
+    () => (slots.some((s) => (s.data?.result.total_funding ?? 0) !== 0) ? [...ROWS, FUNDING_ROW] : ROWS),
+    [slots],
+  );
 
   return (
     <div className="space-y-4">
@@ -104,7 +126,7 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
               </tr>
             </thead>
             <tbody>
-              {ROWS.map((row) => {
+              {rows.map((row) => {
                 const best = winner(row, a, b);
                 return (
                   <tr key={row.label} className="border-b border-line/60 last:border-0">

@@ -22,10 +22,15 @@ from app.coins import SUPPORTED_COINS  # noqa: F401
 COMPARATORS = (">", "<", "crosses_above", "crosses_below")
 DIRECTIONS = ("long", "short", "both")
 EXCHANGES = ("binance", "kraken", "hyperliquid")
+FUNDING_MODES = ("off", "fixed", "historical")
 LOGIC_MODES = ("and", "or")
 MAX_LEVERAGE = 20.0
 MAX_PERIOD = 1000
 MAX_RULES = 20
+MAX_SLIPPAGE_PCT = 5.0
+# A funding rate per 8h interval, in percent. +1% / 8h is already ~1095% APR, so anything beyond
+# that is a typo rather than a market.
+MAX_FUNDING_RATE_8H = 1.0
 
 # indicator -> default period. Must stay in sync with indicators.DEFAULT_PERIODS.
 PERIOD_INDICATORS = {
@@ -60,6 +65,8 @@ _REF_RE = re.compile(
     + r"|(" + "|".join(sorted(PERIOD_INDICATORS, key=lambda k: (-len(k), k))) + r")_(\d+))$"
 )
 _TIMEFRAME_RE = re.compile(r"^(\d+)([hdw])$")
+# Milliseconds per timeframe unit, so a rule's timeframe can be compared with the strategy's.
+UNIT_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
 
 
 # ── Stored shape (lenient) ────────────────────────────────────────────────────
@@ -70,6 +77,10 @@ class StrategyRule(BaseModel):
     comparator: str         # ">", "<", "crosses_above", "crosses_below"
     value: float | str      # numeric threshold or another indicator like "ema_200"
     delta_pct: float = 0.0  # % offset applied to the comparison value (e.g. 1.0 = 1%)
+    # Multi-timeframe (engine v5): evaluate this rule on a *higher* timeframe than the strategy's,
+    # e.g. a 1d EMA filter on a 4h strategy. None (the default, and every rule saved before v5)
+    # means the strategy's own timeframe.
+    timeframe: Optional[str] = None
 
 
 class StrategyConfig(BaseModel):
@@ -104,6 +115,11 @@ class StrategyConfig(BaseModel):
     cooldown_candles: int = 0                    # candles to wait after an exit before re-entering
     breakeven_trigger_pct: Optional[float] = None  # % move in favour before arming profit-lock stop
     breakeven_offset_pct: float = 0.0            # % profit from entry where the armed stop sits (0 = breakeven)
+    # Perpetual realism (engine v5). Absent from every strategy saved before it, and all three
+    # defaults reproduce the v4 engine exactly.
+    slippage_pct: float = 0.0                    # % adverse fill offset on every market order
+    funding_mode: str = "off"                    # "off", "fixed" or "historical"
+    funding_rate_8h: float = 0.01                # % per 8h interval, used when funding_mode="fixed"
 
 
 # ── Validated input (strict) ─────────────────────────────────────────────────
@@ -138,6 +154,24 @@ class RuleInput(StrategyRule):
     @classmethod
     def _normalize_choice(cls, v):
         return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("timeframe", mode="before")
+    @classmethod
+    def _validate_rule_timeframe(cls, v):
+        """``None``, ``""`` and whitespace all mean "the strategy's own timeframe"."""
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Rule timeframe must be a number from 1 to 1000 followed by h, d or w (e.g. 4h, 1d, 1w)")
+        text = v.strip().lower()
+        if not text:
+            return None
+        match = _TIMEFRAME_RE.match(text)
+        if not match or not 1 <= int(match.group(1)) <= 1000:
+            raise ValueError(
+                "Rule timeframe must be a number from 1 to 1000 followed by h, d or w (e.g. 4h, 1d, 1w)"
+            )
+        return f"{int(match.group(1))}{match.group(2)}"
 
     @model_validator(mode="after")
     def _normalize(self) -> "RuleInput":
@@ -204,11 +238,23 @@ class StrategyConfigInput(StrategyConfig):
     cooldown_candles: int = Field(0, ge=0, le=500)
     breakeven_trigger_pct: Optional[float] = Field(None, le=1000)
     breakeven_offset_pct: float = Field(0.0, ge=0.0, le=999.0)
+    slippage_pct: float = Field(0.0, ge=0.0, le=MAX_SLIPPAGE_PCT)
+    funding_mode: Literal["off", "fixed", "historical"] = "off"
+    funding_rate_8h: float = Field(0.01, ge=-MAX_FUNDING_RATE_8H, le=MAX_FUNDING_RATE_8H)
 
     @field_validator("exchange", "buy_logic", "sell_logic",
                      "direction", "short_logic", "cover_logic", mode="before")
     @classmethod
     def _normalize_choice(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("funding_mode", mode="before")
+    @classmethod
+    def _normalize_funding_mode(cls, v):
+        # Legacy strategies (every one saved before engine v5) carry no funding mode at all, and
+        # the editor's empty state sends "". Both mean "off".
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "off"
         return v.strip().lower() if isinstance(v, str) else v
 
     @field_validator("coin", mode="before")
@@ -253,6 +299,29 @@ class StrategyConfigInput(StrategyConfig):
         if self.breakeven_trigger_pct is not None \
                 and self.breakeven_offset_pct >= self.breakeven_trigger_pct:
             raise ValueError("breakeven_offset_pct must be strictly less than breakeven_trigger_pct")
+        # Multi-timeframe rules may only look *up*. A rule on a finer timeframe than the strategy's
+        # would have to be aggregated back down, which cannot be done without lookahead: the 1h bar
+        # inside a closed 4h bar is only knowable at a resolution the strategy never sees.
+        base_match = _TIMEFRAME_RE.match(self.timeframe)
+        base_tf_ms = int(base_match.group(1)) * UNIT_MS[base_match.group(2)] if base_match else 0
+        for rules in (self.buy_rules, self.sell_rules, self.filters,
+                      self.short_rules, self.cover_rules, self.short_filters):
+            for rule in rules:
+                if not rule.timeframe:
+                    continue
+                match = _TIMEFRAME_RE.match(rule.timeframe)
+                if not match:
+                    continue  # already rejected by RuleInput._validate_rule_timeframe
+                rule_tf_ms = int(match.group(1)) * UNIT_MS[match.group(2)]
+                if rule_tf_ms < base_tf_ms:
+                    raise ValueError(
+                        f"Rule timeframe '{rule.timeframe}' cannot be shorter than strategy "
+                        f"timeframe '{self.timeframe}'"
+                    )
+                if rule_tf_ms == base_tf_ms:
+                    # Same timeframe: it *is* a base-timeframe rule, so drop the redundant marker
+                    # instead of making the engine align a series against itself.
+                    rule.timeframe = None
         return self
 
 
@@ -305,6 +374,24 @@ class TradeRecord(BaseModel):
     entry_reason: Optional[str] = None
     entry_detail: Optional[str] = None
     exit_detail: Optional[str] = None
+    # Net funding earned/paid in USD while this position was open (engine v5).
+    # Positive = earned, negative = paid. Always 0.0 when funding_mode is "off".
+    funding_pnl: float = 0.0
+    # Excursion analytics. All three are None on results stored before they existed.
+    # Maximum Adverse Excursion: the worst leveraged return the position ever sat at against the
+    # entry while it was open; always <= 0, clamped at -100% (a liquidation loses everything).
+    mae_pct: Optional[float] = None
+    # Maximum Favorable Excursion: the best leveraged return it ever sat at in favour; always >= 0.
+    mfe_pct: Optional[float] = None
+    duration_hours: Optional[float] = None  # holding time from entry fill to exit fill
+
+
+class MonthlyReturn(BaseModel):
+    """One calendar month of the equity curve, compounded from the previous month's close."""
+
+    year: int
+    month: int       # 1..12 (UTC)
+    return_pct: float
 
 
 class EquityPoint(BaseModel):
@@ -338,5 +425,26 @@ class BacktestResultResponse(BaseModel):
     liquidations: int = 0                   # positions wiped out by the isolated-margin liquidation
     halted_by_drawdown: bool = False        # the max-drawdown circuit breaker stopped the run
     drawdown_halt_date: Optional[str] = None
+    # Net funding P&L across the run in USD (engine v5); positive = earned, negative = paid.
+    total_funding: float = 0.0
+    # Estimated total slippage drag in USD across every fill (engine v5); always >= 0.
+    total_slippage: float = 0.0
+    # ── Deeper quant analytics ──────────────────────────────────────────────
+    # Every field below is optional or has a neutral default, so a result stored by an older
+    # version of the app still validates and renders.
+    sortino_ratio: Optional[float] = None      # annualised, downside deviation only (MAR = 0)
+    calmar_ratio: Optional[float] = None       # CAGR divided by max drawdown
+    cagr_pct: Optional[float] = None           # None for windows shorter than 30 days
+    expectancy_pct: Optional[float] = None     # mean return per trade, in % of allocated margin
+    avg_win_pct: Optional[float] = None
+    avg_loss_pct: Optional[float] = None
+    best_trade_pct: Optional[float] = None
+    worst_trade_pct: Optional[float] = None
+    max_consecutive_wins: int = 0
+    max_consecutive_losses: int = 0
+    avg_trade_duration_hours: Optional[float] = None
+    avg_mae_pct: Optional[float] = None        # mean Maximum Adverse Excursion across trades
+    avg_mfe_pct: Optional[float] = None        # mean Maximum Favorable Excursion across trades
+    monthly_returns: list[MonthlyReturn] = []
     trades: list[TradeRecord]
     equity_curve: list[EquityPoint] = []    # only populated in stored results

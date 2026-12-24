@@ -81,7 +81,7 @@ from app.services.hyperliquid_client import (
     liquidation_price,
     signed_pnl,
 )
-from app.services.indicators import compute_indicators, indicator_column, value_column
+from app.services.indicators import compute_mtf_indicators, rule_columns_for_rule, value_column
 from app.services.live_signals import (
     _adverse_level,
     candle_open_ms,
@@ -136,7 +136,9 @@ def _active_rules(config: StrategyConfig) -> list:
 # ── Rule progress ────────────────────────────────────────────────────────────
 
 def _rule_label(rule) -> str:
-    """Human-readable rendering, e.g. ``Price > EMA(105) (+1%)`` or ``Drawdown(120) > 30%``."""
+    """Human-readable rendering, e.g. ``Price > EMA(105) (+1%)`` or ``[1D] Drawdown(120) > 30%``."""
+    timeframe = getattr(rule, "timeframe", None)
+    prefix = f"[{str(timeframe).upper()}] " if timeframe else ""
     lhs = _series_label(rule.indicator, rule.params)
     comparator = _CMP_TEXT.get(rule.comparator, rule.comparator)
     column = value_column(rule.value)
@@ -149,27 +151,30 @@ def _rule_label(rule) -> str:
     if delta and column is not None:
         sign = "-" if rule.comparator in ("<", "crosses_below") else "+"
         suffix = f" ({sign}{delta:g}%)"
-    return f"{lhs} {comparator} {rhs}{suffix}"
+    return f"{prefix}{lhs} {comparator} {rhs}{suffix}"
 
 
 def _rule_progress(section: str, rule, closed_df, index: int,
                    live_price: float | None) -> RuleProgressItem:
     """One rule judged on the latest closed candle, with the live price as the price side."""
     label = _rule_label(rule)
-    lhs_column = indicator_column(rule.indicator, rule.params)
+    lhs_column, rhs_column = rule_columns_for_rule(rule)
+    # A higher-timeframe rule is judged on closed higher-timeframe bars, so its price side is that
+    # bar's close — substituting the live price would show a distance the rule cannot act on.
+    live_ok = live_price and not getattr(rule, "timeframe", None)
+
     lhs = None
-    if rule.indicator.lower() == "price" and live_price:
+    if rule.indicator.lower() == "price" and live_ok:
         # The whole point of this view is live distance: a rule on price is measured against the
         # market as it stands, not against a close that may be hours old.
         lhs = float(live_price)
     elif lhs_column and closed_df is not None and lhs_column in closed_df.columns:
         lhs = _finite(closed_df[lhs_column].iloc[index])
 
-    rhs_column = value_column(rule.value)
-    if rhs_column is None:
+    if value_column(rule.value) is None:
         rhs = _finite(rule.value)
     elif closed_df is not None and rhs_column in closed_df.columns:
-        rhs = (float(live_price) if rhs_column == "close" and live_price
+        rhs = (float(live_price) if rhs_column == "close" and live_ok
                else _finite(closed_df[rhs_column].iloc[index]))
     else:
         rhs = None
@@ -438,7 +443,9 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
         frame, times = closed_candles(df, config.timeframe, now_ms)
         if len(frame):
             extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
-            closed_df = compute_indicators(frame.copy(), _active_rules(config), extra)
+            closed_df = compute_mtf_indicators(
+                frame.copy(), _active_rules(config), coin, config.timeframe, extra, now_ms=now_ms,
+            )
             closed_times = np.asarray(times[:len(frame)])
     except Exception as exc:  # noqa: BLE001 - market outages must not blind the whole monitor
         alerts.append(MonitorAlert(
@@ -706,7 +713,9 @@ def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
         else:
             raw_df = get_market_data(coin, config.timeframe, lookback_days=lookback_days(config))
         extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
-        full_df = compute_indicators(raw_df.copy(), _active_rules(config), extra)
+        full_df = compute_mtf_indicators(
+            raw_df.copy(), _active_rules(config), coin, config.timeframe, extra, now_ms=now_ms,
+        )
     else:
         full_df = get_chart_candles(coin, chart_tf, bars=bars)
 

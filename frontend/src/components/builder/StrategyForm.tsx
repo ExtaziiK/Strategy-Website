@@ -8,7 +8,14 @@ import { Segmented, Switch } from "@/components/ui/segmented";
 import { COINS, coinMeta } from "@/lib/coins";
 import { cn, splitTimeframe } from "@/lib/format";
 import { defaultRule, newRuleId, type Draft, type DraftConfig, type DraftRule } from "@/lib/rules";
-import { DIRECTIONS, EXCHANGES, MAX_LEVERAGE, TIMEFRAME_UNITS, type Direction } from "@/lib/types";
+import {
+  DIRECTIONS,
+  EXCHANGES,
+  MAX_LEVERAGE,
+  TIMEFRAME_UNITS,
+  type Direction,
+  type FundingMode,
+} from "@/lib/types";
 import type { FormErrors } from "@/lib/validate";
 import { PeriodPicker, type PeriodPatch } from "./PeriodPicker";
 import { RuleEditor } from "./RuleEditor";
@@ -100,6 +107,20 @@ const LOGIC_OPTIONS = [
 ];
 
 const LEVERAGE_PRESETS = [1, 2, 3, 5, 10];
+
+const SLIPPAGE_PRESETS = [0, 0.05, 0.1];
+
+const FUNDING_OPTIONS = [
+  { value: "off" as const, label: "Off" },
+  { value: "fixed" as const, label: "Fixed" },
+  { value: "historical" as const, label: "Historical" },
+];
+
+/** A funding rate per 8h interval compounds three times a day, 1095 times a year. */
+function fundingApr(rate8h: number): string {
+  const apr = rate8h * 3 * 365;
+  return `${apr >= 0 ? "+" : "−"}${Math.abs(apr).toFixed(1)}% APR`;
+}
 
 /**
  * How far price has to move against an isolated position before the margin is gone.
@@ -319,6 +340,97 @@ export function StrategyForm({
         </div>
       </Section>
 
+      <Section
+        title="Execution & funding"
+        hint="Model what a perpetual actually costs: book slippage on every fill and funding on every position"
+      >
+        <div className="space-y-2">
+          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">Slippage (%)</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-faint">
+                  Every market order fills this far against you — buys higher, sells lower
+                </p>
+              </div>
+              <NumberInput
+                size="sm"
+                aria-label="Slippage in percent per fill"
+                suffix="%"
+                min={0}
+                max={5}
+                step={0.01}
+                value={c.slippage_pct}
+                onChange={(slippage_pct) => setConfig({ slippage_pct })}
+                className="w-24 shrink-0"
+              />
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1" role="group" aria-label="Slippage presets">
+              {SLIPPAGE_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={c.slippage_pct === preset}
+                  onClick={() => setConfig({ slippage_pct: preset })}
+                  className={cn(
+                    "h-6 min-w-9 rounded-md border px-1.5 text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    c.slippage_pct === preset
+                      ? "border-brand bg-brand/25 font-semibold text-fg"
+                      : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
+                  )}
+                >
+                  {preset}%
+                </button>
+              ))}
+            </div>
+            {errors.slippage_pct && <p className="mt-1.5 text-xs text-down">{errors.slippage_pct}</p>}
+          </div>
+
+          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">Funding rate</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-faint">
+                  Charged every 8 hours while a position is open; longs pay a positive rate, shorts earn it
+                </p>
+              </div>
+              <Segmented
+                label="Funding rate model"
+                value={c.funding_mode}
+                onChange={(funding_mode: FundingMode) => setConfig({ funding_mode })}
+                options={FUNDING_OPTIONS}
+              />
+            </div>
+            {c.funding_mode === "fixed" && (
+              <div className="mt-2">
+                <Field label="Rate per 8 hours">
+                  <NumberInput
+                    aria-label="Funding rate in percent per 8 hours"
+                    suffix="%"
+                    min={-1}
+                    max={1}
+                    step={0.005}
+                    value={c.funding_rate_8h}
+                    onChange={(funding_rate_8h) => setConfig({ funding_rate_8h })}
+                  />
+                </Field>
+                {Number.isFinite(c.funding_rate_8h) && (
+                  <p className="mt-1.5 text-[11px] leading-4 text-faint">
+                    ≈ {fundingApr(c.funding_rate_8h)} for a long held continuously
+                  </p>
+                )}
+              </div>
+            )}
+            {c.funding_mode === "historical" && (
+              <p className="mt-2 text-[11px] leading-4 text-faint">
+                Uses historical Hyperliquid / Binance Futures funding rates
+              </p>
+            )}
+            {errors.funding_rate_8h && <p className="mt-1.5 text-xs text-down">{errors.funding_rate_8h}</p>}
+          </div>
+        </div>
+      </Section>
+
       <Section title="Backtest period">
         <PeriodPicker
           periodMode={draft.periodMode}
@@ -388,6 +500,7 @@ export function StrategyForm({
                 <RuleEditor
                   key={rule.id}
                   rule={rule}
+                  baseTimeframe={c.timeframe}
                   error={errors[`rule:${rule.id}`]}
                   onChange={(next) => updateRule(section.key, next)}
                   onRemove={() => removeRule(section.key, rule.id)}

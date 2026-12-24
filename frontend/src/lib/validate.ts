@@ -1,12 +1,12 @@
 import { coinMeta } from "./coins";
-import { MAX_PERIOD, PERIOD_INDICATORS, parseValue, type Draft, type DraftRule } from "./rules";
+import { MAX_PERIOD, PERIOD_INDICATORS, parseValue, timeframeToMs, type Draft, type DraftRule } from "./rules";
 import { MAX_LEVERAGE } from "./types";
 
 export type FormErrors = Partial<Record<string, string>>;
 
 const isPeriod = (n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= MAX_PERIOD;
 
-function ruleError(rule: DraftRule): string | null {
+function ruleError(rule: DraftRule, baseTimeframe: string): string | null {
   if (PERIOD_INDICATORS.has(rule.indicator) && !isPeriod(rule.params.period)) {
     return `Period must be a whole number from 1 to ${MAX_PERIOD}.`;
   }
@@ -16,6 +16,15 @@ function ruleError(rule: DraftRule): string | null {
     return `Period must be a whole number from 1 to ${MAX_PERIOD}.`;
   }
   if (!(rule.delta_pct >= 0 && rule.delta_pct <= 100)) return "Offset must be between 0% and 100%.";
+  if (rule.timeframe) {
+    // A rule may only look *up*: aggregating a finer timeframe back down cannot be done without
+    // reading inside a candle the strategy never sees.
+    const ruleMs = timeframeToMs(rule.timeframe);
+    if (!ruleMs) return "Rule timeframe must be a number followed by h, d or w (e.g. 4h, 1d, 1w).";
+    if (ruleMs < timeframeToMs(baseTimeframe)) {
+      return `Rule timeframe cannot be shorter than the strategy timeframe (${baseTimeframe}).`;
+    }
+  }
   return null;
 }
 
@@ -54,7 +63,7 @@ export function validateDraft(draft: Draft): FormErrors {
   if (dir !== "short") rules.push(...c.buy_rules, ...c.sell_rules, ...c.filters);
   if (dir !== "long") rules.push(...c.short_rules, ...c.cover_rules, ...c.short_filters);
   for (const rule of rules) {
-    const message = ruleError(rule);
+    const message = ruleError(rule, c.timeframe);
     if (message) errors[`rule:${rule.id}`] = message;
   }
 
@@ -82,6 +91,16 @@ export function validateDraft(draft: Draft): FormErrors {
   }
   if (!(Number.isInteger(c.cooldown_candles) && c.cooldown_candles >= 0 && c.cooldown_candles <= 500)) {
     errors.cooldown_candles = "Cooldown must be a whole number of candles from 0 to 500.";
+  }
+
+  // 0 is valid for both: perfect fills, and a flat funding rate.
+  if (!(Number.isFinite(c.slippage_pct) && c.slippage_pct >= 0 && c.slippage_pct <= 5)) {
+    errors.slippage_pct = "Slippage must be between 0% and 5%.";
+  }
+  if (c.funding_mode === "fixed") {
+    if (!(Number.isFinite(c.funding_rate_8h) && c.funding_rate_8h >= -1 && c.funding_rate_8h <= 1)) {
+      errors.funding_rate_8h = "Funding rate must be between −1% and +1% per 8 hours.";
+    }
   }
 
   if (draft.periodMode !== "lookback") {

@@ -43,6 +43,37 @@ Execution model
 - Filters gate new entries only; exits (exit rules and protective stops) are always evaluated.
 - Fees are charged on both sides; trade P&L is measured against the allocated margin.
 
+Perpetual realism (engine v5)
+- ``config.slippage_pct`` moves every fill against the trader: a buy (long entry, short cover)
+  fills that fraction above the printed level, a sell (long exit, short entry) that fraction
+  below. A liquidation is exempt — the exchange closes it at its own level. The drag is reported
+  as ``total_slippage``. At ``0.0`` the arithmetic is bit-for-bit identical to engine v4.
+- ``config.funding_mode`` books perpetual funding while a position is open: ``"fixed"`` charges
+  ``funding_rate_8h`` at every UTC 8h boundary, ``"historical"`` replays the real published
+  schedule passed in as ``funding_rates``. A positive rate means longs pay and shorts earn.
+  Funding is settled to the candle close before each mark-to-market, and to the exact exit instant
+  when a position closes, so it shows up in the equity curve, in ``TradeRecord.funding_pnl`` and in
+  ``total_funding``. A position opened *at* a candle's close accrues nothing on that candle: it
+  did not exist while the bar was printing.
+
+Multi-timeframe rules (engine v5)
+A rule may carry a ``timeframe`` higher than the strategy's own ("enter on 4h, only while the daily
+EMA 200 is below price"). Those series are computed on real higher-timeframe candles by
+``indicators.compute_mtf_indicators`` and read from ``<column>@<timeframe>`` columns. They are
+strictly zero-lookahead — a base candle only sees higher-timeframe candles that had already closed
+— and they never fill intrabar: a daily level is only published once the day closes, so comparing
+it with a 4h wick inside that day would be meaningless. MTF rules therefore fill at the base
+candle's close.
+
+Analytics
+Beyond the headline numbers the run reports Sortino (downside deviation only), CAGR (suppressed
+under 30 days, where annualising says nothing), Calmar (CAGR over max drawdown), per-trade
+expectancy, win/loss averages, consecutive win/loss streaks and calendar-month returns. Every
+trade also carries its Maximum Adverse / Favorable Excursion: the worst and best leveraged return
+it ever sat at while open, measured strictly on price that printed *after* the entry fill and
+never past the level a protective exit already closed it at. A liquidated trade reports an MAE of
+-100% by definition — the allocated margin was gone whatever level the exchange closed it at.
+
 Zero lookahead
 An order can only reference information that already existed when it was placed, so nothing in a
 candle's own close may influence an execution that happens before that close:
@@ -76,8 +107,17 @@ import numpy as np
 import pandas as pd
 
 from app.coins import format_price_usd, round_price
-from app.models import DIRECTIONS, BacktestResultResponse, StrategyConfig, TradeRecord
-from app.services.indicators import indicator_column, value_column
+from app.models import (
+    DIRECTIONS,
+    BacktestResultResponse,
+    MonthlyReturn,
+    StrategyConfig,
+    TradeRecord,
+)
+from app.services.indicators import indicator_column, mtf_column, value_column
+
+# One funding interval on every major perpetual venue.
+EIGHT_H_MS = 28_800_000
 
 # Taker (market order) fee rates per exchange
 EXCHANGE_FEES = {
@@ -198,6 +238,10 @@ def _format_rule_trigger(rule, compiled: _Rule, cols: _Columns, i: int) -> str:
     lhs_lbl = _series_label(rule.indicator, rule.params)
     cmp_text = _CMP_TEXT.get(rule.comparator, rule.comparator)
     delta = float(rule.delta_pct or 0.0)
+    rule_tf = getattr(rule, "timeframe", None)
+    # A multi-timeframe rule reads nothing like a base-timeframe one, so say so up front:
+    # "[1D] EMA(50) ($92,100) > EMA(200) ($88,400)".
+    tf_prefix = f"[{str(rule_tf).upper()}] " if rule_tf else ""
     rhs_col = value_column(rule.value)
     delta_str = ""
     if delta and rhs_col is not None:
@@ -210,22 +254,23 @@ def _format_rule_trigger(rule, compiled: _Rule, cols: _Columns, i: int) -> str:
         if rhs_col is not None:
             rhs_lbl = _series_label(str(rule.value))
             lvl = f" @ {_fmt_price(thresh)}" if thresh == thresh else ""
-            return f"{lhs_lbl} {cmp_text} {rhs_lbl}{delta_str}{lvl}"
-        return f"{lhs_lbl} {cmp_text} {_fmt_price(float(rule.value))}"
+            return f"{tf_prefix}{lhs_lbl} {cmp_text} {rhs_lbl}{delta_str}{lvl}"
+        return f"{tf_prefix}{lhs_lbl} {cmp_text} {_fmt_price(float(rule.value))}"
 
     lhs_arr = cols.lhs(rule)
     lhs_val = float(lhs_arr[i]) if 0 <= i < len(lhs_arr) else math.nan
     lhs_text = _fmt_metric(rule.indicator, lhs_val)
 
     if rhs_col is not None:
-        rhs_arr = cols.rhs(rule.value)
+        rhs_arr = cols.rhs(rule.value, rule_tf)
         rhs_val = float(rhs_arr[i]) if 0 <= i < len(rhs_arr) else math.nan
         rhs_lbl = _series_label(str(rule.value))
         rhs_text = _fmt_metric(str(rule.value), rhs_val)
-        return f"{lhs_lbl} ({lhs_text}) {cmp_text} {rhs_lbl} ({rhs_text}){delta_str}"
+        return f"{tf_prefix}{lhs_lbl} ({lhs_text}) {cmp_text} {rhs_lbl} ({rhs_text}){delta_str}"
 
     thresh_val = float(rule.value)
-    return f"{lhs_lbl} ({lhs_text}) {cmp_text} {_fmt_metric(rule.indicator, thresh_val, threshold=True)}"
+    return (f"{tf_prefix}{lhs_lbl} ({lhs_text}) {cmp_text} "
+            f"{_fmt_metric(rule.indicator, thresh_val, threshold=True)}")
 
 _LEVEL, _CROSS_ABOVE, _CROSS_BELOW = 0, 1, 2
 _EPOCH = pd.Timestamp(0, tz="UTC")
@@ -264,9 +309,23 @@ class _Position:
     margin: float         # cash committed as collateral; the most this position can lose
     entry_fee: float      # already paid out of the margin
     watermark: float      # highest high (long) / lowest low (short) since entry
+    # Mirror of ``watermark`` on the losing side: lowest low (long) / highest high (short) that
+    # printed *after* the entry fill. Drives Maximum Adverse Excursion and nothing else, so it
+    # never influences an exit. Seeded to the entry price in :func:`open_position`.
+    adverse_watermark: float = 0.0
     liq_price: float | None = None  # isolated liquidation level, None while unleveraged
     entry_reason: str | None = None
     entry_detail: str | None = None
+    # Price the entry order rested at, before slippage. Identical to ``entry_price`` unless
+    # ``slippage_pct`` is set, and used only to locate the sub-bar the order actually filled in —
+    # a slipped fill never printed on the tape, so it cannot be searched for.
+    trigger_price: float = 0.0
+    # Perpetual funding settled on this position so far; positive = earned, negative = paid.
+    funding_pnl: float = 0.0
+    # Instant funding has already been accrued up to. Seeded to the *end* of the entry candle for a
+    # close fill (the position did not exist during that candle) and to the fill instant for an
+    # intrabar one, which is what keeps accrual free of both double-counting and phantom funding.
+    last_funding_ms: int = 0
 
     @property
     def basis(self) -> float:
@@ -303,12 +362,12 @@ def _signed_pnl(pos: _Position, price: float) -> float:
 
 
 def _mtm_value(pos: _Position, price: float) -> float:
-    """Mark-to-market value of the position: collateral plus P&L, never below zero.
+    """Mark-to-market value of the position: collateral plus P&L and funding, never below zero.
 
     Isolated margin cannot go negative — once the collateral is gone the position is worth
     nothing and the rest of the balance is untouched.
     """
-    return max(0.0, pos.basis + _signed_pnl(pos, price))
+    return max(0.0, pos.basis + _signed_pnl(pos, price) + pos.funding_pnl)
 
 
 def _liquidation_price(side: str, entry_price: float, leverage: float) -> float | None:
@@ -340,13 +399,16 @@ class _Columns:
 
     def lhs(self, rule) -> np.ndarray:
         col = indicator_column(rule.indicator, rule.params)
-        return self.get(col) if col else np.zeros(self.n)
+        if not col:
+            return np.zeros(self.n)
+        return self.get(mtf_column(col, getattr(rule, "timeframe", None)))
 
-    def rhs(self, value) -> np.ndarray:
+    def rhs(self, value, timeframe: str | None = None) -> np.ndarray:
+        """A rule's right-hand side. ``timeframe`` resolves it on the rule's own higher timeframe."""
         if isinstance(value, str):
             col = value_column(value)
             if col:
-                return self.get(col)
+                return self.get(mtf_column(col, timeframe))
             try:
                 return np.full(self.n, float(value))
             except ValueError:
@@ -357,9 +419,13 @@ class _Columns:
 def _compile(rule, cols: _Columns) -> _Rule:
     """Precompute everything about a rule that does not depend on simulation state."""
     o, h, l, c = cols.get("open"), cols.get("high"), cols.get("low"), cols.get("close")
-    lhs, rhs = cols.lhs(rule), cols.rhs(rule.value)
+    rule_tf = getattr(rule, "timeframe", None)
+    lhs, rhs = cols.lhs(rule), cols.rhs(rule.value, rule_tf)
     delta = float(rule.delta_pct or 0.0)
-    is_price = rule.indicator.lower() == "price"
+    # A multi-timeframe price rule is judged on *closed higher-timeframe bars*, so it must never
+    # fill against this base bar's own high/low wick: it would be comparing a 1-hour extreme with a
+    # daily level that was only published once the day closed. It fills at the base candle's close.
+    is_price = rule.indicator.lower() == "price" and not rule_tf
 
     with np.errstate(invalid="ignore"):
         if rule.comparator in ("crosses_above", "crosses_below"):
@@ -517,6 +583,12 @@ def _iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _periods_per_year(times_ms: np.ndarray) -> float:
+    """Candles per year at this run's spacing, used to annualise per-candle returns."""
+    spacing_s = float(np.median(np.diff(times_ms))) / 1000.0
+    return 365 * 86400 / spacing_s if spacing_s > 0 else 0.0
+
+
 def _sharpe(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
     if len(equity) < 3:
         return None
@@ -528,9 +600,88 @@ def _sharpe(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
     std = returns.std(ddof=1)
     if not std > 1e-12:
         return None
-    spacing_s = float(np.median(np.diff(times_ms))) / 1000.0
-    periods_per_year = 365 * 86400 / spacing_s if spacing_s > 0 else 0.0
-    return float(returns.mean() / std * math.sqrt(periods_per_year))
+    return float(returns.mean() / std * math.sqrt(_periods_per_year(times_ms)))
+
+
+def _sortino(equity: np.ndarray, times_ms: np.ndarray) -> float | None:
+    """Annualised return per unit of *downside* deviation (minimum acceptable return = 0).
+
+    Sharpe punishes upside volatility just as hard as downside; Sortino only counts the candles
+    that lost money, which is what a trader actually cares about.
+    """
+    if len(equity) < 3:
+        return None
+    # A balance of zero (a liquidation that took everything) has no return to annualise.
+    priced = equity[:-1] > 0
+    if priced.sum() < 2:
+        return None
+    returns = equity[1:][priced] / equity[:-1][priced] - 1.0
+    downside_dev = math.sqrt(float(np.mean(np.minimum(0.0, returns) ** 2)))
+    if not downside_dev > 1e-12:
+        return None
+    periods_per_year = _periods_per_year(times_ms)
+    if periods_per_year <= 0:
+        return None
+    return float(returns.mean() / downside_dev * math.sqrt(periods_per_year))
+
+
+def _cagr(initial: float, final_balance: float, times_ms: np.ndarray) -> float | None:
+    """Compound annual growth rate in percent, or None when the window is too short to annualise.
+
+    Annualising a two-week run produces a number that says nothing about a year, so anything under
+    30 days reports nothing at all rather than a fantasy.
+    """
+    if len(times_ms) < 2 or not (initial > 0 and final_balance > 0):
+        return None
+    span_days = (int(times_ms[-1]) - int(times_ms[0])) / 86_400_000.0
+    if span_days < 30.0:
+        return None
+    try:
+        value = ((final_balance / initial) ** (365.0 / span_days) - 1.0) * 100.0
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _streaks(trades: list[TradeRecord]) -> tuple[int, int]:
+    """Longest run of consecutive winners and of consecutive losers. A flat trade breaks both."""
+    best_win = best_loss = run_win = run_loss = 0
+    for t in trades:
+        run_win = run_win + 1 if t.pnl > 0 else 0
+        run_loss = run_loss + 1 if t.pnl < 0 else 0
+        best_win = max(best_win, run_win)
+        best_loss = max(best_loss, run_loss)
+    return best_win, best_loss
+
+
+def _monthly_returns(
+    equity: np.ndarray, times_ms: np.ndarray, initial: float,
+) -> list[MonthlyReturn]:
+    """Calendar-month (UTC) returns of the equity curve, compounded month after month.
+
+    Each month is measured from the previous month's closing equity, so multiplying
+    ``1 + return/100`` across a year reproduces that year's return exactly.
+    """
+    if len(equity) == 0:
+        return []
+    stamps = pd.to_datetime(np.asarray(times_ms, dtype=np.int64), unit="ms", utc=True)
+    years = np.asarray(stamps.year, dtype=np.int64)
+    months = np.asarray(stamps.month, dtype=np.int64)
+    # Candles are chronological, so the last index of each (year, month) run closes that month.
+    keys = years * 12 + months
+    ends = np.append(np.flatnonzero(np.diff(keys) != 0), len(keys) - 1)
+
+    out: list[MonthlyReturn] = []
+    prev_eq = float(initial)
+    for idx in ends:
+        end_eq = float(equity[idx])
+        out.append(MonthlyReturn(
+            year=int(years[idx]),
+            month=int(months[idx]),
+            return_pct=round((end_eq / prev_eq - 1.0) * 100.0, 2) if prev_eq > 0 else 0.0,
+        ))
+        prev_eq = end_eq
+    return out
 
 
 def _trailing_level(
@@ -607,7 +758,9 @@ def _adverse_stop(
         floor_eq = peak_equity * (1.0 - max_dd_pct / 100.0)
         # Below that the position could go to zero without breaching the floor, so no price does.
         if floor_eq > balance:
-            dd_level = pos.entry_price + sign * (floor_eq - balance - pos.basis) / pos.qty
+            # Solves ``balance + _mtm_value(pos, price) == floor_eq``, funding included.
+            dd_level = pos.entry_price + sign * (
+                floor_eq - balance - pos.basis - pos.funding_pnl) / pos.qty
 
     best_price: float | None = None
     best_reason = ""
@@ -707,6 +860,12 @@ def _eval_protective_bar(
         pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
     )
 
+    def record_adverse(reach: float) -> None:
+        """Track how far price travelled against the position (Maximum Adverse Excursion)."""
+        pos.adverse_watermark = (
+            min(pos.adverse_watermark, reach) if long_side else max(pos.adverse_watermark, reach)
+        )
+
     def check_adverse(target: float, gap_open: bool = False) -> tuple[float | None, str]:
         nonlocal sl_level, trail_level, be_level
         level, reason, sl_level, trail_level, be_level = _adverse_stop(
@@ -714,13 +873,19 @@ def _eval_protective_bar(
             be_trigger_pct, be_offset_pct,
         )
         if level is None or not ((target <= level) if long_side else (target >= level)):
+            record_adverse(target)
             return None, ""
         if gap_open and pos.liq_price is not None and (
                 (bar_o <= pos.liq_price) if long_side else (bar_o >= pos.liq_price)):
             # The bar opened straight through the liquidation level: the exchange closes the
             # position at the open, before any resting stop of ours could have filled.
+            record_adverse(bar_o)
             return bar_o, "liquidation"
-        return (bar_o if gap_open else level), reason
+        fill = bar_o if gap_open else level
+        # The stop closed the trade *at* ``fill``; a wick printed beyond it happened when the
+        # position no longer existed, so it is not part of this trade's adverse excursion.
+        record_adverse(fill)
+        return fill, reason
 
     def check_favorable(target: float, gap_open: bool = False) -> tuple[float | None, str]:
         nonlocal peak_equity, trail_level, be_level
@@ -773,6 +938,7 @@ def run_backtest(
     df: pd.DataFrame,
     config: StrategyConfig,
     intrabar: pd.DataFrame | None = None,
+    funding_rates: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> BacktestOutput:
     """Simulate the strategy over ``df`` (OHLCV + the indicator columns its rules need).
 
@@ -780,6 +946,10 @@ def run_backtest(
     protective exits (stop loss, take profit, trailing stops, the isolated-margin liquidation and
     the max-drawdown circuit breaker) are stepped through each real sub-bar inside every strategy
     candle, recording the exact sub-bar exit timestamp and price.
+
+    ``funding_rates`` is ``(event_times_ms, decimal_rates)`` from
+    :func:`app.services.funding_fetcher.get_funding_rates`, used when
+    ``config.funding_mode == "historical"``.
     """
     n = len(df)
     fee_rate = EXCHANGE_FEES.get((config.exchange or "binance").lower(), EXCHANGE_FEES["binance"])
@@ -857,6 +1027,66 @@ def run_backtest(
         sub_H = intrabar["high"].to_numpy(dtype=np.float64).tolist()
         sub_L = intrabar["low"].to_numpy(dtype=np.float64).tolist()
         sub_C = intrabar["close"].to_numpy(dtype=np.float64).tolist()
+
+    # ── Simulated slippage ──────────────────────────────────────────────────
+    # A market order never fills at the printed level: it walks the book. ``slippage_pct`` moves
+    # every fill against the trader by that fraction. At 0 (the default, and every pre-v5 config)
+    # the arithmetic below is bit-for-bit the v4 engine's.
+    slip_frac = max(0.0, float(getattr(config, "slippage_pct", 0.0) or 0.0)) / 100.0
+
+    def _apply_slippage(raw_price: float, side: str, is_entry: bool) -> float:
+        """``raw_price`` moved in the direction that costs this order money."""
+        if slip_frac <= 0.0:
+            return raw_price
+        # Buying (long entry, short cover) pays up; selling (long exit, short entry) gets hit down.
+        buying = (side == "long") == is_entry
+        return raw_price * (1.0 + slip_frac) if buying else raw_price * (1.0 - slip_frac)
+
+    # ── Perpetual funding ───────────────────────────────────────────────────
+    funding_mode = str(getattr(config, "funding_mode", "off") or "off").strip().lower()
+    if funding_mode not in ("fixed", "historical"):
+        funding_mode = "off"
+    fixed_rate = float(getattr(config, "funding_rate_8h", 0.0) or 0.0) / 100.0
+    f_times, f_rates = (funding_rates if funding_rates is not None else (None, None))
+    total_funding = 0.0
+    total_slippage = 0.0
+
+    def accrue_funding(p: _Position, seg_start_ms: int, seg_end_ms: int, mark_price: float) -> None:
+        """Settle funding over ``(seg_start_ms, seg_end_ms]`` at ``mark_price``.
+
+        A positive rate means longs pay shorts, which is the usual state of a bull market: the
+        long's margin shrinks by ``notional * rate`` at each 8h settlement and the short's grows.
+        """
+        nonlocal total_funding
+        if funding_mode == "off" or seg_end_ms <= seg_start_ms:
+            return
+        if not (p.qty > 0 and mark_price > 0):
+            return
+        if funding_mode == "fixed":
+            # Settlements land on UTC 8h boundaries; count the ones strictly inside the segment.
+            k = (seg_end_ms // EIGHT_H_MS) - (seg_start_ms // EIGHT_H_MS)
+            if k <= 0:
+                return
+            rate_sum = k * fixed_rate
+        else:
+            if f_times is None or len(f_times) == 0:
+                return
+            lo = int(np.searchsorted(f_times, seg_start_ms, side="right"))
+            hi = int(np.searchsorted(f_times, seg_end_ms, side="right"))
+            if hi <= lo:
+                return
+            rate_sum = float(np.sum(f_rates[lo:hi]))
+        if rate_sum == 0.0:
+            return
+        delta = (-1.0 if p.side == "long" else 1.0) * (p.qty * mark_price) * rate_sum
+        p.funding_pnl += delta
+        total_funding += delta
+
+    def accrue_to(p: _Position, upto_ms: int, mark_price: float) -> None:
+        """Advance ``p``'s funding clock to ``upto_ms``, never backwards and never twice."""
+        if upto_ms > p.last_funding_ms:
+            accrue_funding(p, p.last_funding_ms, upto_ms, mark_price)
+            p.last_funding_ms = upto_ms
 
     balance = initial
     total_fees = 0.0
@@ -960,9 +1190,13 @@ def run_backtest(
         entry_detail: str | None = None,
     ) -> _Position | None:
         """Commit isolated margin and open ``side``, or None when there is nothing left to risk."""
-        nonlocal balance, total_fees
+        nonlocal balance, total_fees, total_slippage
         margin = balance * size_frac
         if not margin > 0 or not price > 0:
+            return None
+        raw_price = price
+        price = _apply_slippage(raw_price, side, True)
+        if not price > 0:
             return None
         notional = margin * leverage
         entry_fee = notional * fee_rate
@@ -970,15 +1204,25 @@ def run_backtest(
         if not qty > 0:
             return None
         total_fees += entry_fee
+        total_slippage += abs(price - raw_price) * qty
         balance -= margin
         # Always seed the watermark at the actual fill price (never a pre-entry candle wick).
+        # Funding starts from the fill instant; the caller moves the clock to the end of the
+        # entry candle for a close fill, where the position did not exist during the bar at all.
         return _Position(
             side=side, entry_price=price, entry_ms=entry_ms, qty=qty,
-            margin=margin, entry_fee=entry_fee, watermark=price,
+            margin=margin, entry_fee=entry_fee, watermark=price, adverse_watermark=price,
             liq_price=_liquidation_price(side, price, leverage),
             entry_reason=entry_reason or RULE_ENTRY_REASON[side],
             entry_detail=entry_detail,
+            trigger_price=raw_price,
+            last_funding_ms=entry_ms,
         )
+
+    def start_funding_clock(p: _Position | None, fill_kind: int | None, bar_close_ms: int) -> None:
+        """A candle-close fill opens *at* the close, so its own bar accrues no funding at all."""
+        if p is not None and fill_kind is None:
+            p.last_funding_ms = bar_close_ms
 
     def close_position(
         p: _Position,
@@ -987,12 +1231,30 @@ def run_backtest(
         price: float,
         reason: str,
         exit_detail: str | None = None,
+        funding_end_ms: int | None = None,
     ) -> None:
-        nonlocal balance, total_fees, last_exit_index
+        """Realise ``p`` and append its :class:`TradeRecord`.
+
+        ``funding_end_ms`` is the instant funding is actually owed up to, which only differs from
+        ``exit_ms`` for a **candle-close** exit: ``TradeRecord.exit_date`` names the exit candle by
+        its *open* timestamp, yet the position was held through that whole bar. Without it the
+        exit candle's settlements would silently vanish, because the previous candle already
+        advanced the funding clock to this bar's open.
+        """
+        nonlocal balance, total_fees, last_exit_index, total_slippage
         last_exit_index = i
         # Hard invariant: a trade can never exit before it was opened. Entry timestamps are
         # refined to sub-bar precision, so candle-close exits can land on the entry's own candle.
         exit_ms = max(exit_ms, p.entry_ms)
+        # Funding is owed right up to the instant the position is closed, marked at the price the
+        # market actually printed (slippage is the broker's cut, not the index the venue marks on).
+        accrue_to(p, funding_end_ms if funding_end_ms is not None else exit_ms, price)
+        if reason != "liquidation":
+            # A liquidation is the exchange closing the position at its own level; the trader's
+            # own fill quality no longer applies, and the margin is gone either way.
+            raw_price = price
+            price = _apply_slippage(raw_price, p.side, False)
+            total_slippage += abs(price - raw_price) * p.qty
         exit_fee = p.qty * price * fee_rate
         total_fees += exit_fee
         if reason == "liquidation":
@@ -1000,10 +1262,28 @@ def run_backtest(
             # exactly 100% of what was allocated, and not a cent of the rest of the balance.
             proceeds = 0.0
         else:
-            proceeds = max(0.0, p.basis + _signed_pnl(p, price) - exit_fee)
+            proceeds = max(0.0, p.basis + _signed_pnl(p, price) + p.funding_pnl - exit_fee)
         balance += proceeds
         pnl = proceeds - p.margin
         coin = getattr(config, "coin", "BTC")
+
+        # ── Excursion analytics ─────────────────────────────────────────────
+        # The realised fill is itself part of the path the position travelled, so folding it in
+        # keeps ``mae_pct <= pnl_pct <= mfe_pct`` true up to the fees and funding it also paid.
+        if p.side == "long":
+            p.watermark = max(p.watermark, price)
+            p.adverse_watermark = min(p.adverse_watermark, price)
+            fav = (max(p.watermark, p.entry_price) / p.entry_price - 1.0) * 100.0 * leverage
+            adv = (min(p.adverse_watermark, p.entry_price) / p.entry_price - 1.0) * 100.0 * leverage
+        else:
+            p.watermark = min(p.watermark, price)
+            p.adverse_watermark = max(p.adverse_watermark, price)
+            fav = (1.0 - min(p.watermark, p.entry_price) / p.entry_price) * 100.0 * leverage
+            adv = (1.0 - max(p.adverse_watermark, p.entry_price) / p.entry_price) * 100.0 * leverage
+        # A liquidation is a total loss of the allocated margin by definition, whatever level the
+        # exchange happened to close it at.
+        mae_pct = -100.0 if reason == "liquidation" else round(max(-100.0, min(0.0, adv)), 2)
+
         trades.append(TradeRecord(
             entry_date=_iso(p.entry_ms),
             exit_date=_iso(exit_ms),
@@ -1016,6 +1296,10 @@ def run_backtest(
             entry_reason=p.entry_reason,
             entry_detail=p.entry_detail,
             exit_detail=exit_detail,
+            funding_pnl=round(p.funding_pnl, 2),
+            mae_pct=mae_pct,
+            mfe_pct=round(max(0.0, fav), 2),
+            duration_hours=round(max(0.0, (exit_ms - p.entry_ms) / 3_600_000.0), 2),
         ))
 
     def sub_bar_span(i: int) -> tuple[int, int] | None:
@@ -1102,6 +1386,18 @@ def run_backtest(
                     return rule_price, RULE_EXIT_REASON[p.side]
             return fill, reason
 
+        def track_extremes(high_px: float, low_px: float) -> None:
+            """Record a candle that cannot exit, so MFE/MAE still see the range it travelled.
+
+            Only the price path *after* an intrabar entry counts — a wick that printed before the
+            order filled belongs to no trade at all.
+            """
+            fav, adv = (high_px, low_px) if p.side == "long" else (low_px, high_px)
+            if (fav > p.watermark) if p.side == "long" else (fav < p.watermark):
+                p.watermark = fav
+            if (adv < p.adverse_watermark) if p.side == "long" else (adv > p.adverse_watermark):
+                p.adverse_watermark = adv
+
         def record_levels() -> None:
             if sl_lvl is not None:
                 stop_loss_levels[i] = sl_lvl
@@ -1120,12 +1416,17 @@ def run_backtest(
             if entry_kind is not None:
                 # Locate the first sub-bar that actually reached the intrabar entry price.
                 # Falls through safely to ``hi`` when the threshold wasn't in the sub-bars.
-                start_s = first_touch(span, p.entry_price, entry_kind)
+                start_s = first_touch(span, p.trigger_price or p.entry_price, entry_kind)
                 if start_s < hi:
                     p.entry_ms = int(sub_ms[start_s])
+                    # Funding only runs from the instant the order actually filled.
+                    p.last_funding_ms = max(p.last_funding_ms, p.entry_ms)
             if start_s < hi:
                 if idle:
-                    return None, "", c_ms  # the refined entry timestamp was all that was needed
+                    # The refined entry timestamp was all that was needed, but the surviving
+                    # sub-bars still printed a range this trade lived through.
+                    track_extremes(max(sub_H[start_s:hi]), min(sub_L[start_s:hi]))
+                    return None, "", c_ms
                 for s in range(start_s, hi):
                     fill, reason = walk(sub_O[s], sub_H[s], sub_L[s], sub_C[s],
                                         entry_kind if s == start_s else None)
@@ -1138,6 +1439,7 @@ def run_backtest(
                 return None, "", c_ms
 
         if idle:
+            track_extremes(*_post_entry_extremes(O[i], H[i], L[i], C[i], entry_kind))
             return None, "", c_ms
         fill, reason = walk(O[i], H[i], L[i], C[i], entry_kind)
         record_levels()
@@ -1148,12 +1450,15 @@ def run_backtest(
         p: _Position,
         atr_now: float | None,
         entry_kind: int,
-    ) -> tuple[float | None, str, int, list[int]]:
+    ) -> tuple[float | None, str, int, list[int], bool]:
         """Same-candle exit for a position that filled *intrabar* on candle ``i``.
 
         Exit rules are evaluated once so their crossing state stays current, but only the price
         path after the fill may execute them: an intrabar price-crossing rule competes with the
         protective exits bar by bar, while a candle-close rule can only fill at ``C[i]``.
+
+        Returns ``(exec_price, reason, exit_ms, fired, at_candle_close)``; the last flag tells the
+        caller to settle funding through the whole bar rather than only up to ``exit_ms``.
         """
         ex = exits[p.side]
         triggered, fired = ex.evaluate(i)
@@ -1162,10 +1467,12 @@ def run_backtest(
             i, p, atr_now, entry_kind=entry_kind,
             rule_price=rule_price if rule_kind is not None else None, rule_kind=rule_kind,
         )
+        close_exit = False
         if exec_price is None and triggered and rule_kind is None:
             # Candle-close exit rule: it fills at the close, which comes after the intrabar entry.
             exec_price, reason, exit_ms = rule_price, RULE_EXIT_REASON[p.side], int(times_ms[i])
-        return exec_price, reason, max(exit_ms, p.entry_ms), fired
+            close_exit = True
+        return exec_price, reason, max(exit_ms, p.entry_ms), fired, close_exit
 
     def try_entry(side: str, i: int, blocked: bool) -> tuple[float | None, int | None, list[int]]:
         """Entry signal for ``side`` on candle ``i`` as ``(fill_price, intrabar_kind, fired)``.
@@ -1209,6 +1516,7 @@ def run_backtest(
     for i in range(n):
         price = C[i]
         c_ms = int(times_ms[i])
+        c_close_ms = int(times_ms[i + 1]) if i + 1 < n else c_ms + candle_span_ms
         atr_now = atr[i] if atr is not None else None
 
         # Filters are evaluated on every candle so their crossing state stays current. Each side
@@ -1242,6 +1550,7 @@ def run_backtest(
                     entry_reason=RULE_ENTRY_REASON[entry_side],
                     entry_detail=format_entry_detail(entry_side, i, entry_fired, entry_kind is not None),
                 )
+                start_funding_clock(pos, entry_kind, c_close_ms)
             if pos is None:
                 exits["long"].sync(i)
                 exits["short"].sync(i)
@@ -1256,14 +1565,16 @@ def run_backtest(
                 else:
                     # Intrabar entry: protective exits and exit rules act on the remainder of the
                     # candle only, and the entry timestamp is refined to its real sub-bar.
-                    exec_price, reason, exit_ms, exit_fired = exit_after_intrabar_entry(i, pos, atr_now, entry_kind)
+                    exec_price, reason, exit_ms, exit_fired, close_exit = \
+                        exit_after_intrabar_entry(i, pos, atr_now, entry_kind)
                     if exec_price is not None:
                         detail = (
                             format_rules(exit_rule_defs[pos.side], ex.rules, exit_fired, i)
                             if reason == RULE_EXIT_REASON[pos.side]
                             else format_protective_detail(pos, reason, exec_price, atr_now)
                         )
-                        close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail)
+                        close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail,
+                                       funding_end_ms=c_close_ms if close_exit else None)
                         pos = None
                         entries["long"].sync(i)
                         entries["short"].sync(i)
@@ -1302,6 +1613,9 @@ def run_backtest(
             exec_price: float | None = None
             reason = ""
             exit_ms = c_ms
+            # A candle-close exit holds the position through the whole bar, so its funding runs to
+            # ``c_close_ms`` even though ``exit_ms`` names the candle by its open.
+            close_exit = False
             if has_protective or rule_kind is not None:
                 exec_price, reason, exit_ms = step_position_in_candle(
                     i, pos, atr_now,
@@ -1311,9 +1625,14 @@ def run_backtest(
                 extreme = H[i] if cur == "long" else L[i]
                 if (extreme > pos.watermark) if cur == "long" else (extreme < pos.watermark):
                     pos.watermark = extreme
+                adverse = L[i] if cur == "long" else H[i]
+                if (adverse < pos.adverse_watermark) if cur == "long" \
+                        else (adverse > pos.adverse_watermark):
+                    pos.adverse_watermark = adverse
 
             if exec_price is None and triggered and rule_kind is None:
                 exec_price, reason, exit_ms = rule_price, rule_reason, c_ms
+                close_exit = True
 
             # 4. Close, then consider what may still open on the remainder of this candle. Only a
             #    rule exit leaves room for that: after a protective stop, take profit, liquidation
@@ -1329,7 +1648,8 @@ def run_backtest(
                         detail = format_rules(exit_rule_defs[cur], ex.rules, fired, i)
                 else:
                     detail = format_protective_detail(pos, reason, exec_price, atr_now)
-                close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail)
+                close_position(pos, i, exit_ms, exec_price, reason, exit_detail=detail,
+                               funding_end_ms=c_close_ms if close_exit else None)
                 pos = None
                 if reason == "max_drawdown":
                     halted = True
@@ -1346,6 +1666,7 @@ def run_backtest(
                             entry_reason=RULE_ENTRY_REASON[opp],
                             entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
                         )
+                        start_funding_clock(pos, flip_kind, c_close_ms)
                     else:
                         # Re-entry on the side just closed (its rules are re-judged from the exit
                         # price, so a level it already sits beyond cannot fire a phantom entry),
@@ -1365,6 +1686,7 @@ def run_backtest(
                                         entry_reason=RULE_ENTRY_REASON[cur],
                                         entry_detail=format_entry_detail(cur, i, re_fired, re_kind is not None),
                                     )
+                                    start_funding_clock(pos, re_kind, c_close_ms)
                                 if pos is None:
                                     sig.sync(i)
                         if pos is None and flip_px is not None and (
@@ -1381,11 +1703,17 @@ def run_backtest(
                                 entry_reason=RULE_ENTRY_REASON[opp],
                                 entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
                             )
+                            start_funding_clock(pos, flip_kind, c_close_ms)
                 if pos is not None:
                     # A fresh position cannot be closed again by this candle's exit rules.
                     exits[pos.side].sync(i)
             if not reused_entry:
                 entries[cur].sync(i)
+
+        # Settle funding through this candle's close before marking to market, so the equity
+        # curve carries the cost of holding the position through the bar.
+        if pos is not None:
+            accrue_to(pos, c_close_ms, price)
 
         # Mark to market after this candle's trades.
         equity[i] = balance + (_mtm_value(pos, price) if pos else 0.0)
@@ -1404,6 +1732,7 @@ def run_backtest(
                     price,
                     "max_drawdown",
                     exit_detail=format_protective_detail(pos, "max_drawdown", price, atr_now),
+                    funding_end_ms=c_close_ms,  # the breach is measured on this candle's close
                 )
                 pos = None
                 entries["long"].sync(i)
@@ -1424,6 +1753,8 @@ def run_backtest(
             C[n - 1],
             "end_of_data",
             exit_detail=format_protective_detail(pos, "end_of_data", C[n - 1], None),
+            # Already settled by the final mark-to-market; passing it again is idempotent.
+            funding_end_ms=int(times_ms[n - 1]) + candle_span_ms,
         )
         pos = None
         equity[n - 1] = balance
@@ -1446,6 +1777,8 @@ def run_backtest(
         liquidations=sum(1 for t in trades if t.exit_reason == "liquidation"),
         halted_by_drawdown=halted,
         drawdown_halt_date=halt_date,
+        total_funding=round(total_funding, 2),
+        total_slippage=round(total_slippage, 2),
         trades=trades,
     )
 
@@ -1456,11 +1789,32 @@ def run_backtest(
         result.buy_hold_roi_pct = round((C[-1] / C[0] - 1) * 100, 2)
         sharpe = _sharpe(equity, times_ms)
         result.sharpe_ratio = round(sharpe, 2) if sharpe is not None else None
+        sortino = _sortino(equity, times_ms)
+        result.sortino_ratio = round(sortino, 2) if sortino is not None else None
+        cagr = _cagr(initial, final_balance, times_ms)
+        result.cagr_pct = round(cagr, 2) if cagr is not None else None
+        if result.cagr_pct is not None and result.max_drawdown > 0:
+            result.calmar_ratio = round(result.cagr_pct / result.max_drawdown, 2)
+        result.monthly_returns = _monthly_returns(equity, times_ms, initial)
     if trades:
         gross_win = sum(t.pnl for t in trades if t.pnl > 0)
         gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
         result.profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else None
         result.avg_trade_pct = round(sum(t.pnl_pct for t in trades) / len(trades), 2)
+        wins = [t.pnl_pct for t in trades if t.pnl > 0]
+        losses = [t.pnl_pct for t in trades if t.pnl < 0]
+        result.avg_win_pct = round(sum(wins) / len(wins), 2) if wins else None
+        result.avg_loss_pct = round(sum(losses) / len(losses), 2) if losses else None
+        result.best_trade_pct = round(max(t.pnl_pct for t in trades), 2)
+        result.worst_trade_pct = round(min(t.pnl_pct for t in trades), 2)
+        result.expectancy_pct = result.avg_trade_pct
+        result.max_consecutive_wins, result.max_consecutive_losses = _streaks(trades)
+        result.avg_trade_duration_hours = round(
+            sum(t.duration_hours for t in trades if t.duration_hours is not None) / len(trades), 2)
+        maes = [t.mae_pct for t in trades if t.mae_pct is not None]
+        mfes = [t.mfe_pct for t in trades if t.mfe_pct is not None]
+        result.avg_mae_pct = round(sum(maes) / len(maes), 2) if maes else None
+        result.avg_mfe_pct = round(sum(mfes) / len(mfes), 2) if mfes else None
     return BacktestOutput(
         result=result,
         equity=equity,

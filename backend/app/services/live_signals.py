@@ -50,7 +50,7 @@ from app.services.backtester import (
     _trailing_level,
 )
 from app.services.data_fetcher import WEEK_ORIGIN_MS, parse_timeframe, timeframe_ms
-from app.services.indicators import compute_indicators
+from app.services.indicators import compute_mtf_indicators
 
 LiveAction = Literal[
     "hold",
@@ -384,7 +384,13 @@ def evaluate_live_signal(
     rules = list(config.buy_rules) + list(config.sell_rules) + list(config.filters) \
         + list(config.short_rules) + list(config.cover_rules) + list(config.short_filters)
     extra = [f"atr_{config.trailing_stop_atr_period}"] if config.trailing_stop_atr else []
-    closed_df = compute_indicators(closed_df.copy(), rules, extra)
+    # ``now_ms`` also strips the *higher*-timeframe candle that is still forming: a 4h bar can
+    # close at 12:00 while the 1d bar containing it has eight hours left to run, and a live bot
+    # must read exactly the daily value a backtest would have read at that 4h close.
+    closed_df = compute_mtf_indicators(
+        closed_df.copy(), rules, getattr(config, "coin", "BTC"), config.timeframe, extra,
+        now_ms=now_ms,
+    )
 
     last = len(closed_df) - 1
     last_closed_ms = int(_epoch_ms(closed_df["timestamp"])[last])

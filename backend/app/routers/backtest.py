@@ -9,7 +9,17 @@ from pydantic import ValidationError
 from app.coins import get_coin_spec, normalize_coin
 from app.database import DatabaseNotConfigured, get_supabase
 from app.models import BacktestRequest, BacktestResultResponse, StrategyConfigInput
+from app.models_research import (
+    OptimizeRequest,
+    OptimizeResponse,
+    PortfolioRequest,
+    PortfolioResponse,
+    WalkForwardRequest,
+    WalkForwardResponse,
+)
 from app.services.backtester import BacktestOutput, run_backtest
+from app.services.optimizer import run_optimization, run_walk_forward
+from app.services.portfolio import run_portfolio_backtest
 from app.services.data_fetcher import (
     MarketDataError,
     get_btc_data,
@@ -18,7 +28,8 @@ from app.services.data_fetcher import (
     timeframe_ms,
 )
 from app.services.auth_service import OptionalUserDep
-from app.services.indicators import compute_indicators
+from app.services.funding_fetcher import get_funding_rates
+from app.services.indicators import compute_mtf_indicators
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -152,11 +163,18 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
     px_dec = spec.price_decimals
     indicators = {}
     for col in df.columns:
-        if col.startswith(CHART_COLUMN_PREFIXES) or col in CHART_COLUMNS:
-            dec = max(2, px_dec) if (col.startswith(PRICE_SERIES_PREFIXES) or col in PRICE_SCALED_COLUMNS) else 2
+        # Multi-timeframe series are "<column>@<tf>" (engine v5): the chart classifies them by the
+        # indicator they are, and labels them by the timeframe they were computed on.
+        base = col.split("@", 1)[0]
+        if base.startswith(CHART_COLUMN_PREFIXES) or base in CHART_COLUMNS:
+            dec = max(2, px_dec) if (base.startswith(PRICE_SERIES_PREFIXES) or base in PRICE_SCALED_COLUMNS) else 2
             indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), dec)
+        elif base == "close" and col != "close":
+            # "close@1d": an MTF price rule's own series, so the chart can draw the level the rule
+            # actually compared against. The base "close" stays out; it is already the candles.
+            indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), px_dec)
     payload = {
-        "engine_version": 4,
+        "engine_version": 5,
         "coin": spec.symbol,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
@@ -216,8 +234,9 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
     if config.direction in ("short", "both"):
         rules += config.short_rules + config.cover_rules + config.short_filters
     try:
-        # Sentiment indicators are fetched on demand, so this can fail on the network too.
-        df = compute_indicators(df, rules, extra)
+        # Sentiment indicators and higher-timeframe candles are fetched on demand, so this can
+        # fail on the network too.
+        df = compute_mtf_indicators(df, rules, coin, config.timeframe, extra)
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     times_ms = (df["timestamp"].astype("int64") // 1_000_000).to_numpy()
@@ -252,7 +271,19 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
                 )
         except MarketDataError as exc:
             log.warning("Intrabar sub-candles unavailable, falling back to strategy OHLC: %s", exc)
-    output = run_backtest(df, config, intrabar=intrabar)
+
+    # Real published funding schedule, when the strategy asks for it. ``get_funding_rates`` never
+    # raises: a coin whose perpetual did not exist yet simply accrues no funding.
+    funding_rates = None
+    if config.funding_mode == "historical" and len(times_ms) > 0:
+        funding_rates = get_funding_rates(
+            coin,
+            int(times_ms[0]),
+            int(times_ms[-1]) + timeframe_ms(config.timeframe),
+            exchange=config.exchange,
+        )
+
+    output = run_backtest(df, config, intrabar=intrabar, funding_rates=funding_rates)
 
     if strategy_id:
         output.result.strategy_id = strategy_id
@@ -261,6 +292,43 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
 
     # Returned directly: orjson serialises the numpy arrays without a per-element Python pass.
     return ORJSONResponse(_payload(df, times_ms, output, coin=coin))
+
+
+# ── Research suite ───────────────────────────────────────────────────────────
+# Every route here is declared before GET /{strategy_id} so a literal path segment is never read
+# as a strategy id.
+
+@router.post("/optimize", response_model=OptimizeResponse)
+def optimize_endpoint(request: OptimizeRequest):
+    """Grid-search 1 or 2 parameters over one strategy's candles and score every combination."""
+    try:
+        return run_optimization(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/walk-forward", response_model=WalkForwardResponse)
+def walk_forward_endpoint(request: WalkForwardRequest):
+    """Validate a strategy fold by fold on data it was never fitted to."""
+    try:
+        return run_walk_forward(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/portfolio", response_model=PortfolioResponse)
+def portfolio_endpoint(request: PortfolioRequest):
+    """Run one strategy across several coins at once and combine them into one portfolio curve."""
+    try:
+        return run_portfolio_backtest(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.get("/{strategy_id}")
