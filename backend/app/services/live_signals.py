@@ -97,6 +97,10 @@ class LiveSignalDecision:
     breakeven_armed: bool = False
     effective_stop_price: float | None = None
     indicators_snapshot: dict[str, float] = field(default_factory=dict)
+    # Entry sides whose rules + gates were active on this closed candle, and any pre-launch sides
+    # still waiting to reset to False before they may trigger a fresh entry.
+    active_entry_sides: tuple[str, ...] = ()
+    remaining_reset_sides: tuple[str, ...] = ()
 
     @property
     def opens_position(self) -> bool:
@@ -371,6 +375,8 @@ def evaluate_live_signal(
     now_ms: int | None = None,
     last_exit_candle_ms: int | None = None,
     entry_time_ms: int | None = None,
+    wait_for_fresh_signal: bool = False,
+    awaiting_reset_sides: set[str] | frozenset[str] | None = None,
 ) -> LiveSignalDecision:
     """Decide what an open bot should do, from raw OHLCV candles.
 
@@ -456,7 +462,12 @@ def evaluate_live_signal(
         watermark = max(watermark, reference_price) if current_side == "long" \
             else min(watermark, reference_price)
 
-    def decide(action: LiveAction, reason: str) -> LiveSignalDecision:
+    def decide(
+        action: LiveAction,
+        reason: str,
+        active_entry_sides: tuple[str, ...] = (),
+        remaining_reset_sides: tuple[str, ...] = (),
+    ) -> LiveSignalDecision:
         side = current_side
         if action in ("open_long", "flip_short_to_long"):
             side = "long"
@@ -493,6 +504,8 @@ def evaluate_live_signal(
             breakeven_armed=be_px is not None,
             effective_stop_price=round_price(adv_px, coin) if adv_px is not None else None,
             indicators_snapshot=_snapshot(closed_df, last, coin=coin),
+            active_entry_sides=active_entry_sides,
+            remaining_reset_sides=remaining_reset_sides,
         )
 
     # Protective exits (and emergency news-shock exits) run on every tick, idempotent or not.
@@ -541,6 +554,25 @@ def evaluate_live_signal(
     )
 
     if current_side is None:
+        long_raw = verdict.entry["long"] and verdict.gate["long"]
+        short_raw = verdict.entry["short"] and verdict.gate["short"]
+        active_sides = tuple(
+            side for side, active in (("long", long_raw), ("short", short_raw)) if active
+        )
+        # On a fresh launch (no candle evaluated yet), never enter on the stale candle that closed
+        # before the bot started; record any already-active sides so they must reset before firing.
+        if wait_for_fresh_signal and last_candle_ms is None:
+            return decide(
+                "hold",
+                "waiting_for_next_signal",
+                active_entry_sides=active_sides,
+                remaining_reset_sides=active_sides,
+            )
+        awaiting = frozenset(awaiting_reset_sides or ())
+        remaining_reset = tuple(
+            side for side in ("long", "short")
+            if side in awaiting and (long_raw if side == "long" else short_raw)
+        )
         if cooldown > 0 and last_exit_candle_ms is not None:
             # ``backtester.can_open``: ``i - last_exit_index > cooldown``, so the exit candle
             # itself counts as elapsed 0 and the gate opens on elapsed == cooldown + 1.
@@ -550,21 +582,39 @@ def evaluate_live_signal(
                 return decide(
                     "hold",
                     f"cooldown ({remaining} candle{'s' if remaining != 1 else ''} left)",
+                    active_entry_sides=active_sides,
+                    remaining_reset_sides=remaining_reset,
                 )
-        long_raw = verdict.entry["long"] and verdict.gate["long"]
-        short_raw = verdict.entry["short"] and verdict.gate["short"]
-        long_fired = long_raw and long_news_ok
-        short_fired = short_raw and short_news_ok
+        long_suppressed = long_raw and "long" in awaiting
+        short_suppressed = short_raw and "short" in awaiting
+        long_fired = long_raw and not long_suppressed and long_news_ok
+        short_fired = short_raw and not short_suppressed and short_news_ok
         if long_fired:
             # Both sides on one candle resolves to long, deterministically, as in the backtester.
-            return decide("open_long", "buy_rule")
+            return decide("open_long", "buy_rule", active_entry_sides=active_sides)
         if short_fired:
-            return decide("open_short", "short_rule")
+            return decide("open_short", "short_rule", active_entry_sides=active_sides)
+        if long_suppressed or short_suppressed:
+            return decide(
+                "hold",
+                "waiting_for_next_signal",
+                active_entry_sides=active_sides,
+                remaining_reset_sides=remaining_reset,
+            )
         if long_raw and not long_news_ok:
-            return decide("hold", "news_guard_long")
+            return decide(
+                "hold", "news_guard_long",
+                active_entry_sides=active_sides, remaining_reset_sides=remaining_reset,
+            )
         if short_raw and not short_news_ok:
-            return decide("hold", "news_guard_short")
-        return decide("hold", "no_signal")
+            return decide(
+                "hold", "news_guard_short",
+                active_entry_sides=active_sides, remaining_reset_sides=remaining_reset,
+            )
+        return decide(
+            "hold", "no_signal",
+            active_entry_sides=active_sides, remaining_reset_sides=remaining_reset,
+        )
 
     if protective:
         return decide("close_long" if current_side == "long" else "close_short", protective)

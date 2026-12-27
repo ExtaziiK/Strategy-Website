@@ -324,6 +324,25 @@ def _last_synced_sl_price(store: BotStore, bot_id: str,
     return None
 
 
+def _awaiting_reset_sides(store: BotStore, bot_id: str) -> frozenset[str]:
+    """Entry sides that were already active at launch and must reset to False before firing.
+
+    Read back from ``launch_armed`` / ``signal_reset`` events so a bot launched mid-trend never
+    jumps into an ongoing signal even across process restarts, with no extra DB column.
+    """
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+        kind = event.get("kind")
+        data = event.get("data") or {}
+        if kind in ("launch_armed", "signal_reset"):
+            sides = data.get("awaiting_reset_sides") or ()
+            return frozenset(s for s in sides if s in ("long", "short"))
+        if kind in ("position_opened", "mode_switched") or (
+            kind == "position_reconciled" and data.get("venue_side")
+        ):
+            return frozenset()
+    return frozenset()
+
+
 def find_conflicting_live_bot(store: BotStore, mode: str | None,
                               exclude_bot_id: str | None = None,
                               coin: str | None = None) -> dict | None:
@@ -565,6 +584,15 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
     # Only an open position needs its entry time: it is what lets the watermark catch up on closed
     # candles the process may have missed, and what scopes the native-stop bookkeeping below.
     entry_time_ms = _last_entry_time_ms(store, bot_id) if bot.get("position_side") else None
+    was_fresh_launch = (
+        bot.get("last_candle_ms") is None
+        and not bot.get("position_side")
+        and last_exit_candle_ms is None
+    )
+    awaiting_reset = (
+        _awaiting_reset_sides(store, bot_id)
+        if not bot.get("position_side") and not was_fresh_launch else frozenset()
+    )
     decision = evaluate_live_signal(
         df,
         config,
@@ -576,6 +604,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         now_ms=now_ms,
         last_exit_candle_ms=last_exit_candle_ms,
         entry_time_ms=entry_time_ms,
+        wait_for_fresh_signal=was_fresh_launch,
+        awaiting_reset_sides=awaiting_reset,
     )
     apply(last_signal_summary=f"{decision.action}: {decision.reason}")
     if decision.updated_watermark is not None and bot.get("position_side"):
@@ -604,9 +634,41 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         # One event per *candle*, not per poll: at a 15 s interval an hourly bot would otherwise
         # write 240 identical "nothing happened" rows per candle.
         if decision.reason != "already_evaluated":
-            record_event("tick", f"No action ({decision.reason})",
-                         data={"reason": decision.reason, "price": decision.reference_price,
-                               "indicators": decision.indicators_snapshot})
+            if was_fresh_launch and decision.reason == "waiting_for_next_signal":
+                active_list = list(decision.active_entry_sides)
+                if active_list:
+                    sides_label = "/".join(active_list)
+                    msg = (
+                        f"Launched mid-signal ({sides_label} already active); "
+                        f"waiting for next fresh signal"
+                    )
+                else:
+                    msg = "Launched flat; waiting for next closed candle signal"
+                record_event(
+                    "launch_armed",
+                    msg,
+                    data={
+                        "awaiting_reset_sides": active_list,
+                        "closed_candle_ms": decision.closed_candle_ms,
+                        "price": decision.reference_price,
+                        "indicators": decision.indicators_snapshot,
+                    },
+                )
+            else:
+                if awaiting_reset and set(decision.remaining_reset_sides) != awaiting_reset:
+                    cleared = sorted(awaiting_reset - set(decision.remaining_reset_sides))
+                    record_event(
+                        "signal_reset",
+                        f"Pre-launch {'/'.join(cleared)} signal cleared; armed for next fresh signal",
+                        data={
+                            "awaiting_reset_sides": list(decision.remaining_reset_sides),
+                            "cleared_sides": cleared,
+                            "closed_candle_ms": decision.closed_candle_ms,
+                        },
+                    )
+                record_event("tick", f"No action ({decision.reason})",
+                             data={"reason": decision.reason, "price": decision.reference_price,
+                                   "indicators": decision.indicators_snapshot})
     else:
         if decision.closes_position:
             # A rule exit belongs to the candle whose rules fired; a protective stop fires on the

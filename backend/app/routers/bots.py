@@ -418,8 +418,12 @@ def start_bot(bot_id: str, auth: BotAuthDep,
         if bot.get("status") == "running":
             return _response(bot)
         _require_no_live_conflict(mode, store, exclude_bot_id=bot_id, coin=bot_coin(bot))
-        updated = store.update_bot(
-            bot_id, {"status": "running", "consecutive_errors": 0, "last_error": None}) or bot
+        start_patch: dict = {"status": "running", "consecutive_errors": 0, "last_error": None}
+        # Re-launching an intentionally stopped flat bot waits for the next fresh signal instead of
+        # firing immediately on a candle that closed while it was stopped.
+        if bot.get("status") == "stopped" and not bot.get("position_side"):
+            start_patch["last_candle_ms"] = None
+        updated = store.update_bot(bot_id, start_patch) or bot
         store.add_event(bot_id, "started", f"Bot started in {mode} mode",
                         level="warning" if mode == "mainnet" else "info")
     return _response(updated)

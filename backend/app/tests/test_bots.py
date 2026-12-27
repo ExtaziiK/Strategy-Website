@@ -1111,8 +1111,21 @@ def test_paper_bot_full_lifecycle(api, fake_price, fake_candles):
     assert bot["paper_equity_usd"] == 1000.0
     assert api.get("/bots/status").json()["active_bots_count"] == 1
 
-    # Candle series ends below 100: the buy rule fires and a long opens at the live price.
+    # First tick after launch arms on the pre-launch candle without immediately opening mid-trend.
     fake_price["price"] = 90.0
+    armed = api.post(f"/bots/{bot_id}/tick", headers=AUTH)
+    assert armed.status_code == 200, armed.text
+    assert armed.json()["signal"]["action"] == "hold"
+    assert armed.json()["signal"]["reason"] == "waiting_for_next_signal"
+    assert armed.json()["bot"]["position_side"] is None
+    assert armed.json()["orders"] == []
+
+    # Once the pre-launch long condition resets on a newer candle, the next fresh signal opens.
+    fake_candles["df"] = candles([120.0] * 300, start="2024-01-01T01:00:00Z")
+    reset_tick = api.post(f"/bots/{bot_id}/tick", headers=AUTH).json()
+    assert reset_tick["signal"]["action"] == "hold" and reset_tick["signal"]["reason"] == "no_signal"
+
+    fake_candles["df"] = candles(LONG_CLOSES, start="2024-01-01T02:00:00Z")
     first = api.post(f"/bots/{bot_id}/tick", headers=AUTH)
     assert first.status_code == 200, first.text
     body = first.json()
@@ -1196,12 +1209,13 @@ def test_delete_refuses_a_running_bot_unless_forced(api):
     assert api.delete(f"/bots/{bot_id}?force=true", headers=AUTH).status_code == 200
 
 
-def test_stop_can_close_the_position(api, fake_price):
+def test_stop_can_close_the_position(api, fake_price, store):
     fake_price["price"] = 90.0
     bot_id = api.post("/bots/", headers=AUTH, json={
         "name": "stopper", "strategy_config": config(buy_rules=[rule(value=100.0)]).model_dump(),
         "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": 1})
     api.post(f"/bots/{bot_id}/tick", headers=AUTH)
     assert api.get(f"/bots/{bot_id}", headers=AUTH).json()["position_side"] == "long"
 
@@ -1232,6 +1246,7 @@ def test_daily_loss_circuit_breaker_flattens_and_pauses(api, fake_price, store):
         "name": "risky", "strategy_config": config(buy_rules=[rule(value=100.0)]).model_dump(),
         "capital_usd": 1000.0, "max_daily_loss_pct": 5.0, "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": 1})
     api.post(f"/bots/{bot_id}/tick", headers=AUTH)
     assert store.get_bot(bot_id)["position_side"] == "long"
 
@@ -1499,6 +1514,7 @@ def test_one_failing_bot_does_not_stop_the_others(api, monkeypatch, store, fake_
         "name": "good", "strategy_config": cfg, "auto_start": True}).json()["id"]
     bad = api.post("/bots/", headers=AUTH, json={
         "name": "bad", "strategy_config": cfg, "auto_start": True}).json()["id"]
+    store.update_bot(good, {"last_candle_ms": 1})
     store.update_bot(bad, {"config": {"timeframe": "nonsense"}})
 
     async def one_cycle():
@@ -1548,6 +1564,7 @@ def test_runner_enforces_cooldown_after_stop_and_reconcile(
                                   cooldown_candles=2).model_dump(),
         "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": candle_ms(df, 298)})
 
     opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
     assert opened.decision.action == "open_long"
@@ -1649,10 +1666,20 @@ def test_a_network_switch_does_not_carry_the_cooldown_into_the_new_network(
     # ...but the switch ends the scan, so mainnet sees no exit of its own to count from.
     assert bot_runner._last_exit_candle_ms(store, bot_id, "8h") is None
 
-    # Mainnet therefore takes the very next signal, instead of sitting out six 8H candles.
+    # The switch arms on the pre-launch candle without immediately jumping mid-trend, and does not
+    # carry the old network's cooldown into mainnet: once the next fresh signal fires, it opens.
     assert switched.bot["mode"] == "mainnet" and switched.bot["status"] == "running"
     assert switched.decision is not None, switched.events
-    assert switched.decision.action == "open_long" and switched.decision.reason == "buy_rule"
+    assert switched.decision.action == "hold"
+    assert switched.decision.reason == "waiting_for_next_signal"
+
+    # Advance one candle where the rule resets, then one where it fires fresh — no 6-candle cooldown.
+    df2 = candles(COOLDOWN_CLOSES + [150.0, 90.0], freq="8h")
+    fake_candles["df"] = df2
+    reset = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df2, 305) + 8 * HOUR_MS)
+    assert reset.decision.action == "hold" and reset.decision.reason == "no_signal"
+    reopened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df2, 306) + 8 * HOUR_MS)
+    assert reopened.decision.action == "open_long" and reopened.decision.reason == "buy_rule"
     assert store.get_bot(bot_id)["position_side"] == "long"
 
 
@@ -1670,6 +1697,7 @@ def test_runner_arms_the_profit_lock_then_closes_a_long_on_the_pullback(
                                   breakeven_offset_pct=1.0, cooldown_candles=2).model_dump(),
         "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": candle_ms(df, 298)})
 
     opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
     assert opened.decision.action == "open_long"
@@ -1718,6 +1746,7 @@ def test_runner_arms_the_profit_lock_then_closes_a_short_on_the_bounce(
                                   cooldown_candles=2).model_dump(),
         "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": candle_ms(df, 298)})
 
     opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
     assert opened.decision.action == "open_short"
@@ -1773,6 +1802,7 @@ def test_runner_arms_the_profit_lock_from_a_candle_it_never_polled(
                                   breakeven_offset_pct=2.0).model_dump(),
         "auto_start": True,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": candle_ms(df, 298)})
 
     opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=base_ms + 30_000)
     assert opened.decision.action == "open_long"
@@ -1934,6 +1964,7 @@ def test_live_open_clamps_the_margin_to_the_withdrawable_balance(
         "name": "all-in", "mode": "testnet", "capital_usd": 1000.0, "leverage": 1.0,
         "max_position_usd": 5000.0, "max_daily_loss_pct": None, "strategy_config": cfg,
     }).json()["id"]
+    store.update_bot(bot_id, {"last_candle_ms": candle_ms(df, len(df) - 2)})
 
     opened = bot_runner.tick_bot_sync(bot_id, store, now_ms=last_ms(df) + HOUR_MS)
     assert opened.decision.action == "open_long"
@@ -2306,7 +2337,11 @@ def test_monitor_reports_a_healthy_in_sync_flagship_bot(api, store, fake_price, 
 
     bot_id = flagship_bot(api)
     # It has been live since two candles before the breakout, so the shadow window is meaningful.
-    store.update_bot(bot_id, {"status": "running", "created_at": iso_ms(candle_ms(df, 317))})
+    store.update_bot(bot_id, {
+        "status": "running",
+        "created_at": iso_ms(candle_ms(df, 317)),
+        "last_candle_ms": candle_ms(df, 318),
+    })
 
     opened = bot_runner.tick_bot_sync(bot_id, store)
     assert opened.decision.action == "open_long"
@@ -2604,3 +2639,148 @@ def test_hyperliquid_broker_cleans_502_html_and_retries_reads_only(monkeypatch):
     with pytest.raises(BrokerOrderError, match="502 Bad Gateway"):
         broker._call("Opening the position", failing_order)
     assert order_attempts["n"] == 1
+
+
+# ── Launch wait-for-next-signal ──────────────────────────────────────────────
+
+def test_bot_waits_for_next_signal_after_launch_mid_trend(api, store, fake_price, fake_candles):
+    """Launching while a signal is already active must not jump mid-trend; it waits for reset."""
+    # Closes: 299 warm-up at 150, then 2 bars at 90 (short active), 1 bar at 150 (reset), 1 bar at 90 (fresh).
+    df = candles([150.0] * 299 + [90.0, 90.0, 150.0, 90.0])
+    fake_candles["df"] = df
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "wait-short", "capital_usd": 1000.0, "max_daily_loss_pct": None,
+        "strategy_config": config(
+            direction="short",
+            short_rules=[rule(comparator="<", value=100.0)],
+            cover_rules=[rule(comparator=">", value=140.0)],
+        ).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    # Tick 1 (candle 299 closed at 90): baseline arms and records short as already active.
+    t1 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert t1.decision.action == "hold" and t1.decision.reason == "waiting_for_next_signal"
+    assert store.get_bot(bot_id)["position_side"] is None
+    armed_event = next(e for e in store.list_events(bot_id) if e["kind"] == "launch_armed")
+    assert armed_event["data"]["awaiting_reset_sides"] == ["short"]
+
+    # Tick 2 (candle 300 closed at 90 — STILL the same pre-launch downtrend): stays flat.
+    t2 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 301))
+    assert t2.decision.action == "hold" and t2.decision.reason == "waiting_for_next_signal"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+    # Tick 3 (candle 301 closed at 150 — pre-launch short signal clears): logs signal_reset.
+    fake_price["price"] = 150.0
+    t3 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 302))
+    assert t3.decision.action == "hold" and t3.decision.reason == "no_signal"
+    reset_event = next(e for e in store.list_events(bot_id) if e["kind"] == "signal_reset")
+    assert reset_event["data"]["cleared_sides"] == ["short"]
+    assert reset_event["data"]["awaiting_reset_sides"] == []
+
+    # Tick 4 (candle 302 closed at 90 — genuinely fresh short signal): opens short!
+    fake_price["price"] = 90.0
+    t4 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 302) + HOUR_MS)
+    assert t4.decision.action == "open_short" and t4.decision.reason == "short_rule"
+    assert store.get_bot(bot_id)["position_side"] == "short"
+
+
+def test_bot_launched_mid_short_still_takes_fresh_long_immediately(
+        api, store, fake_price, fake_candles):
+    """Suppressing a pre-launch short must never block a genuinely fresh long signal."""
+    # Candle 299: 90 (short active, long inactive). Candle 300: 200 (long fires fresh).
+    df = candles([120.0] * 299 + [90.0, 200.0])
+    fake_candles["df"] = df
+    fake_price["price"] = 90.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "fresh-opposite", "capital_usd": 1000.0, "max_daily_loss_pct": None,
+        "strategy_config": config(
+            direction="both",
+            buy_rules=[rule(comparator=">", value=180.0)],
+            short_rules=[rule(comparator="<", value=100.0)],
+        ).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    t1 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert t1.decision.action == "hold" and t1.decision.reason == "waiting_for_next_signal"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+    fake_price["price"] = 200.0
+    t2 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + HOUR_MS)
+    assert t2.decision.action == "open_long" and t2.decision.reason == "buy_rule"
+    assert store.get_bot(bot_id)["position_side"] == "long"
+
+
+def test_bot_launched_flat_waits_for_next_closed_candle(api, store, fake_price, fake_candles):
+    """Launched with no active signal: skips pre-launch candle, opens on the next closed candle."""
+    df = candles([150.0] * 300 + [90.0])
+    fake_candles["df"] = df
+    fake_price["price"] = 150.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "flat-launch", "capital_usd": 1000.0, "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(comparator="<", value=100.0)]).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    t1 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert t1.decision.action == "hold" and t1.decision.reason == "waiting_for_next_signal"
+    armed_event = next(e for e in store.list_events(bot_id) if e["kind"] == "launch_armed")
+    assert armed_event["data"]["awaiting_reset_sides"] == []
+
+    # Same candle again stays idempotent.
+    t1_again = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + 15_000)
+    assert t1_again.decision.reason == "already_evaluated"
+
+    # Very next closed candle triggers the buy rule -> opens immediately.
+    fake_price["price"] = 90.0
+    t2 = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300) + HOUR_MS)
+    assert t2.decision.action == "open_long" and t2.decision.reason == "buy_rule"
+
+
+def test_restarting_a_stopped_flat_bot_waits_for_next_signal(api, store, fake_price, fake_candles):
+    """Stopping a flat bot and starting it again resets the baseline so it waits for a fresh signal."""
+    df = candles([150.0] * 299 + [90.0, 90.0])
+    fake_candles["df"] = df
+    fake_price["price"] = 150.0
+    bot_id = api.post("/bots/", headers=AUTH, json={
+        "name": "restart-flat", "capital_usd": 1000.0, "max_daily_loss_pct": None,
+        "strategy_config": config(buy_rules=[rule(comparator="<", value=100.0)]).model_dump(),
+        "auto_start": True,
+    }).json()["id"]
+
+    # Arm at candle 298 (150), then stop the bot.
+    bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 299))
+    api.post(f"/bots/{bot_id}/stop", headers=AUTH)
+
+    # While stopped, candle 299 closed at 90 (buy active). Restarting must re-arm, not jump in!
+    restarted = api.post(f"/bots/{bot_id}/start", headers=AUTH).json()
+    assert restarted["status"] == "running"
+    assert restarted["last_candle_ms"] is None
+
+    fake_price["price"] = 90.0
+    t_after = bot_runner.tick_bot_sync(bot_id, store, now_ms=candle_ms(df, 300))
+    assert t_after.decision.action == "hold" and t_after.decision.reason == "waiting_for_next_signal"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+
+def test_monitor_parity_is_in_sync_while_waiting_for_pre_launch_signal_reset(
+        api, store, fake_price, monitor_market):
+    """A bot intentionally waiting for a pre-launch trend to clear must report In Sync, not drift."""
+    df = recent_candles(FLAGSHIP_BREAKOUT, freq="8h")
+    monitor_market["df"] = df
+    fake_price["price"] = 112.0
+
+    bot_id = flagship_bot(api)
+    store.update_bot(bot_id, {"status": "running"})
+
+    # First tick arms on the already-active breakout without opening.
+    armed = bot_runner.tick_bot_sync(bot_id, store)
+    assert armed.decision.action == "hold" and armed.decision.reason == "waiting_for_next_signal"
+    assert store.get_bot(bot_id)["position_side"] is None
+
+    body = api.get(f"/bots/{bot_id}/monitor", headers=AUTH).json()
+    assert body["parity"]["in_sync"] is True
+    assert body["parity"]["missed_trades"] == []
+    assert "pre-launch signal" in body["parity"]["detail"]

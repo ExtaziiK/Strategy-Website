@@ -58,6 +58,7 @@ from app.services.backtester import (
 )
 from app.services.bot_runner import (
     LIVE_MODES,
+    _awaiting_reset_sides,
     _last_entry_time_ms,
     _last_exit_candle_ms,
     _last_synced_sl_price,
@@ -244,7 +245,9 @@ def _executed_orders(orders: list[dict]) -> list[tuple[str, str, int | None, flo
 
 
 def _shadow_parity(bot: dict, config, closed_df, closed_times, window_start_ms: int | None,
-                   window_orders: list[dict], tf_ms: int) -> tuple[StrategyParity, list[MonitorAlert]]:
+                   window_orders: list[dict], tf_ms: int,
+                   awaiting_reset_sides: frozenset[str] = frozenset(),
+                   armed_after_ms: int | None = None) -> tuple[StrategyParity, list[MonitorAlert]]:
     """Re-run the strategy over the bot's live window and diff it against the real orders."""
     actual_side = bot.get("position_side") if bot.get("position_side") in ("long", "short") else None
     executed = _executed_orders(window_orders)
@@ -260,7 +263,16 @@ def _shadow_parity(bot: dict, config, closed_df, closed_times, window_start_ms: 
         parity.detail = "No market data available for a shadow comparison"
         return parity, alerts
 
+    if awaiting_reset_sides and not executed and actual_side is None:
+        parity.expected_side = None
+        parity.expected_trades = 0
+        parity.in_sync = True
+        parity.detail = "Waiting for the pre-launch signal to reset before opening a trade"
+        return parity, alerts
+
     start_ms = window_start_ms if window_start_ms is not None else int(closed_times[0])
+    if armed_after_ms is not None:
+        start_ms = max(start_ms, armed_after_ms)
     index = int(np.searchsorted(closed_times, start_ms, side="left"))
     first_order_ms = next((ts for _a, _s, ts, _p in executed if ts is not None), None)
     if first_order_ms is not None:
@@ -570,8 +582,22 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
         ))
 
     # -- parity ------------------------------------------------------------
+    awaiting_reset = _awaiting_reset_sides(store, bot_id) if position_side is None else frozenset()
+    armed_after_ms = None
+    for event in events:
+        if not in_window(event):
+            break
+        kind = event.get("kind")
+        if kind in ("signal_reset", "launch_armed"):
+            closed_ms = (event.get("data") or {}).get("closed_candle_ms")
+            if isinstance(closed_ms, int) and not isinstance(closed_ms, bool):
+                armed_after_ms = int(closed_ms) + tf_ms
+            break
     parity, parity_alerts = _shadow_parity(
-        bot, config, closed_df, closed_times, window_start_ms, window_orders, tf_ms)
+        bot, config, closed_df, closed_times, window_start_ms, window_orders, tf_ms,
+        awaiting_reset_sides=awaiting_reset,
+        armed_after_ms=armed_after_ms,
+    )
     alerts.extend(parity_alerts)
 
     # -- progress ----------------------------------------------------------
