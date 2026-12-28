@@ -27,6 +27,12 @@ export type Direction = "long" | "short" | "both";
 export type FundingMode = "off" | "fixed" | "historical";
 
 /**
+ * How much of the balance a new position commits (engine v7). "fixed_pct" is `position_size_pct`
+ * exactly; the other two only ever scale *down* from it, so `position_size_pct` is their cap.
+ */
+export type SizingMode = "fixed_pct" | "volatility_target" | "risk_per_trade";
+
+/**
  * Everything added after the first release is optional, so strategies saved by an older version
  * (which simply omit those keys) still load and edit cleanly.
  */
@@ -92,6 +98,24 @@ export interface StrategyConfig {
   news_block_short_above?: number | null;
   /** News Reactor: emergency-close open positions when adverse news score reaches ±this level (1..100). */
   news_emergency_exit_score?: number | null;
+  /** Dynamic position sizing (engine v7); absent (= "fixed_pct") on everything saved before it. */
+  sizing_mode?: SizingMode;
+  /** Annualised volatility target in % (`sizing_mode` "volatility_target"); `null` = off. */
+  target_vol_pct?: number | null;
+  /** Closed candles of log returns behind the realised volatility (2..500). */
+  vol_lookback_bars?: number;
+  /** % of equity lost if the tightest initial stop is hit (`sizing_mode` "risk_per_trade"); `null` = off. */
+  risk_per_trade_pct?: number | null;
+  /** % favourable move from entry that scales out a slice, once (engine v7); `null` = off. */
+  partial_tp_pct?: number | null;
+  /** % of the position closed by the partial take profit (5..95). */
+  partial_tp_size_pct?: number;
+  /** Arm the breakeven / profit-lock stop (at `breakeven_offset_pct`) on the runner once the partial fills. */
+  partial_tp_move_sl_to_be?: boolean;
+  /** Losing positions in a row that trigger the loss-streak pause (engine v7); 0 = off. */
+  max_consecutive_losses_pause?: number;
+  /** Candles new entries stay blocked once the loss-streak pause triggers; 0 = off. */
+  loss_pause_candles?: number;
 }
 
 export interface StrategySummary {
@@ -125,6 +149,7 @@ export type ExitReason =
   | "news_shock"
   | "max_drawdown"
   | "liquidation"
+  | "partial_tp"
   | "end_of_data";
 
 export interface TradeRecord {
@@ -136,6 +161,10 @@ export interface TradeRecord {
   pnl_pct: number;
   /** Absent on results produced before engine v3; those runs are long-only. */
   side?: "long" | "short";
+  /**
+   * "partial_tp" (engine v7) is one scaled-out slice of a position that stayed open: its pnl /
+   * pnl_pct / funding_pnl cover that slice only, and the runner is a record of its own.
+   */
   exit_reason?: ExitReason | string | null;
   /** Entry signal type and human-readable trigger descriptions for chart hover tooltips. */
   entry_reason?: string | null;
@@ -179,6 +208,10 @@ export interface BacktestResult {
   short_trades?: number;
   /** Positions wiped out by the isolated-margin liquidation. */
   liquidations?: number;
+  /** Times the partial take profit scaled out of a position (engine v7). */
+  partial_exits?: number;
+  /** Times the consecutive-loss circuit breaker paused new entries (engine v7). */
+  loss_pauses?: number;
   /** The max-drawdown circuit breaker liquidated the position and stopped the run. */
   halted_by_drawdown?: boolean;
   drawdown_halt_date?: string | null;
@@ -251,7 +284,8 @@ export interface BacktestResponse {
    * Backend engine schema version: >= 2 supports intrabar stops, % trail, SL/TP, max DD, cooldown
    * and OR logic, >= 3 adds Long/Short and leverage, >= 4 adds the breakeven / profit-lock stop,
    * >= 5 adds slippage, funding rates, and multi-timeframe rules, >= 6 adds pro indicators,
-   * confirm bars, ATR SL/TP, time stops, and the news reactor.
+   * confirm bars, ATR SL/TP, time stops, and the news reactor, >= 7 adds HMA / EMA slope /
+   * Keltner width / OBV, dynamic position sizing, the partial take profit and the loss-streak pause.
    */
   engine_version?: number;
   coin?: CoinSymbol;
@@ -266,9 +300,17 @@ export interface BacktestResponse {
   stop_loss?: (number | null)[];
   take_profit?: (number | null)[];
   breakeven_stop?: (number | null)[];
+  /** Pending partial take-profit level (engine v7), up to and including the candle it fills on. */
+  partial_tp?: (number | null)[];
   /** Notable crypto/macro news events inside the backtest window when news indicators/guardrails are used. */
   news_events?: NewsEventRecord[];
 }
+
+export const SIZING_MODES = [
+  { value: "fixed_pct", label: "Fixed %" },
+  { value: "volatility_target", label: "Volatility target" },
+  { value: "risk_per_trade", label: "Risk per trade" },
+] as const;
 
 export const DIRECTIONS = [
   { value: "long", label: "Long only" },
@@ -348,5 +390,14 @@ export function defaultConfig(): StrategyConfig {
     news_block_long_below: null,
     news_block_short_above: null,
     news_emergency_exit_score: null,
+    sizing_mode: "fixed_pct",
+    target_vol_pct: null,
+    vol_lookback_bars: 20,
+    risk_per_trade_pct: null,
+    partial_tp_pct: null,
+    partial_tp_size_pct: 50,
+    partial_tp_move_sl_to_be: false,
+    max_consecutive_losses_pause: 0,
+    loss_pause_candles: 0,
   };
 }

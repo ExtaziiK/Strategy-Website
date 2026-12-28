@@ -137,6 +137,23 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
       title: "How far the average trade ran against you, and how far in your favour, before it closed",
     });
   }
+  // Engine v7 counters: only worth a row once the feature actually fired in this run.
+  const partialExits = result.partial_exits ?? 0;
+  const lossPauses = result.loss_pauses ?? 0;
+  if (partialExits > 0) {
+    stats.push({
+      label: "Partial exits",
+      value: String(partialExits),
+      title: "Times the partial take profit scaled out of a position; each slice is listed as a trade of its own",
+    });
+  }
+  if (lossPauses > 0) {
+    stats.push({
+      label: "Loss pauses",
+      value: String(lossPauses),
+      title: "Times a losing streak triggered the pause on new entries",
+    });
+  }
   stats.push({ label: "Fees paid", value: formatUsd(result.total_fees), title: "Exchange fees on entries and exits" });
   if (funding !== 0) {
     stats.push({

@@ -466,6 +466,74 @@ export const TEMPLATES: Template[] = [
       news_emergency_exit_score: 70,
     },
   },
+  {
+    key: "hull-trend-partial-scaleout-ls",
+    name: "Hull Trend + Partial Scale-Out (L+S) · v7",
+    description:
+      "Low-lag Hull MA 20/50 crossovers, taken only while the 50 EMA has sloped the same way for 2 bars. Banks half the position at +6%, moves the runner's stop to +0.5%, and sizes every trade to a 40% annualised volatility target.",
+    config: {
+      ...base,
+      timeframe: "4h",
+      lookback_days: 1095,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 1,
+      buy_rules: [rule("hma", "crosses_above", "hma_50", 20)],
+      sell_rules: [rule("hma", "crosses_below", "hma_50", 20)],
+      filters: [rule("ema_slope", ">", 0, 50, 0, { confirm_bars: 2 })],
+      short_rules: [rule("hma", "crosses_below", "hma_50", 20)],
+      cover_rules: [rule("hma", "crosses_above", "hma_50", 20)],
+      short_filters: [rule("ema_slope", "<", 0, 50, 0, { confirm_bars: 2 })],
+      // A volatility-adjusted hard stop guards the full position until the partial fills.
+      stop_loss_atr: 2.5,
+      trailing_stop_atr_period: 14,
+      partial_tp_pct: 6,
+      partial_tp_size_pct: 50,
+      partial_tp_move_sl_to_be: true,
+      // No profit-lock trigger: this offset is only the runner's stop once the partial has filled.
+      breakeven_offset_pct: 0.5,
+      sizing_mode: "volatility_target",
+      target_vol_pct: 40,
+      vol_lookback_bars: 42, // one week of 4h candles
+      position_size_pct: 100, // the cap the volatility target scales down from
+    },
+  },
+  {
+    key: "keltner-squeeze-obv-breakout-ls",
+    name: "Keltner Squeeze + OBV Breakout (L+S) · v7",
+    description:
+      "Trades the release of a TTM-style squeeze (Bollinger width breaking out above Keltner width) in the direction On-Balance Volume and the 20 EMA agree on. Risks 1% of equity per trade against a 2× ATR stop, and pauses for 3 days after 4 straight losses.",
+    config: {
+      ...base,
+      timeframe: "4h",
+      lookback_days: 1095,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 1,
+      buy_rules: [
+        rule("bb_width", "crosses_above", "keltner_width_20", 20),
+        rule("obv", ">", "obv_ema_20"),
+        rule("price", ">", "ema_20"),
+      ],
+      sell_rules: [rule("price", "<", "ema_20", undefined, 0, { confirm_bars: 2 })],
+      short_rules: [
+        rule("bb_width", "crosses_above", "keltner_width_20", 20),
+        rule("obv", "<", "obv_ema_20"),
+        rule("price", "<", "ema_20"),
+      ],
+      cover_rules: [rule("price", ">", "ema_20", undefined, 0, { confirm_bars: 2 })],
+      // The 2× ATR stop is the tightest initial stop, so it is what risk-per-trade sizes against.
+      stop_loss_atr: 2,
+      take_profit_atr: 6,
+      trailing_stop_atr: 3,
+      trailing_stop_atr_period: 14,
+      sizing_mode: "risk_per_trade",
+      risk_per_trade_pct: 1,
+      position_size_pct: 100, // the cap risk-per-trade sizing scales down from
+      max_consecutive_losses_pause: 4,
+      loss_pause_candles: 18, // three days of 4h candles
+    },
+  },
 ];
 
 export function findTemplate(key: string | null | undefined): Template | undefined {

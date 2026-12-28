@@ -37,6 +37,14 @@ export const ALLOWED_CONFIG_PARAMS = [
   "leverage",
   "max_drawdown_pct",
   "position_size_pct",
+  // Engine v7. A sizing knob only moves the result while its `sizing_mode` is selected.
+  "partial_tp_pct",
+  "partial_tp_size_pct",
+  "target_vol_pct",
+  "vol_lookback_bars",
+  "risk_per_trade_pct",
+  "max_consecutive_losses_pause",
+  "loss_pause_candles",
 ] as const;
 
 export type ConfigParamField = (typeof ALLOWED_CONFIG_PARAMS)[number];

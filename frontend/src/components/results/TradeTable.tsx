@@ -31,8 +31,12 @@ const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn"
   news_shock: { label: "News shock", tone: "down" },
   max_drawdown: { label: "Max drawdown", tone: "warn" },
   liquidation: { label: "Liquidation", tone: "down" },
+  // A scaled-out slice of a position that stayed open (engine v7); the runner is its own row.
+  partial_tp: { label: "Partial TP", tone: "up" },
   end_of_data: { label: "End of data", tone: "warn" },
 };
+
+const PARTIAL_TITLE = "Partial take profit: a slice of this position was closed here and the rest stayed open as the next trade";
 
 function csvCell(value: unknown): string {
   const s = String(value ?? "").replace(/\r?\n/g, " | ");
@@ -199,6 +203,7 @@ export function TradeTable({
           <tbody>
             {visible.map((t) => {
               const reason = REASONS[t.exit_reason ?? ""];
+              const partial = t.exit_reason === "partial_tp";
               const tone = t.pnl > 0 ? "text-up" : t.pnl < 0 ? "text-down" : "text-muted";
               return (
                 <tr
@@ -266,8 +271,15 @@ export function TradeTable({
                       )}
                     </td>
                   )}
-                  <td className={TD} title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : undefined}>
-                    {reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}
+                  <td className={TD} title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : partial ? PARTIAL_TITLE : undefined}>
+                    {reason ? (
+                      // Dashed: a partial fill, never mistaken for the solid full-exit badges beside it.
+                      <Badge tone={reason.tone} className={partial ? "border-dashed" : undefined}>
+                        {reason.label}
+                      </Badge>
+                    ) : (
+                      <span className="text-faint">—</span>
+                    )}
                   </td>
                 </tr>
               );

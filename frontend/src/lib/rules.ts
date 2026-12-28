@@ -1,7 +1,14 @@
 import { coinOf, type CoinSymbol } from "./coins";
 import { formatNumber, splitTimeframe } from "./format";
 import { detectPeriodMode, type PeriodMode } from "./period-windows";
-import { DIRECTIONS, type Direction, type FundingMode, type StrategyConfig, type StrategyRule } from "./types";
+import {
+  DIRECTIONS,
+  type Direction,
+  type FundingMode,
+  type SizingMode,
+  type StrategyConfig,
+  type StrategyRule,
+} from "./types";
 
 // Period windows live in their own module, but stay importable from here (where they started).
 export * from "./period-windows";
@@ -24,6 +31,7 @@ export const INDICATOR_GROUPS: IndicatorGroup[] = [
       { value: "price", label: "Price" },
       { value: "ema", label: "EMA" },
       { value: "sma", label: "SMA" },
+      { value: "hma", label: "Hull MA (HMA)" },
       { value: "vwap", label: "VWAP (rolling)" },
       { value: "supertrend", label: "Supertrend" },
       { value: "bb_upper", label: "Bollinger Upper" },
@@ -51,20 +59,29 @@ export const INDICATOR_GROUPS: IndicatorGroup[] = [
       { value: "mfi", label: "Money Flow Index (MFI)" },
       { value: "cmf", label: "Chaikin Money Flow" },
       { value: "roc", label: "Rate of Change %" },
+      { value: "ema_slope", label: "EMA Slope (%/bar)" },
       { value: "zscore", label: "Z-Score" },
     ],
   },
   {
-    label: "Volatility, Trend & Volume",
+    label: "Volatility & Trend Strength",
     options: [
       { value: "supertrend_dir", label: "Supertrend Direction (+1/−1)" },
       { value: "atr", label: "ATR" },
       { value: "atr_pct", label: "ATR % of Price" },
       { value: "bb_width", label: "Bollinger Width %" },
+      { value: "keltner_width", label: "Keltner Width %" },
       { value: "bb_pct_b", label: "Bollinger %B" },
       { value: "adx", label: "ADX" },
-      { value: "volume_ratio", label: "Volume Ratio" },
       { value: "drawdown", label: "Drawdown from High %" },
+    ],
+  },
+  {
+    label: "Volume",
+    options: [
+      { value: "volume_ratio", label: "Volume Ratio" },
+      { value: "obv", label: "On-Balance Volume (OBV)" },
+      { value: "obv_ema", label: "OBV EMA" },
     ],
   },
   {
@@ -132,6 +149,11 @@ export const DEFAULT_PERIODS: Record<string, number> = {
   bb_width: 20,
   bb_pct_b: 20,
   zscore: 20,
+  // Engine v7
+  hma: 20,
+  ema_slope: 20,
+  keltner_width: 20,
+  obv_ema: 20,
 };
 
 export const PERIOD_INDICATORS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_PERIODS));
@@ -180,6 +202,7 @@ export type ValueKind =
   | "price"
   | "ema"
   | "sma"
+  | "hma"
   | "vwap"
   | "supertrend"
   | "supertrend_dir"
@@ -208,8 +231,12 @@ export type ValueKind =
   | "bb_pct_b"
   | "adx"
   | "roc"
+  | "ema_slope"
   | "zscore"
+  | "keltner_width"
   | "volume_ratio"
+  | "obv"
+  | "obv_ema"
   | "drawdown"
   | "fear_greed"
   | "funding_rate"
@@ -228,6 +255,7 @@ const KIND_LABELS: Record<ValueKind, string> = {
   price: "Price",
   ema: "EMA",
   sma: "SMA",
+  hma: "HMA",
   vwap: "VWAP",
   supertrend: "Supertrend",
   supertrend_dir: "Supertrend Dir",
@@ -256,8 +284,12 @@ const KIND_LABELS: Record<ValueKind, string> = {
   bb_pct_b: "Bollinger %B",
   adx: "ADX",
   roc: "Rate of Change %",
+  ema_slope: "EMA Slope %",
   zscore: "Z-Score",
+  keltner_width: "Keltner Width %",
   volume_ratio: "Volume Ratio",
+  obv: "OBV",
+  obv_ema: "OBV EMA",
   drawdown: "Drawdown from High %",
   fear_greed: "Fear & Greed Index",
   funding_rate: "Funding Rate %/8h",
@@ -285,12 +317,14 @@ export type Family =
   | "cmf"
   | "atr"
   | "atr_pct"
-  | "bb_width"
+  | "band_width"
   | "bb_pct_b"
   | "adx"
   | "roc"
+  | "ema_slope"
   | "zscore"
   | "volume_ratio"
+  | "obv"
   | "drawdown"
   | "fear_greed"
   | "funding_rate"
@@ -307,6 +341,7 @@ const FAMILIES: Record<string, Family> = {
   price: "price",
   ema: "price",
   sma: "price",
+  hma: "price",
   vwap: "price",
   supertrend: "price",
   supertrend_dir: "supertrend_dir",
@@ -331,12 +366,18 @@ const FAMILIES: Record<string, Family> = {
   cmf: "cmf",
   atr: "atr",
   atr_pct: "atr_pct",
-  bb_width: "bb_width",
+  // Both widths are % of their own midline, so a TTM-style squeeze (BB inside Keltner) compares them.
+  bb_width: "band_width",
+  keltner_width: "band_width",
   bb_pct_b: "bb_pct_b",
   adx: "adx",
   roc: "roc",
+  ema_slope: "ema_slope",
   zscore: "zscore",
   volume_ratio: "volume_ratio",
+  // OBV's level is relative to wherever the window starts, so it is compared with its own average.
+  obv: "obv",
+  obv_ema: "obv",
   drawdown: "drawdown",
   fear_greed: "fear_greed",
   funding_rate: "funding_rate",
@@ -361,6 +402,7 @@ const FAMILY_KINDS: Record<Family, ValueKind[]> = {
     "price",
     "ema",
     "sma",
+    "hma",
     "vwap",
     "supertrend",
     "bb_upper",
@@ -383,12 +425,14 @@ const FAMILY_KINDS: Record<Family, ValueKind[]> = {
   cmf: ["number", "cmf"],
   atr: ["number", "atr"],
   atr_pct: ["number", "atr_pct"],
-  bb_width: ["number", "bb_width"],
+  band_width: ["number", "bb_width", "keltner_width"],
   bb_pct_b: ["number", "bb_pct_b"],
   adx: ["number", "adx"],
   roc: ["number", "roc"],
+  ema_slope: ["number", "ema_slope"],
   zscore: ["number", "zscore"],
   volume_ratio: ["number", "volume_ratio"],
+  obv: ["number", "obv", "obv_ema"],
   drawdown: ["number", "drawdown"],
   fear_greed: ["number"],
   funding_rate: ["number"],
@@ -428,6 +472,7 @@ const PLAIN_SERIES: ReadonlySet<string> = new Set([
   "month_of_year",
   "day_of_week",
   "day_of_month",
+  "obv",
 ]);
 
 export interface ParsedValue {
@@ -454,7 +499,7 @@ export function buildValue(kind: ValueKind, period: number, number: number): num
 }
 
 /** A slower period reads better as a comparison target than the indicator's own default. */
-const COMPARE_PERIODS: Record<string, number> = { ema: 50, sma: 200 };
+const COMPARE_PERIODS: Record<string, number> = { ema: 50, sma: 200, hma: 50 };
 
 const comparePeriod = (kind: string) => COMPARE_PERIODS[kind] ?? DEFAULT_PERIODS[kind] ?? 14;
 
@@ -481,8 +526,12 @@ function defaultThreshold(indicator: string): number {
       return 0;
     case "atr_pct":
       return 2;
-    case "bb_width":
+    case "band_width":
       return 5;
+    case "ema_slope":
+      return 0;
+    case "obv":
+      return 0;
     case "bb_pct_b":
       return 20;
     case "zscore":
@@ -536,6 +585,7 @@ const DEFAULT_RULES: Record<string, [comparator: string, value: number | string]
   price: ["crosses_above", "ema_50"],
   ema: ["crosses_above", "ema_50"],
   sma: ["crosses_above", "sma_200"],
+  hma: ["crosses_above", "hma_50"],
   vwap: ["<", "price"],
   supertrend: ["<", "price"],
   supertrend_dir: [">", 0],
@@ -559,13 +609,18 @@ const DEFAULT_RULES: Record<string, [comparator: string, value: number | string]
   mfi: ["<", 20],
   cmf: [">", 0],
   roc: [">", 0],
+  ema_slope: [">", 0],
   zscore: ["<", -2],
   atr: [">", 500],
   atr_pct: [">", 2],
   bb_width: ["<", 5],
+  // Keltner wider than Bollinger = the bands sit inside the channel: a volatility squeeze.
+  keltner_width: [">", "bb_width_20"],
   bb_pct_b: ["<", 10],
   adx: [">", 25],
   volume_ratio: [">", 1.5],
+  obv: ["crosses_above", "obv_ema_20"],
+  obv_ema: ["<", "obv"],
   drawdown: [">", 20],
   fear_greed: ["<", 25],
   funding_rate: ["<", 0],
@@ -602,6 +657,7 @@ const SERIES_LABELS: Record<string, string> = {
   price: "Price",
   ema: "EMA",
   sma: "SMA",
+  hma: "HMA",
   vwap: "VWAP",
   supertrend: "Supertrend",
   supertrend_dir: "Supertrend Dir",
@@ -630,8 +686,12 @@ const SERIES_LABELS: Record<string, string> = {
   bb_pct_b: "BB %B",
   adx: "ADX",
   roc: "ROC",
+  ema_slope: "EMA Slope",
   zscore: "Z-Score",
+  keltner_width: "Keltner Width",
   volume_ratio: "Volume Ratio",
+  obv: "OBV",
+  obv_ema: "OBV EMA",
   drawdown: "Drawdown",
   fear_greed: "Fear & Greed",
   funding_rate: "Funding Rate",
@@ -740,7 +800,21 @@ function protectiveExits(config: StrategyConfig): string[] {
         ? `profit-lock +${formatNumber(config.breakeven_trigger_pct)}% → +${formatNumber(config.breakeven_offset_pct)}%`
         : `breakeven at +${formatNumber(config.breakeven_trigger_pct)}%`
       : "",
+    partialTpText(config),
   ].filter(Boolean);
+}
+
+/** "scale out 50% at +4%, runner stop to breakeven"; `""` while the partial take profit is off. */
+function partialTpText(config: StrategyConfig): string {
+  const trigger = positive(config.partial_tp_pct);
+  if (trigger === null) return "";
+  const size = partialSize(config.partial_tp_size_pct);
+  let text = `scale out ${formatNumber(size)}% at +${formatNumber(trigger)}%`;
+  if (config.partial_tp_move_sl_to_be) {
+    const offset = nonNegative(config.breakeven_offset_pct, 0);
+    text += offset > 0 ? `, runner stop to +${formatNumber(offset)}%` : ", runner stop to breakeven";
+  }
+  return text;
 }
 
 /** Everything that can close a long position, as one readable line. */
@@ -793,7 +867,21 @@ export function riskBadges(config: StrategyConfig): string[] {
         : `BE +${formatNumber(config.breakeven_trigger_pct)}%`,
     );
   }
+  const partialTp = positive(config.partial_tp_pct);
+  if (partialTp !== null) {
+    const size = formatNumber(partialSize(config.partial_tp_size_pct));
+    badges.push(`Scale-out ${size}% at +${formatNumber(partialTp)}%${config.partial_tp_move_sl_to_be ? " → BE" : ""}`);
+  }
+  const sizing = asSizingMode(config.sizing_mode);
+  if (sizing === "volatility_target" && positive(config.target_vol_pct) !== null) {
+    badges.push(`Vol target ${formatNumber(config.target_vol_pct as number)}%`);
+  } else if (sizing === "risk_per_trade" && positive(config.risk_per_trade_pct) !== null) {
+    badges.push(`Risk ${formatNumber(config.risk_per_trade_pct as number)}%/trade`);
+  }
   if (config.max_drawdown_pct) badges.push(`Max DD ${formatNumber(config.max_drawdown_pct)}%`);
+  const pauseAfter = count(config.max_consecutive_losses_pause);
+  const pauseFor = count(config.loss_pause_candles);
+  if (pauseAfter > 0 && pauseFor > 0) badges.push(`Pause ${pauseFor} after ${pauseAfter} losses`);
   if (config.cooldown_candles) badges.push(`Cooldown ${config.cooldown_candles}`);
   if (config.slippage_pct) badges.push(`Slip ${formatNumber(config.slippage_pct)}%`);
   if (config.funding_mode === "historical") badges.push("Funding Hist");
@@ -837,7 +925,16 @@ type DraftOnly =
   | "time_stop_candles"
   | "news_block_long_below"
   | "news_block_short_above"
-  | "news_emergency_exit_score";
+  | "news_emergency_exit_score"
+  | "sizing_mode"
+  | "target_vol_pct"
+  | "vol_lookback_bars"
+  | "risk_per_trade_pct"
+  | "partial_tp_pct"
+  | "partial_tp_size_pct"
+  | "partial_tp_move_sl_to_be"
+  | "max_consecutive_losses_pause"
+  | "loss_pause_candles";
 
 /** Like `StrategyConfig`, but every field the form edits is present (never undefined). */
 export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
@@ -870,6 +967,16 @@ export interface DraftConfig extends Omit<StrategyConfig, DraftOnly> {
   slippage_pct: number;
   funding_mode: FundingMode;
   funding_rate_8h: number;
+  sizing_mode: SizingMode;
+  /** Kept while another sizing mode is selected, so switching back restores it. */
+  target_vol_pct: number | null;
+  vol_lookback_bars: number;
+  risk_per_trade_pct: number | null;
+  partial_tp_pct: number | null;
+  partial_tp_size_pct: number;
+  partial_tp_move_sl_to_be: boolean;
+  max_consecutive_losses_pause: number;
+  loss_pause_candles: number;
 }
 
 export interface Draft {
@@ -914,6 +1021,17 @@ const asFundingMode = (value: string | null | undefined): FundingMode =>
 /** 0 is a valid setting here (perfect fills / zero funding), so `positive` is the wrong filter. */
 const nonNegative = (value: number | null | undefined, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+
+const asSizingMode = (value: string | null | undefined): SizingMode =>
+  value === "volatility_target" || value === "risk_per_trade" ? value : "fixed_pct";
+
+/** Size of the partial take profit as the engine reads it: 50% by default, clamped to 5–95%. */
+const partialSize = (value: number | null | undefined): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(95, Math.max(5, value)) : 50;
+
+/** Kept as saved (even if out of range) so validation can point at it; only junk falls back. */
+const finiteOr = (value: number | null | undefined, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? value : fallback;
 
 export function toDraft(name: string, config: StrategyConfig): Draft {
   return {
@@ -961,6 +1079,15 @@ export function toDraft(name: string, config: StrategyConfig): Draft {
         typeof config.funding_rate_8h === "number" && Number.isFinite(config.funding_rate_8h)
           ? config.funding_rate_8h
           : 0.01,
+      sizing_mode: asSizingMode(config.sizing_mode),
+      target_vol_pct: positive(config.target_vol_pct),
+      vol_lookback_bars: Math.round(finiteOr(config.vol_lookback_bars, 20)),
+      risk_per_trade_pct: positive(config.risk_per_trade_pct),
+      partial_tp_pct: positive(config.partial_tp_pct),
+      partial_tp_size_pct: finiteOr(config.partial_tp_size_pct, 50),
+      partial_tp_move_sl_to_be: config.partial_tp_move_sl_to_be === true,
+      max_consecutive_losses_pause: count(config.max_consecutive_losses_pause),
+      loss_pause_candles: count(config.loss_pause_candles),
     },
   };
 }
@@ -989,6 +1116,9 @@ export function fromDraft(draft: Draft): StrategyConfig {
   const c = draft.config;
   const [amount, unit] = splitTimeframe(c.timeframe);
   const useDates = draft.periodMode !== "lookback";
+  // "Move stop to breakeven" belongs to the partial take profit; with it off the flag is noise.
+  const moveRunnerToBe = c.partial_tp_pct !== null && c.partial_tp_move_sl_to_be;
+  const pauseOn = c.max_consecutive_losses_pause > 0 && c.loss_pause_candles > 0;
   return {
     buy_rules: c.buy_rules.map(stripRule),
     sell_rules: c.sell_rules.map(stripRule),
@@ -1024,11 +1154,23 @@ export function fromDraft(draft: Draft): StrategyConfig {
     max_drawdown_pct: c.max_drawdown_pct,
     cooldown_candles: c.cooldown_candles,
     breakeven_trigger_pct: c.breakeven_trigger_pct,
-    // The backend rejects an offset >= the trigger, so a disabled trigger always sends 0.
-    breakeven_offset_pct: c.breakeven_trigger_pct !== null ? c.breakeven_offset_pct : 0,
+    // The backend rejects an offset >= the trigger, so a disabled trigger sends 0 — unless the
+    // partial take profit arms the breakeven stop on its runner, which sits at this same offset.
+    breakeven_offset_pct: c.breakeven_trigger_pct !== null || moveRunnerToBe ? c.breakeven_offset_pct : 0,
     slippage_pct: c.slippage_pct,
     funding_mode: c.funding_mode,
     funding_rate_8h: c.funding_rate_8h,
+    sizing_mode: c.sizing_mode,
+    // A sizing knob only means something under its own mode; the other one goes out as "off".
+    target_vol_pct: c.sizing_mode === "volatility_target" ? c.target_vol_pct : null,
+    vol_lookback_bars: c.vol_lookback_bars,
+    risk_per_trade_pct: c.sizing_mode === "risk_per_trade" ? c.risk_per_trade_pct : null,
+    partial_tp_pct: c.partial_tp_pct,
+    partial_tp_size_pct: c.partial_tp_size_pct,
+    partial_tp_move_sl_to_be: moveRunnerToBe,
+    // The pause needs both halves; one on its own is "off" to the engine, so send it as off.
+    max_consecutive_losses_pause: pauseOn ? c.max_consecutive_losses_pause : 0,
+    loss_pause_candles: pauseOn ? c.loss_pause_candles : 0,
   };
 }
 

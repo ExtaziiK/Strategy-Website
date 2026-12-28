@@ -20,11 +20,24 @@ import {
   DIRECTIONS,
   EXCHANGES,
   MAX_LEVERAGE,
+  SIZING_MODES,
   TIMEFRAME_UNITS,
   type Direction,
   type FundingMode,
+  type SizingMode,
 } from "@/lib/types";
-import type { FormErrors } from "@/lib/validate";
+import {
+  MAX_LOSS_PAUSE_CANDLES,
+  MAX_LOSS_STREAK,
+  MAX_PARTIAL_TP_SIZE,
+  MAX_RISK_PER_TRADE_PCT,
+  MAX_TARGET_VOL_PCT,
+  MAX_VOL_LOOKBACK,
+  MIN_PARTIAL_TP_SIZE,
+  MIN_VOL_LOOKBACK,
+  draftWarnings,
+  type FormErrors,
+} from "@/lib/validate";
 import { PeriodPicker, type PeriodPatch } from "./PeriodPicker";
 import { RuleEditor } from "./RuleEditor";
 
@@ -123,6 +136,29 @@ const FUNDING_OPTIONS = [
   { value: "fixed" as const, label: "Fixed" },
   { value: "historical" as const, label: "Historical" },
 ];
+
+const SIZING_OPTIONS = SIZING_MODES.map((m) => ({ value: m.value as SizingMode, label: m.label }));
+
+/** What each sizing mode does, with the position size it is capped by. */
+function sizingHint(mode: SizingMode, cap: number): string {
+  if (mode === "volatility_target") {
+    return `Scales each position by target ÷ realised volatility: calm markets size up, wild ones size down. Capped at the ${cap}% position size.`;
+  }
+  if (mode === "risk_per_trade") {
+    return `Sizes each position so its tightest initial stop loses this share of equity. Capped at the ${cap}% position size.`;
+  }
+  return `Every trade commits the ${cap}% position size set under Asset & market.`;
+}
+
+/** Starting values when a mode is first picked: a moderate BTC-like vol target, a classic 1% risk. */
+const DEFAULT_TARGET_VOL_PCT = 40;
+const DEFAULT_RISK_PER_TRADE_PCT = 1;
+
+/** A non-blocking note under a control: the setting is valid, it just will not do what it looks like. */
+function Warning({ children }: { children?: string }) {
+  if (!children) return null;
+  return <p className="mt-1.5 text-[11px] leading-4 text-warn">{children}</p>;
+}
 
 /** A funding rate per 8h interval compounds three times a day, 1095 times a year. */
 function fundingApr(rate8h: number): string {
@@ -227,6 +263,16 @@ export function StrategyForm({
   const c = draft.config;
   const setConfig = (patch: Partial<DraftConfig>) => onChange({ ...draft, config: { ...c, ...patch } });
   const [amount, unit] = splitTimeframe(c.timeframe);
+  const warnings = draftWarnings(draft);
+  const pauseOn = c.max_consecutive_losses_pause > 0 || c.loss_pause_candles > 0;
+
+  // Picking a dynamic mode for the first time seeds its input, so it never starts empty.
+  const changeSizingMode = (sizing_mode: SizingMode) => {
+    const patch: Partial<DraftConfig> = { sizing_mode };
+    if (sizing_mode === "volatility_target" && c.target_vol_pct === null) patch.target_vol_pct = DEFAULT_TARGET_VOL_PCT;
+    if (sizing_mode === "risk_per_trade" && c.risk_per_trade_pct === null) patch.risk_per_trade_pct = DEFAULT_RISK_PER_TRADE_PCT;
+    setConfig(patch);
+  };
 
   const setPeriod = ({ periodMode, ...configPatch }: PeriodPatch) =>
     onChange({ ...draft, periodMode: periodMode ?? draft.periodMode, config: { ...c, ...configPatch } });
@@ -338,7 +384,7 @@ export function StrategyForm({
               onChange={(initial_balance) => setConfig({ initial_balance })}
             />
           </Field>
-          <Field label="Position size">
+          <Field label={c.sizing_mode === "fixed_pct" ? "Position size" : "Max position size"}>
             <NumberInput
               aria-label="Position size in percent of balance"
               suffix="%"
@@ -537,10 +583,10 @@ export function StrategyForm({
         title={
           <>
             <Icon name="shield" size={13} className="text-muted" />
-            Risk management
+            Risk & position sizing
           </>
         }
-        hint="Protective exits, applied on top of your exit conditions"
+        hint="How much each trade commits, and the protective exits applied on top of your exit conditions"
       >
         <div className="space-y-2">
           <div className="rounded-md border border-line bg-canvas/50 p-2.5">
@@ -590,6 +636,65 @@ export function StrategyForm({
               </div>
             )}
             {errors.leverage && <p className="mt-1.5 text-xs text-down">{errors.leverage}</p>}
+          </div>
+
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
+            <p className="text-xs font-medium text-fg">Position sizing</p>
+            <p className="mt-0.5 text-[11px] leading-4 text-faint">{sizingHint(c.sizing_mode, c.position_size_pct)}</p>
+            <Segmented
+              label="Position sizing mode"
+              value={c.sizing_mode}
+              onChange={changeSizingMode}
+              options={SIZING_OPTIONS}
+              className="mt-2 w-full [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5"
+            />
+            {c.sizing_mode === "volatility_target" && (
+              <div className="mt-2 grid grid-cols-2 gap-3">
+                <Field label="Target annual vol">
+                  <NumberInput
+                    aria-label="Annualised volatility target in percent"
+                    suffix="%"
+                    min={1}
+                    max={MAX_TARGET_VOL_PCT}
+                    step={5}
+                    value={c.target_vol_pct ?? DEFAULT_TARGET_VOL_PCT}
+                    onChange={(target_vol_pct) => setConfig({ target_vol_pct })}
+                  />
+                </Field>
+                <Field label="Lookback">
+                  <NumberInput
+                    aria-label="Realised volatility lookback in candles"
+                    integer
+                    min={MIN_VOL_LOOKBACK}
+                    max={MAX_VOL_LOOKBACK}
+                    suffix="bars"
+                    value={c.vol_lookback_bars}
+                    onChange={(vol_lookback_bars) => setConfig({ vol_lookback_bars })}
+                  />
+                </Field>
+              </div>
+            )}
+            {c.sizing_mode === "risk_per_trade" && (
+              <div className="mt-2">
+                <Field label="Risk per trade">
+                  <NumberInput
+                    aria-label="Percent of equity lost if the initial stop is hit"
+                    suffix="% of equity"
+                    min={0.1}
+                    max={MAX_RISK_PER_TRADE_PCT}
+                    step={0.25}
+                    value={c.risk_per_trade_pct ?? DEFAULT_RISK_PER_TRADE_PCT}
+                    onChange={(risk_per_trade_pct) => setConfig({ risk_per_trade_pct })}
+                  />
+                </Field>
+                <Warning>{warnings.risk_per_trade_pct}</Warning>
+              </div>
+            )}
+            {(errors.target_vol_pct ?? errors.vol_lookback_bars ?? errors.risk_per_trade_pct) && (
+              <p className="mt-1.5 text-xs text-down">
+                {errors.target_vol_pct ?? errors.vol_lookback_bars ?? errors.risk_per_trade_pct}
+              </p>
+            )}
           </div>
 
           <RiskRow
@@ -746,6 +851,75 @@ export function StrategyForm({
           </RiskRow>
 
           <RiskRow
+            label="Partial take profit"
+            hint="Scale out part of the position once price moves this far in your favour; the rest rides your other exits"
+            checked={c.partial_tp_pct !== null}
+            onToggle={(on) => setConfig({ partial_tp_pct: on ? 4 : null })}
+            error={errors.partial_tp_pct ?? errors.partial_tp_size_pct ?? errors.partial_tp_move_sl_to_be}
+          >
+            {c.partial_tp_pct !== null && (
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Trigger">
+                    <NumberInput
+                      aria-label="Favourable move in percent that triggers the partial take profit"
+                      prefix="+"
+                      suffix="%"
+                      min={0.1}
+                      max={10000}
+                      step={0.5}
+                      value={c.partial_tp_pct}
+                      onChange={(partial_tp_pct) => setConfig({ partial_tp_pct })}
+                    />
+                  </Field>
+                  <Field label="Scale-out size">
+                    <NumberInput
+                      aria-label="Percent of the position closed by the partial take profit"
+                      suffix="%"
+                      min={MIN_PARTIAL_TP_SIZE}
+                      max={MAX_PARTIAL_TP_SIZE}
+                      step={5}
+                      value={c.partial_tp_size_pct}
+                      onChange={(partial_tp_size_pct) => setConfig({ partial_tp_size_pct })}
+                    />
+                  </Field>
+                </div>
+                <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-fg">
+                  <input
+                    type="checkbox"
+                    checked={c.partial_tp_move_sl_to_be}
+                    onChange={(e) => setConfig({ partial_tp_move_sl_to_be: e.target.checked })}
+                    className="mt-0.5 cursor-pointer accent-brand"
+                  />
+                  <span className="leading-4">Move stop to breakeven after partial TP</span>
+                </label>
+                {c.partial_tp_move_sl_to_be &&
+                  (c.breakeven_trigger_pct !== null ? (
+                    <p className="mt-1 pl-5 text-[11px] leading-4 text-faint">
+                      The runner&apos;s stop sits at the profit-lock level (+{c.breakeven_offset_pct}% from entry)
+                    </p>
+                  ) : (
+                    <div className="mt-2 pl-5">
+                      <Field label="Runner stop at">
+                        <NumberInput
+                          aria-label="Profit in percent from entry where the runner's stop sits"
+                          prefix="+"
+                          suffix="%"
+                          min={0}
+                          max={999}
+                          step={0.5}
+                          value={c.breakeven_offset_pct}
+                          onChange={(breakeven_offset_pct) => setConfig({ breakeven_offset_pct })}
+                        />
+                      </Field>
+                    </div>
+                  ))}
+                <Warning>{warnings.partial_tp_pct}</Warning>
+              </>
+            )}
+          </RiskRow>
+
+          <RiskRow
             label="Trailing stop (ATR)"
             hint="Exit when price falls a multiple of ATR below its highest point since entry"
             checked={c.trailing_stop_atr !== null}
@@ -841,6 +1015,46 @@ export function StrategyForm({
             </div>
             {errors.time_stop_candles && <p className="mt-1.5 text-xs text-down">{errors.time_stop_candles}</p>}
           </div>
+
+          <RiskRow
+            label="Loss-streak pause"
+            hint="Block new entries for a while after a run of losing trades, then start counting again"
+            checked={pauseOn}
+            onToggle={(on) =>
+              setConfig(
+                on
+                  ? { max_consecutive_losses_pause: 3, loss_pause_candles: 24 }
+                  : { max_consecutive_losses_pause: 0, loss_pause_candles: 0 },
+              )
+            }
+            error={errors.max_consecutive_losses_pause ?? errors.loss_pause_candles}
+          >
+            {pauseOn && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="After losses in a row">
+                  <NumberInput
+                    aria-label="Consecutive losing trades that trigger the pause"
+                    integer
+                    min={1}
+                    max={MAX_LOSS_STREAK}
+                    value={c.max_consecutive_losses_pause}
+                    onChange={(max_consecutive_losses_pause) => setConfig({ max_consecutive_losses_pause })}
+                  />
+                </Field>
+                <Field label="Pause for">
+                  <NumberInput
+                    aria-label="Candles new entries stay blocked after the losing streak"
+                    integer
+                    min={1}
+                    max={MAX_LOSS_PAUSE_CANDLES}
+                    suffix="candles"
+                    value={c.loss_pause_candles}
+                    onChange={(loss_pause_candles) => setConfig({ loss_pause_candles })}
+                  />
+                </Field>
+              </div>
+            )}
+          </RiskRow>
 
           <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">

@@ -30,13 +30,15 @@ export function tradeSpans(times: number[], trades: TradeRecord[]): TradeSpans {
   const exit = new Int32Array(trades.length);
   const win = new Uint8Array(trades.length);
   const short = new Uint8Array(trades.length);
+  const partial = new Uint8Array(trades.length);
   trades.forEach((trade, i) => {
     entry[i] = owningCandle(times, Date.parse(trade.entry_date) / 1000);
     exit[i] = Math.max(entry[i], owningCandle(times, Date.parse(trade.exit_date) / 1000));
     win[i] = trade.pnl > 0 ? 1 : 0;
     short[i] = trade.side === "short" ? 1 : 0;
+    partial[i] = trade.exit_reason === "partial_tp" ? 1 : 0;
   });
-  return { entry, exit, win, short };
+  return { entry, exit, win, short, partial };
 }
 
 /** Drawdown from the running peak, in % (<= 0). */

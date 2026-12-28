@@ -50,7 +50,7 @@ import {
   type PositionDrawing,
   type ToolType,
 } from "./drawings/types";
-import { CHART, THIN, baseOptions, emaColor, lowerBound, smaColor } from "./theme";
+import { CHART, THIN, baseOptions, emaColor, hmaColor, lowerBound, smaColor } from "./theme";
 import { TradeLines, type TradeSpans } from "./trade-lines";
 import {
   activeTradeAt,
@@ -125,6 +125,8 @@ interface PaneSpec {
   precision: number;
   /** Price axis in dollars (ATR) instead of plain numbers. */
   money?: boolean;
+  /** Price axis in compact volume units (OBV: 1.2K, 3.4M, −5.6B). */
+  volume?: boolean;
   /** Legend readout. */
   format: (value: number) => string;
 }
@@ -180,6 +182,14 @@ function bandGroups(keys: string[], prefixes: string[]): { period: number; tf: s
 
 const decimals = (precision: number) => (value: number) => value.toFixed(precision);
 
+const COMPACT = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+/** "1.23M" / "−456.7K": OBV is a running sum of volume, so its raw digits say nothing. */
+const compact = (value: number) => (value < 0 ? `−${COMPACT.format(-value)}` : COMPACT.format(value));
+
+/** A signed % small enough that two decimals would flatten it (a one-bar EMA slope). */
+const signedPct = (digits: number) => (value: number) =>
+  `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}%`;
+
 /** Indicator columns referenced by the rules the engine evaluates (both sides when shorting). */
 function ruleColumns(config: StrategyConfig): Set<string> {
   const cols = new Set<string>();
@@ -227,8 +237,12 @@ function priceOverlays(keys: string[]): Overlay[] {
       parts: [{ key, label, color, style: htf ? LineStyle.Dashed : LineStyle.Solid, stepped: htf }],
     };
   };
-  keysWith(keys, "ema_").forEach((key, i) => overlays.push(single(key, emaColor(baseOf(key), i))));
+  // "ema_slope_*" shares the "ema_" stem but is a % change per bar, not a price: it has its own pane.
+  keysWith(keys, "ema_")
+    .filter((key) => !baseOf(key).startsWith("ema_slope_"))
+    .forEach((key, i) => overlays.push(single(key, emaColor(baseOf(key), i))));
   keysWith(keys, "sma_").forEach((key, i) => overlays.push(single(key, smaColor(i))));
+  keysWith(keys, "hma_").forEach((key, i) => overlays.push(single(key, hmaColor(i))));
   keysWith(keys, "vwap_").forEach((key) => overlays.push(single(key, CHART.vwap)));
   keysWith(keys, "supertrend_")
     .filter((key) => !baseOf(key).startsWith("supertrend_dir_"))
@@ -416,15 +430,33 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
-  const bbWidthKeys = keysWith(keys, "bb_width_");
-  if (bbWidthKeys.length) {
+  // Bollinger and Keltner width share one pane: both are % of their own midline, so a TTM-style
+  // squeeze (Bollinger width under Keltner width) reads as one line dipping below the other.
+  const bandWidthSeries: PaneSeries[] = [
+    ...keysWith(keys, "bb_width_").map((key) => ({ key, label: seriesLabel(key), color: CHART.bbWidth })),
+    ...keysWith(keys, "keltner_width_").map((key) => ({ key, label: seriesLabel(key), color: CHART.keltnerWidth })),
+  ];
+  if (bandWidthSeries.length) {
     panes.push({
-      id: "bb_width",
+      id: "band_width",
       kind: "lines",
-      series: bbWidthKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.bbWidth })),
-      levels: ruleLevels(config, ["bb_width"], []),
+      series: bandWidthSeries,
+      levels: ruleLevels(config, ["bb_width", "keltner_width"], []),
       precision: 2,
       format: (v) => `${v.toFixed(2)}%`,
+    });
+  }
+
+  const emaSlopeKeys = keysWith(keys, "ema_slope_");
+  if (emaSlopeKeys.length) {
+    panes.push({
+      id: "ema_slope",
+      kind: "lines",
+      series: emaSlopeKeys.map((key) => ({ key, label: seriesLabel(key), color: CHART.emaSlope })),
+      // The zero line is the whole point: above it the EMA is rising, below it falling.
+      levels: ruleLevels(config, ["ema_slope"], [0], [0]),
+      precision: 3,
+      format: signedPct(3),
     });
   }
 
@@ -560,6 +592,23 @@ function subPanes(data: BacktestResponse, config: StrategyConfig): PaneSpec[] {
     });
   }
 
+  // OBV and its EMA share one pane, so the crossovers the rules trade on are visible as crossings.
+  const obvSeries: PaneSeries[] = [
+    ...keysNamed(keys, "obv").map((key) => ({ key, label: seriesLabel(key), color: CHART.obv })),
+    ...keysWith(keys, "obv_ema_").map((key) => ({ key, label: seriesLabel(key), color: CHART.obvEma })),
+  ];
+  if (obvSeries.length) {
+    panes.push({
+      id: "obv",
+      kind: "lines",
+      series: obvSeries,
+      levels: ruleLevels(config, ["obv", "obv_ema"], []),
+      precision: 0,
+      volume: true,
+      format: compact,
+    });
+  }
+
   const volumeRatioKeys = keysWith(keys, "volume_ratio_");
   if (volumeRatioKeys.length) {
     panes.push({
@@ -662,6 +711,7 @@ function buildModel(data: BacktestResponse, config: StrategyConfig): Model {
   if (data.stop_loss) levels.push({ key: "stop_loss", label: "Stop loss", color: CHART.stopLoss, values: data.stop_loss });
   if (data.take_profit) levels.push({ key: "take_profit", label: "Take profit", color: CHART.takeProfit, values: data.take_profit });
   if (data.breakeven_stop) levels.push({ key: "breakeven_stop", label: "Profit lock", color: CHART.breakevenStop, values: data.breakeven_stop });
+  if (data.partial_tp) levels.push({ key: "partial_tp", label: "Partial TP", color: CHART.partialTp, values: data.partial_tp });
   const panes = subPanes(data, config);
   return {
     intraday: isIntraday(config.timeframe),
@@ -795,26 +845,33 @@ function mountChart(
   let labelled = trades.length <= labelLimit();
   // A short opens by selling (above the bar, fuchsia) and closes by buying it back (below the
   // bar, teal) — the mirror image of a long, so the two sides never read the same.
+  // A partial take profit (engine v7) closes a slice of a position that stays open: it shares the
+  // runner's entry (drawn once, by the runner) and marks its own exit in the partial-TP colour.
   const buildMarkers = (): SeriesMarker<Time>[] => {
     const out: SeriesMarker<Time>[] = [];
     for (let i = 0; i < trades.length; i++) {
       const short = trades[i].side === "short";
-      out.push({
-        time: time(entry[i]),
-        position: short ? "aboveBar" : "belowBar",
-        shape: "circle",
-        color: short ? CHART.short : CHART.buy,
-        text: labelled ? `$${formatPrice(trades[i].entry_price)}` : undefined,
-      });
+      const partial = model.spans.partial[i] === 1;
+      if (!partial) {
+        out.push({
+          time: time(entry[i]),
+          position: short ? "aboveBar" : "belowBar",
+          shape: "circle",
+          color: short ? CHART.short : CHART.buy,
+          text: labelled ? `$${formatPrice(trades[i].entry_price)}` : undefined,
+        });
+      }
       out.push({
         time: time(exit[i]),
         position: short ? "belowBar" : "aboveBar",
         shape: "circle",
-        color: short ? CHART.cover : CHART.sell,
+        color: partial ? CHART.partialTpMarker : short ? CHART.cover : CHART.sell,
         text: labelled ? `$${formatPrice(trades[i].exit_price)}` : undefined,
       });
     }
-    return out;
+    // The markers plugin binary-searches by time. A partial exit lands before its runner's entry
+    // in trade order, so restore time order (stable: same-candle reversals keep exit -> entry).
+    return out.sort((a, b) => (a.time as number) - (b.time as number));
   };
   const refreshMarkers = () => markers.setMarkers(showTrades ? buildMarkers() : []);
   refreshMarkers();
@@ -841,7 +898,11 @@ function mountChart(
   // ── Oscillator panes ────────────────────────────────────────────────────────
   model.panes.forEach((spec, index) => {
     const pane = index + 1;
-    const format = spec.money ? priceFormat : { type: "price" as const, precision: spec.precision, minMove: 1 / 10 ** spec.precision };
+    const format = spec.money
+      ? priceFormat
+      : spec.volume
+        ? { type: "volume" as const, precision: 2 }
+        : { type: "price" as const, precision: spec.precision, minMove: 1 / 10 ** spec.precision };
     const autoscale = spec.range
       ? () => ({ priceRange: { minValue: spec.range![0], maxValue: spec.range![1] } })
       : undefined;

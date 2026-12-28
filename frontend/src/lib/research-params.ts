@@ -91,6 +91,11 @@ interface ConfigMeta {
   /** Range to suggest when the setting is currently off, so it can be swept into existence. */
   fallback: [number, number];
   isOn: (config: StrategyConfig) => boolean;
+  /**
+   * Whether sweeping the field can move the result at all. A sweep cannot switch `sizing_mode`,
+   * so a sizing knob is only offered while its own mode is selected; everything else always is.
+   */
+  available?: (config: StrategyConfig) => boolean;
 }
 
 /** Fields the backend reads as "off" at 0 or below (`StrategyConfigInput._off_when_not_positive`). */
@@ -103,6 +108,10 @@ const OFF_WHEN_NOT_POSITIVE: ReadonlySet<string> = new Set([
   "trailing_stop_pct",
   "max_drawdown_pct",
   "breakeven_trigger_pct",
+  // Engine v7 (`StrategyConfigInput._v7_off_when_not_positive`)
+  "partial_tp_pct",
+  "target_vol_pct",
+  "risk_per_trade_pct",
 ]);
 
 /** Fields the backend rounds to a whole number (`optimizer.INTEGER_CONFIG_PARAMS`). */
@@ -110,9 +119,15 @@ const INTEGER_CONFIG_PARAMS: ReadonlySet<string> = new Set([
   "cooldown_candles",
   "trailing_stop_atr_period",
   "time_stop_candles",
+  "loss_pause_candles",
+  "max_consecutive_losses_pause",
+  "vol_lookback_bars",
 ]);
 
 const positive = (value: number | null | undefined) => typeof value === "number" && value > 0;
+const volTargeting = (c: StrategyConfig) => c.sizing_mode === "volatility_target";
+const riskSizing = (c: StrategyConfig) => c.sizing_mode === "risk_per_trade";
+const lossPauseOn = (c: StrategyConfig) => positive(c.max_consecutive_losses_pause) && positive(c.loss_pause_candles);
 
 const CONFIG_META: Record<ConfigParamField, ConfigMeta> = {
   stop_loss_pct: {
@@ -227,6 +242,65 @@ const CONFIG_META: Record<ConfigParamField, ConfigMeta> = {
     fallback: [20, 100],
     isOn: (c) => (c.position_size_pct ?? 100) < 100,
   },
+  partial_tp_pct: {
+    label: "Partial take profit (%)",
+    hard: [0, 10000],
+    step: 1,
+    integer: false,
+    fallback: [2, 10],
+    isOn: (c) => positive(c.partial_tp_pct),
+  },
+  partial_tp_size_pct: {
+    label: "Partial take profit size (%)",
+    hard: [5, 95],
+    step: 10,
+    integer: false,
+    fallback: [25, 75],
+    isOn: (c) => positive(c.partial_tp_pct),
+  },
+  target_vol_pct: {
+    label: "Volatility target (% / yr)",
+    hard: [0, 500],
+    step: 10,
+    integer: false,
+    fallback: [20, 80],
+    isOn: (c) => volTargeting(c) && positive(c.target_vol_pct),
+    available: volTargeting,
+  },
+  vol_lookback_bars: {
+    label: "Volatility lookback (candles)",
+    hard: [2, 500],
+    step: 5,
+    integer: true,
+    fallback: [10, 50],
+    isOn: (c) => volTargeting(c) && positive(c.target_vol_pct),
+    available: volTargeting,
+  },
+  risk_per_trade_pct: {
+    label: "Risk per trade (%)",
+    hard: [0, 50],
+    step: 0.5,
+    integer: false,
+    fallback: [0.5, 3],
+    isOn: (c) => riskSizing(c) && positive(c.risk_per_trade_pct),
+    available: riskSizing,
+  },
+  max_consecutive_losses_pause: {
+    label: "Losses before pause",
+    hard: [0, 50],
+    step: 1,
+    integer: true,
+    fallback: [2, 6],
+    isOn: lossPauseOn,
+  },
+  loss_pause_candles: {
+    label: "Loss pause (candles)",
+    hard: [0, 500],
+    step: 6,
+    integer: true,
+    fallback: [6, 48],
+    isOn: lossPauseOn,
+  },
 };
 
 /** A range centred on `current`, four steps either way, clamped to the field's hard bounds. */
@@ -311,8 +385,16 @@ function thresholdRange(indicator: string, value: number): { min: number; max: n
     case "supertrend_dir":
       return { min: -1, max: 1, step: 1, integer: true };
     case "atr_pct":
-    case "bb_width":
+    case "band_width":
       return { min: Math.max(0, round6(value - 2)), max: round6(value + 2), step: 0.5, integer: false };
+    case "ema_slope":
+      // A one-bar slope is a fraction of a percent, signed either way.
+      return { min: round6(value - 0.1), max: round6(value + 0.1), step: 0.025, integer: false };
+    case "obv": {
+      // OBV is cumulative volume, signed, and only meaningful relative to its own start.
+      const step = round6(Math.max(1, Math.abs(value) * 0.1));
+      return { min: round6(value - 4 * step), max: round6(value + 4 * step), step, integer: false };
+    }
     case "bb_pct_b":
       return { min: round6(value - 20), max: round6(value + 20), step: 10, integer: false };
     case "funding_rate":
@@ -434,7 +516,9 @@ export function discoverTunableParams(config: StrategyConfig): TunableParam[] {
     const rules = (config[list] ?? []) as StrategyRule[];
     rules.forEach((rule, index) => out.push(...ruleParams(list, rule, index)));
   }
-  const risk = ALLOWED_CONFIG_PARAMS.map((field) => configParam(config, field));
+  const risk = ALLOWED_CONFIG_PARAMS.filter((field) => CONFIG_META[field].available?.(config) ?? true).map((field) =>
+    configParam(config, field),
+  );
   out.push(...risk.filter((p) => p.enabled), ...risk.filter((p) => !p.enabled));
   return out;
 }

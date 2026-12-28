@@ -33,6 +33,7 @@ const EXIT_REASON_LABELS: Record<string, { label: string; color: string }> = {
   news_shock: { label: "News shock", color: CHART.stopLoss },
   max_drawdown: { label: "Max drawdown", color: CHART.stop },
   liquidation: { label: "Liquidation", color: CHART.stopLoss },
+  partial_tp: { label: "Partial TP", color: CHART.partialTpMarker },
   end_of_data: { label: "End of data", color: CHART.text },
 };
 
@@ -74,16 +75,21 @@ function fallbackExitDetail(trade: TradeRecord, config: StrategyConfig): string 
   if (reason === "news_shock") return "Emergency exit on breaking news shock";
   if (reason === "max_drawdown" && config.max_drawdown_pct) return `Max drawdown limit (-${config.max_drawdown_pct}%)`;
   if (reason === "liquidation") return "Isolated margin liquidation";
+  if (reason === "partial_tp" && config.partial_tp_pct) {
+    return `Partial take profit (${config.partial_tp_size_pct ?? 50}% scaled out at +${config.partial_tp_pct}%)`;
+  }
   if (reason === "end_of_data") return "Closed at end of backtest period";
   return EXIT_REASON_LABELS[reason]?.label ?? "Exit triggered";
 }
 
 /** Find the trade whose holding span contains `candleIndex` (entry <= i <= exit), or -1. */
 export function activeTradeAt(spans: TradeSpans, candleIndex: number): number {
-  const { entry, exit } = spans;
+  const { entry, exit, partial } = spans;
   if (!entry.length) return -1;
   // First trade whose exit >= candleIndex.
-  const idx = lowerBound(exit, candleIndex);
+  let idx = lowerBound(exit, candleIndex);
+  // A scaled-out slice shares its entry with the runner right after it: report the position.
+  if (idx + 1 < entry.length && partial[idx] === 1 && entry[idx + 1] === entry[idx]) idx += 1;
   if (idx < entry.length && entry[idx] <= candleIndex && candleIndex <= exit[idx]) return idx;
   return -1;
 }
@@ -137,7 +143,8 @@ export function findTradeEventsNearX(
 
   const events: HoveredTradeEvent[] = [];
   for (let i = start; i < entry.length && entry[i] <= to; i++) {
-    if (entry[i] === bestCandle) {
+    // A scaled-out slice opened with its runner: one entry block for the position, not two.
+    if (entry[i] === bestCandle && spans.partial[i] !== 1) {
       events.push({ tradeIndex: i, kind: "entry", candleIndex: bestCandle, trade: trades[i] });
     }
     if (exit[i] === bestCandle) {
@@ -181,7 +188,16 @@ export function renderTradeTooltip(
 
     // Header row: colored dot + action label + #N + reason pill
     const header = el("div", "flex items-center gap-1.5");
-    const dotColor = isEntry ? (isShort ? CHART.short : CHART.buy) : isShort ? CHART.cover : CHART.sell;
+    const partial = t.exit_reason === "partial_tp";
+    const dotColor = isEntry
+      ? isShort
+        ? CHART.short
+        : CHART.buy
+      : partial
+        ? CHART.partialTpMarker
+        : isShort
+          ? CHART.cover
+          : CHART.sell;
     const dot = el("span", "h-2 w-2 shrink-0 rounded-full");
     dot.style.backgroundColor = dotColor;
     header.appendChild(dot);
@@ -191,8 +207,12 @@ export function renderTradeTooltip(
         ? "Short Entry"
         : "Long Entry"
       : isShort
-        ? "Short Cover"
-        : "Long Exit";
+        ? partial
+          ? "Short Partial Cover"
+          : "Short Cover"
+        : partial
+          ? "Long Partial Exit"
+          : "Long Exit";
     header.appendChild(el("span", "font-semibold text-fg", actionLabel));
     header.appendChild(el("span", "text-[11px] text-faint tabular-nums", `#${ev.tradeIndex + 1}`));
 

@@ -85,23 +85,44 @@ function usesV6Settings(config: StrategyConfig): boolean {
   );
 }
 
+const V7_INDICATORS = new Set(["hma", "ema_slope", "keltner_width", "obv", "obv_ema"]);
+
+/** A rule that reads an engine v7 series on either side of the comparison. */
+function refersToV7(value: number | string): boolean {
+  if (typeof value !== "string") return false;
+  const ref = value.trim().toLowerCase();
+  return ref === "obv" || /^(hma|ema_slope|keltner_width|obv_ema)_\d+$/.test(ref);
+}
+
+function usesV7Settings(config: StrategyConfig): boolean {
+  return Boolean(
+    (config.sizing_mode && config.sizing_mode !== "fixed_pct") ||
+      config.partial_tp_pct ||
+      ((config.max_consecutive_losses_pause ?? 0) > 0 && (config.loss_pause_candles ?? 0) > 0) ||
+      activeRules(config).some((rule) => V7_INDICATORS.has(rule.indicator) || refersToV7(rule.value)),
+  );
+}
+
 export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
   const engine = data.engine_version ?? 1;
+  const staleV7 = usesV7Settings(config) && engine < 7;
   const staleV6 = usesV6Settings(config) && engine < 6;
   const staleV5 = usesV5Settings(config) && engine < 5;
   const staleV4 = usesV4Settings(config) && engine < 4;
   const staleV3 = usesV3Settings(config) && engine < 3;
-  const staleBackend = staleV6 || staleV5 || staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
+  const staleBackend = staleV7 || staleV6 || staleV5 || staleV4 || staleV3 || (usesV2Settings(config) && engine < 2);
 
   return (
     <div className="space-y-4">
       {staleBackend && (
         <Alert tone="error" title="Backend API is running an older version">
-          {staleV6
+          {staleV7
+            ? "This backtest ignored your Engine v7 settings (HMA, EMA slope, Keltner width or OBV rules, volatility-target or risk-per-trade sizing, partial take profit, or the loss-streak pause) because the API server hasn't been updated yet. Pull and rebuild the backend on your VPS to enable them."
+            : staleV6
             ? "This backtest ignored your Engine v6 settings (pro indicators, confirmation bars, ATR stop/target, time stop, or news reactor) because the API server hasn't been updated yet. Pull and rebuild the backend on your VPS to enable them."
             : staleV5
             ? "This backtest ignored your Slippage, Funding rate and multi-timeframe rule settings because the API server hasn't been updated yet — it ran with perfect fills, no funding, and every rule on the strategy's own timeframe. Pull and rebuild the backend on your VPS to enable them."

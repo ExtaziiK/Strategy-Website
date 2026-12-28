@@ -14,12 +14,17 @@ type Target = Parameters<IPrimitivePaneRenderer["draw"]>[0];
 /**
  * Trades as candle indices (sorted, non-overlapping), plus whether each one made money and
  * whether it was a short.
+ *
+ * A partial take profit (engine v7) is the one exception to "non-overlapping": the slice it closed
+ * is a record of its own, sharing the entry of the runner that follows it and exiting before it.
+ * `partial` flags those slices, so the entry, the zone and the hover are left to the runner.
  */
 export interface TradeSpans {
   entry: Int32Array;
   exit: Int32Array;
   win: Uint8Array;
   short: Uint8Array;
+  partial: Uint8Array;
 }
 
 interface Placed {
@@ -27,6 +32,7 @@ interface Placed {
   x2: number | null;
   win: boolean;
   short: boolean;
+  partial: boolean;
 }
 
 /**
@@ -79,7 +85,7 @@ export class TradeLines implements IPanePrimitive<Time> {
     const timeScale = chart.timeScale();
     const range = timeScale.getVisibleLogicalRange();
     if (!range) return;
-    const { entry, exit, win, short } = this.spans;
+    const { entry, exit, win, short, partial } = this.spans;
     const last = Math.ceil(range.to) + 1;
     for (let i = lowerBound(exit, Math.floor(range.from) - 1); i < entry.length && entry[i] <= last; i++) {
       this.placed.push({
@@ -87,6 +93,7 @@ export class TradeLines implements IPanePrimitive<Time> {
         x2: timeScale.logicalToCoordinate(exit[i] as Logical),
         win: win[i] === 1,
         short: short[i] === 1,
+        partial: partial[i] === 1,
       });
     }
   }
@@ -99,7 +106,8 @@ export class TradeLines implements IPanePrimitive<Time> {
       const half = width >> 1;
       if (this.shadeZones) {
         for (const t of placed) {
-          if (t.x1 === null || t.x2 === null) continue;
+          // The runner's zone already covers a scaled-out slice; shading it again would double up.
+          if (t.partial || t.x1 === null || t.x2 === null) continue;
           const left = Math.round(t.x1 * ratio);
           const span = Math.round(t.x2 * ratio) - left;
           if (span < 3) continue;
@@ -107,11 +115,12 @@ export class TradeLines implements IPanePrimitive<Time> {
           ctx.fillRect(left, 0, span, height);
         }
       }
-      // One pass per colour: four fillStyle changes instead of one per trade.
+      // One pass per colour: five fillStyle changes instead of one per trade. A scaled-out slice
+      // draws no entry (the runner's is the same line) and its own softer exit line.
       const stripe = (color: string, short: boolean, atExit: boolean) => {
         ctx.fillStyle = color;
         for (const t of placed) {
-          if (t.short !== short) continue;
+          if (t.short !== short || t.partial) continue;
           const x = atExit ? t.x2 : t.x1;
           if (x !== null) ctx.fillRect(Math.round(x * ratio) - half, 0, width, height);
         }
@@ -120,6 +129,10 @@ export class TradeLines implements IPanePrimitive<Time> {
       stripe(CHART.sellLine, false, true);
       stripe(CHART.shortLine, true, false);
       stripe(CHART.coverLine, true, true);
+      ctx.fillStyle = CHART.partialTpLine;
+      for (const t of placed) {
+        if (t.partial && t.x2 !== null) ctx.fillRect(Math.round(t.x2 * ratio) - half, 0, width, height);
+      }
     });
   }
 }

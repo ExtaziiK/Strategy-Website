@@ -9,7 +9,7 @@ import {
   type Draft,
   type DraftRule,
 } from "./rules";
-import { MAX_LEVERAGE } from "./types";
+import { MAX_LEVERAGE, type StrategyConfig } from "./types";
 
 export type FormErrors = Partial<Record<string, string>>;
 
@@ -50,6 +50,22 @@ function rangeError(value: number | null, max: number, unit = "%"): string | nul
   if (!(Number.isFinite(value) && value > 0 && value <= max)) return `Enter a value between 0 and ${max}${unit}.`;
   return null;
 }
+
+const isWhole = (value: number, min: number, max: number) => Number.isInteger(value) && value >= min && value <= max;
+
+/** Engine v7 bounds; must stay in sync with models.StrategyConfigInput. */
+export const MAX_TARGET_VOL_PCT = 500;
+export const MAX_RISK_PER_TRADE_PCT = 50;
+export const MIN_VOL_LOOKBACK = 2;
+export const MAX_VOL_LOOKBACK = 500;
+export const MIN_PARTIAL_TP_SIZE = 5;
+export const MAX_PARTIAL_TP_SIZE = 95;
+export const MAX_LOSS_STREAK = 50;
+export const MAX_LOSS_PAUSE_CANDLES = 500;
+
+/** Stops the engine sizes a risk-per-trade position against (`backtester.initial_stop_distance_pct`). */
+export const hasSizingStop = (c: Pick<StrategyConfig, "stop_loss_pct" | "stop_loss_atr" | "trailing_stop_pct" | "trailing_stop_atr">) =>
+  Boolean(c.stop_loss_pct || c.stop_loss_atr || c.trailing_stop_pct || c.trailing_stop_atr);
 
 /** Problems that would stop a backtest; keyed by field ("rule:<id>" for single rules). */
 export function validateDraft(draft: Draft): FormErrors {
@@ -133,6 +149,52 @@ export function validateDraft(draft: Draft): FormErrors {
     errors.cooldown_candles = "Cooldown must be a whole number of candles from 0 to 500.";
   }
 
+  // ── Engine v7: dynamic sizing, partial take profit, loss-streak pause ──────
+  if (c.sizing_mode === "volatility_target") {
+    if (c.target_vol_pct === null) {
+      errors.target_vol_pct = "Enter the annualised volatility to target.";
+    } else {
+      const message = rangeError(c.target_vol_pct, MAX_TARGET_VOL_PCT);
+      if (message) errors.target_vol_pct = message;
+    }
+    if (!isWhole(c.vol_lookback_bars, MIN_VOL_LOOKBACK, MAX_VOL_LOOKBACK)) {
+      errors.vol_lookback_bars = `Lookback must be a whole number of candles from ${MIN_VOL_LOOKBACK} to ${MAX_VOL_LOOKBACK}.`;
+    }
+  } else if (c.sizing_mode === "risk_per_trade") {
+    if (c.risk_per_trade_pct === null) {
+      errors.risk_per_trade_pct = "Enter the share of equity to risk on each trade.";
+    } else {
+      const message = rangeError(c.risk_per_trade_pct, MAX_RISK_PER_TRADE_PCT);
+      if (message) errors.risk_per_trade_pct = message;
+    }
+  }
+  if (c.partial_tp_pct !== null) {
+    const message = rangeError(c.partial_tp_pct, 10_000);
+    if (message) errors.partial_tp_pct = message;
+    else if (
+      !(Number.isFinite(c.partial_tp_size_pct) &&
+        c.partial_tp_size_pct >= MIN_PARTIAL_TP_SIZE &&
+        c.partial_tp_size_pct <= MAX_PARTIAL_TP_SIZE)
+    ) {
+      errors.partial_tp_size_pct = `Scale-out size must be between ${MIN_PARTIAL_TP_SIZE}% and ${MAX_PARTIAL_TP_SIZE}% of the position.`;
+    } else if (c.partial_tp_move_sl_to_be) {
+      // The runner's stop sits at the profit-lock offset; at or past the partial fill it would close
+      // the runner on the very tick that armed it (models.StrategyConfigInput rejects it too).
+      const lock = c.breakeven_offset_pct;
+      if (!(Number.isFinite(lock) && lock >= 0 && lock < c.partial_tp_pct)) {
+        errors.partial_tp_move_sl_to_be = "The runner's stop must sit at least 0% and strictly below the partial take-profit trigger.";
+      }
+    }
+  }
+  const pauseOn = c.max_consecutive_losses_pause !== 0 || c.loss_pause_candles !== 0;
+  if (pauseOn) {
+    if (!isWhole(c.max_consecutive_losses_pause, 1, MAX_LOSS_STREAK)) {
+      errors.max_consecutive_losses_pause = `Losing streak must be a whole number of trades from 1 to ${MAX_LOSS_STREAK}.`;
+    } else if (!isWhole(c.loss_pause_candles, 1, MAX_LOSS_PAUSE_CANDLES)) {
+      errors.loss_pause_candles = `Pause must be a whole number of candles from 1 to ${MAX_LOSS_PAUSE_CANDLES}.`;
+    }
+  }
+
   // 0 is valid for both: perfect fills, and a flat funding rate.
   if (!(Number.isFinite(c.slippage_pct) && c.slippage_pct >= 0 && c.slippage_pct <= 5)) {
     errors.slippage_pct = "Slippage must be between 0% and 5%.";
@@ -156,3 +218,20 @@ export function validateDraft(draft: Draft): FormErrors {
 }
 
 export const hasErrors = (errors: FormErrors) => Object.keys(errors).length > 0;
+
+/**
+ * Settings that are valid but will not do what they look like they do. Never blocks a run; the
+ * form shows these inline, next to the control they are about.
+ */
+export function draftWarnings(draft: Draft): FormErrors {
+  const warnings: FormErrors = {};
+  const c = draft.config;
+  if (c.sizing_mode === "risk_per_trade" && !hasSizingStop(c)) {
+    warnings.risk_per_trade_pct =
+      "No stop loss or trailing stop to size against, so every trade falls back to the full position size.";
+  }
+  if (c.partial_tp_pct !== null && c.take_profit_pct !== null && c.partial_tp_pct >= c.take_profit_pct) {
+    warnings.partial_tp_pct = "The take profit closes the whole position at or before this level, so the partial never fires.";
+  }
+  return warnings;
+}

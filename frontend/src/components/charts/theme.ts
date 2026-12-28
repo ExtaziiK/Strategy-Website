@@ -28,6 +28,11 @@ export const CHART = {
   stopLoss: "#ef4444",
   takeProfit: "#22c55e",
   breakevenStop: "#38bdf8",
+  // Partial take profit (engine v7): a softer green than the full take profit, so the two never
+  // read as the same level; the stripe is the exit line drawn for a scaled-out slice.
+  partialTp: "rgba(134,239,172,0.7)",
+  partialTpMarker: "#86efac",
+  partialTpLine: "rgba(134,239,172,0.35)",
   rsi: ["#a78bfa", "#2dd4bf", "#facc15"],
   macd: "#60a5fa",
   signal: "#fbbf24",
@@ -46,6 +51,8 @@ export const CHART = {
   bbLower: "#5eead4",
   donchianHigh: "#93c5fd",
   donchianLow: "#93c5fd",
+  // Hull MA: its own warm/cool palette, so it never reads as an EMA or SMA of the same period.
+  hma: ["#a5b4fc", "#fdba74", "#f9a8d4"],
   // Sub-pane series
   fearGreed: "#f59e0b",
   fundingRate: "#38bdf8",
@@ -67,6 +74,12 @@ export const CHART = {
   roc: "#34d399",
   volumeRatio: "#818cf8",
   drawdown: "#f87171",
+  // Engine v7 sub-panes. Keltner width reuses the Keltner overlay colour so the squeeze pane
+  // (Bollinger width vs Keltner width) reads against the bands it came from.
+  emaSlope: "#a3e635",
+  keltnerWidth: "#fb7185",
+  obv: "#38bdf8",
+  obvEma: "#fbbf24",
   // Event & calendar cycle sub-panes.
   halving: "#f59e0b",
   halvingTo: "#38bdf8",
@@ -94,6 +107,11 @@ export function emaColor(key: string, index: number): string {
 /** SMAs use their own palette so they never read as an EMA of the same period. */
 export function smaColor(index: number): string {
   return CHART.sma[index % CHART.sma.length];
+}
+
+/** Hull MAs likewise, from a palette shared with neither EMAs nor SMAs. */
+export function hmaColor(index: number): string {
+  return CHART.hma[index % CHART.hma.length];
 }
 
 export const THIN: LineWidth = 1;
