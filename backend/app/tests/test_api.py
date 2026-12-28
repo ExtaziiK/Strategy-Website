@@ -367,7 +367,7 @@ def test_short_only_strategy_round_trips_without_buy_rules(api):
 
 def test_short_backtest_reports_engine_v3_and_short_trades(api):
     body = api.post("/backtest/", json={"config": SHORT_CONFIG}).json()
-    assert body["engine_version"] == 6
+    assert body["engine_version"] == 7
     result = body["result"]
     assert result["total_trades"] > 0
     assert (result["long_trades"], result["short_trades"]) == (0, result["total_trades"])
@@ -531,7 +531,7 @@ def fake_htf_market(monkeypatch):
 
 def test_backtest_reports_engine_v5(api):
     body = api.post("/backtest/", json={"config": RSI_CONFIG}).json()
-    assert body["engine_version"] == 6
+    assert body["engine_version"] == 7
     assert body["result"]["total_funding"] == 0.0
     assert body["result"]["total_slippage"] == 0.0
     assert all(t["funding_pnl"] == 0.0 for t in body["result"]["trades"])

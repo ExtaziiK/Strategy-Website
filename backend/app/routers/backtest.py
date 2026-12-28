@@ -34,6 +34,11 @@ from app.services.indicators import compute_mtf_indicators
 log = logging.getLogger(__name__)
 router = APIRouter()
 
+# Reported with every run so a client can tell which execution model produced a result.
+# v7: HMA / EMA slope / Keltner width / OBV indicators, dynamic position sizing, partial take
+# profit and the consecutive-loss pause.
+ENGINE_VERSION = 7
+
 PRICE_SERIES_PREFIXES = (
     "ema_", "sma_", "atr_",
     "bb_upper_", "bb_middle_", "bb_lower_",
@@ -41,12 +46,16 @@ PRICE_SERIES_PREFIXES = (
     "vwap_", "supertrend_",
     "keltner_upper_", "keltner_lower_",
     "ichimoku_tenkan_", "ichimoku_kijun_",
+    "hma_",
 )
-# Prefixes that share a stem with PRICE_SERIES_PREFIXES ("atr_", "supertrend_") but are NOT priced
-# in dollars: atr_pct_* is a percentage and supertrend_dir_* is +1 / -1.
-NON_PRICE_PREFIXES = ("atr_pct_", "supertrend_dir_")
+# Prefixes that share a stem with PRICE_SERIES_PREFIXES ("atr_", "supertrend_", "ema_") but are
+# NOT priced in dollars: atr_pct_* is a percentage, supertrend_dir_* is +1 / -1 and ema_slope_* is
+# a % change per bar.
+NON_PRICE_PREFIXES = ("atr_pct_", "supertrend_dir_", "ema_slope_")
 PRICE_SCALED_COLUMNS = ("macd", "macd_signal", "macd_hist")
 HIGH_PRECISION_COLUMNS = ("funding_rate",)
+# A one-bar EMA slope is a few hundredths of a percent; two decimals would flatten it to 0.
+HIGH_PRECISION_PREFIXES = ("ema_slope_",)
 
 CHART_COLUMN_PREFIXES = (
     "ema_", "sma_", "rsi_", "atr_", "atr_pct_",
@@ -58,6 +67,7 @@ CHART_COLUMN_PREFIXES = (
     "stoch_k_", "stoch_d_",
     "adx_", "roc_", "volume_ratio_", "drawdown_",
     "cci_", "williams_r_", "mfi_", "cmf_", "zscore_",
+    "hma_", "ema_slope_", "keltner_width_", "obv_ema_",
 )
 CHART_COLUMNS = (
     "macd", "macd_signal", "macd_hist", "fear_greed",
@@ -65,6 +75,7 @@ CHART_COLUMNS = (
     "news_sentiment", "news_volume", "news_shock",
     "halving_days", "days_since_halving", "days_to_halving",
     "month_of_year", "day_of_week", "day_of_month",
+    "obv",
 )
 STORED_EQUITY_POINTS = 1500  # stored curves are downsampled; the live response has every candle
 
@@ -184,7 +195,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
                 (base.startswith(PRICE_SERIES_PREFIXES) and not base.startswith(NON_PRICE_PREFIXES))
                 or base in PRICE_SCALED_COLUMNS
             )
-            if base in HIGH_PRECISION_COLUMNS:
+            if base in HIGH_PRECISION_COLUMNS or base.startswith(HIGH_PRECISION_PREFIXES):
                 dec = 4
             elif is_price:
                 dec = max(2, px_dec)
@@ -196,7 +207,7 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
             # actually compared against. The base "close" stays out; it is already the candles.
             indicators[col] = np.round(df[col].to_numpy(dtype=np.float64), px_dec)
     payload = {
-        "engine_version": 6,
+        "engine_version": ENGINE_VERSION,
         "coin": spec.symbol,
         "result": output.result.model_dump(exclude={"equity_curve"}),
         "candles": {
@@ -213,8 +224,9 @@ def _payload(df, times_ms: np.ndarray, output: BacktestOutput, coin: str = "BTC"
     for key, series in (("trailing_stop", output.stop_level),
                         ("stop_loss", output.stop_loss_level),
                         ("take_profit", output.take_profit_level),
-                        ("breakeven_stop", output.breakeven_level)):
-        if np.isfinite(series).any():
+                        ("breakeven_stop", output.breakeven_level),
+                        ("partial_tp", output.partial_tp_level)):
+        if series is not None and np.isfinite(series).any():
             payload[key] = np.round(series, px_dec)
     news_events = df.attrs.get("news_events")
     if news_events:
@@ -297,6 +309,7 @@ def run_backtest_endpoint(request: BacktestRequest, background_tasks: Background
         or config.trailing_stop_atr
         or config.max_drawdown_pct
         or config.breakeven_trigger_pct
+        or config.partial_tp_pct
         or config.leverage > 1.0
         or any(r.indicator == "price" and r.comparator in ("crosses_above", "crosses_below")
                for r in rules)

@@ -33,6 +33,7 @@ MAX_SLIPPAGE_PCT = 5.0
 MAX_FUNDING_RATE_8H = 1.0
 MAX_CONFIRM_BARS = 20
 MAX_TIME_STOP_CANDLES = 2000
+SIZING_MODES = ("fixed_pct", "volatility_target", "risk_per_trade")
 
 # indicator -> default period. Must stay in sync with indicators.DEFAULT_PERIODS.
 PERIOD_INDICATORS = {
@@ -66,6 +67,11 @@ PERIOD_INDICATORS = {
     "roc": 14,
     "volume_ratio": 20,
     "drawdown": 90,
+    # Engine v7
+    "hma": 20,
+    "ema_slope": 20,
+    "keltner_width": 20,
+    "obv_ema": 20,
 }
 # Indicators that are a single series, with no period to choose.
 PLAIN_INDICATORS = (
@@ -74,6 +80,7 @@ PLAIN_INDICATORS = (
     "news_sentiment", "news_volume", "news_shock",
     "halving_days", "days_since_halving", "days_to_halving",
     "month_of_year", "day_of_week", "day_of_month",
+    "obv",
 )
 INDICATORS = PLAIN_INDICATORS + tuple(PERIOD_INDICATORS)
 
@@ -150,6 +157,20 @@ class StrategyConfig(BaseModel):
     news_block_long_below: Optional[float] = None      # block new longs when news_sentiment < threshold (-100..100)
     news_block_short_above: Optional[float] = None     # block new shorts when news_sentiment > threshold (-100..100)
     news_emergency_exit_score: Optional[float] = None  # close open position on adverse news shock >= score (0..100)
+    # Dynamic position sizing (engine v7). "fixed_pct" (the default, and every pre-v7 strategy)
+    # commits ``position_size_pct`` of the balance exactly as before; the other two modes scale the
+    # allocation down from it, never above it.
+    sizing_mode: str = "fixed_pct"               # "fixed_pct", "volatility_target", "risk_per_trade"
+    target_vol_pct: Optional[float] = None       # annualised volatility target in % (volatility_target)
+    vol_lookback_bars: int = 20                  # closed bars of log returns behind realised volatility
+    risk_per_trade_pct: Optional[float] = None   # % of equity lost if the initial stop is hit (risk_per_trade)
+    # Partial take profit / scale-out (engine v7). None = off.
+    partial_tp_pct: Optional[float] = None       # % favourable move from entry that closes a slice, once
+    partial_tp_size_pct: float = 50.0            # % of the position closed by that partial exit
+    partial_tp_move_sl_to_be: bool = False       # arm the breakeven stop on the runner once it fills
+    # Consecutive-loss circuit breaker (engine v7). Both 0 = off.
+    max_consecutive_losses_pause: int = 0        # losing positions in a row that trigger the pause
+    loss_pause_candles: int = 0                  # candles new entries stay blocked once it triggers
 
 
 # ── Validated input (strict) ─────────────────────────────────────────────────
@@ -181,6 +202,7 @@ class RuleInput(StrategyRule):
         "donchian_high", "donchian_low",
         "stoch_k", "stoch_d",
         "adx", "roc", "volume_ratio", "drawdown",
+        "obv", "hma", "ema_slope", "keltner_width", "obv_ema",
     ]
     comparator: Literal[">", "<", "crosses_above", "crosses_below"]
     delta_pct: float = Field(0.0, ge=0, le=100)
@@ -286,6 +308,15 @@ class StrategyConfigInput(StrategyConfig):
     news_block_long_below: Optional[float] = Field(None, ge=-100.0, le=100.0)
     news_block_short_above: Optional[float] = Field(None, ge=-100.0, le=100.0)
     news_emergency_exit_score: Optional[float] = Field(None, le=100.0)
+    sizing_mode: Literal["fixed_pct", "volatility_target", "risk_per_trade"] = "fixed_pct"
+    target_vol_pct: Optional[float] = Field(None, gt=0, le=500)
+    vol_lookback_bars: int = Field(20, ge=2, le=500)
+    risk_per_trade_pct: Optional[float] = Field(None, gt=0, le=50)
+    partial_tp_pct: Optional[float] = Field(None, gt=0, le=10000)
+    partial_tp_size_pct: float = Field(50.0, ge=5.0, le=95.0)
+    partial_tp_move_sl_to_be: bool = False
+    max_consecutive_losses_pause: int = Field(0, ge=0, le=50)
+    loss_pause_candles: int = Field(0, ge=0, le=500)
 
     @field_validator("exchange", "buy_logic", "sell_logic",
                      "direction", "short_logic", "cover_logic", mode="before")
@@ -301,6 +332,27 @@ class StrategyConfigInput(StrategyConfig):
         if v is None or (isinstance(v, str) and not v.strip()):
             return "off"
         return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("sizing_mode", mode="before")
+    @classmethod
+    def _normalize_sizing_mode(cls, v):
+        # Every strategy saved before engine v7 carries no sizing mode, and the editor's empty
+        # state sends "". Both mean the classic fixed percentage of the balance.
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "fixed_pct"
+        return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("target_vol_pct", "risk_per_trade_pct", "partial_tp_pct", mode="before")
+    @classmethod
+    def _v7_off_when_not_positive(cls, v):
+        # Same convention as every other optional risk setting: 0 / negative means "off". It runs
+        # *before* the ``gt=0`` bound, so a sweep can include 0 as its "switched off" baseline.
+        if v is None or isinstance(v, bool):
+            return v
+        try:
+            return v if float(v) > 0 else None
+        except (TypeError, ValueError):
+            return v  # let the field's own type check produce the 422
 
     @field_validator("coin", mode="before")
     @classmethod
@@ -345,6 +397,14 @@ class StrategyConfigInput(StrategyConfig):
         if self.breakeven_trigger_pct is not None \
                 and self.breakeven_offset_pct >= self.breakeven_trigger_pct:
             raise ValueError("breakeven_offset_pct must be strictly less than breakeven_trigger_pct")
+        # Same reasoning for the stop the partial take profit arms on the runner: it must sit
+        # behind the partial fill, or it would close the runner on the tick that armed it.
+        if self.partial_tp_pct is not None and self.partial_tp_move_sl_to_be \
+                and self.breakeven_offset_pct >= self.partial_tp_pct:
+            raise ValueError(
+                "breakeven_offset_pct must be strictly less than partial_tp_pct when the partial "
+                "take profit moves the stop to breakeven"
+            )
         # Multi-timeframe rules may only look *up*. A rule on a finer timeframe than the strategy's
         # would have to be aggregated back down, which cannot be done without lookahead: the 1h bar
         # inside a closed 4h bar is only knowable at a resolution the strategy never sees.
@@ -414,7 +474,8 @@ class TradeRecord(BaseModel):
     # Rule exits are named after the side they close: "sell_rule" for a long, "cover_rule" for a
     # short. The rest are "trailing_stop", "stop_loss", "take_profit", "breakeven_stop"
     # (armed profit-lock stop), "max_drawdown", "liquidation" (isolated margin wiped out) and
-    # "end_of_data".
+    # "end_of_data". Engine v7 adds "partial_tp": one scaled-out slice of a position that stays
+    # open; its pnl / pnl_pct / funding_pnl cover that slice only.
     exit_reason: Optional[str] = None
     # Human-readable trigger context shown when hovering trade points on the chart.
     entry_reason: Optional[str] = None
@@ -469,6 +530,10 @@ class BacktestResultResponse(BaseModel):
     long_trades: int = 0
     short_trades: int = 0
     liquidations: int = 0                   # positions wiped out by the isolated-margin liquidation
+    # Engine v7. ``trades`` lists every realised slice, so a partial take profit is one record of
+    # its own; these two count how often the scale-out and the loss-streak pause actually fired.
+    partial_exits: int = 0
+    loss_pauses: int = 0
     halted_by_drawdown: bool = False        # the max-drawdown circuit breaker stopped the run
     drawdown_halt_date: Optional[str] = None
     # Net funding P&L across the run in USD (engine v5); positive = earned, negative = paid.

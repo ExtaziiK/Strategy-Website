@@ -65,6 +65,27 @@ strictly zero-lookahead — a base candle only sees higher-timeframe candles tha
 it with a 4h wick inside that day would be meaningless. MTF rules therefore fill at the base
 candle's close.
 
+Engine v7: sizing, scale-out and the loss-streak pause
+Every v7 setting defaults to off, and off is bit-for-bit the v6 engine.
+- ``sizing_mode`` picks how much of the balance a new position commits. ``"fixed_pct"`` is
+  ``position_size_pct``. ``"volatility_target"`` scales it by ``target_vol_pct`` over the realised,
+  annualised volatility of the last ``vol_lookback_bars`` log returns, and ``"risk_per_trade"`` so
+  that the tightest initial stop (fixed % / ATR stop loss, % / ATR trailing stop) loses
+  ``risk_per_trade_pct`` of equity. Both are divided by leverage, clamped to
+  ``[1%, position_size_pct]`` and fall back to ``position_size_pct`` when they have nothing to size
+  on (warm-up, a flat window, no stop). Zero lookahead: an intrabar fill sizes on the previous
+  close's volatility / ATR, a close fill on its own candle's.
+- ``partial_tp_pct`` closes ``partial_tp_size_pct`` of the position, once, the first time price
+  travels that far in favour. It is walked on the same OHLC path (and sub-bars) as every other
+  intrabar exit, so it can never fire after a stop or liquidation that printed earlier, nor after
+  an intrabar exit rule's level was reached. The slice is a ``TradeRecord`` of its own
+  (``exit_reason="partial_tp"``) with its own fee, slippage and share of the funding accrued so far;
+  the runner keeps the entry price, liquidation level and leverage. ``partial_tp_move_sl_to_be``
+  then arms the breakeven / profit-lock stop (at ``breakeven_offset_pct``) on the runner.
+- ``max_consecutive_losses_pause`` losing *positions* in a row (a runner whose partial already
+  banked more than it lost counts as a winner) block new entries for ``loss_pause_candles``
+  candles after the exit candle, exactly like the cooldown, and then the streak starts again.
+
 Analytics
 Beyond the headline numbers the run reports Sortino (downside deviation only), CAGR (suppressed
 under 30 days, where annualising says nothing), Calmar (CAGR over max drawdown), per-trade
@@ -100,6 +121,7 @@ candle's own close may influence an execution that happens before that close:
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -181,12 +203,17 @@ _INDICATOR_NAMES = {
     "month_of_year": "Month",
     "day_of_week": "Day of Week",
     "day_of_month": "Day of Month",
+    "hma": "HMA",
+    "ema_slope": "EMA Slope %",
+    "keltner_width": "Keltner Width %",
+    "obv": "OBV",
+    "obv_ema": "OBV EMA",
 }
 _PRICE_LIKE = {"price", "close", "ema", "sma", "vwap", "supertrend",
                "keltner_upper", "keltner_lower", "ichimoku_tenkan", "ichimoku_kijun",
                "atr", "bb_upper", "bb_middle", "bb_lower",
-               "donchian_high", "donchian_low"}
-_PCT_LIKE = {"roc", "drawdown", "atr_pct", "bb_width", "bb_pct_b"}
+               "donchian_high", "donchian_low", "hma"}
+_PCT_LIKE = {"roc", "drawdown", "atr_pct", "bb_width", "bb_pct_b", "ema_slope", "keltner_width"}
 _CMP_TEXT = {">": ">", "<": "<", "crosses_above": "crossed above", "crosses_below": "crossed below"}
 _MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -243,6 +270,11 @@ def _fmt_metric(ind: str, val: float, *, threshold: bool = False) -> str:
         return str(n)
     if base == "day_of_month":
         return str(int(round(val)))
+    if base == "ema_slope":
+        # A one-bar EMA slope is a fraction of a percent; one decimal would read as 0.0%.
+        return f"{val:g}%" if threshold else f"{val:+.3f}%"
+    if base in ("obv", "obv_ema"):
+        return f"{val:g}" if threshold else f"{val:,.0f}"
     if base in _PCT_LIKE:
         return f"{val:g}%" if threshold else f"{val:.1f}%"
     if base == "funding_rate":
@@ -319,6 +351,9 @@ class BacktestOutput:
     stop_loss_level: np.ndarray    # fixed stop loss level while in a position, NaN otherwise
     take_profit_level: np.ndarray  # take profit level while in a position, NaN otherwise
     breakeven_level: np.ndarray    # armed profit-lock stop level, NaN while unarmed or flat
+    # Pending partial take-profit level (engine v7), up to and including the candle it fills on.
+    # None only for an output built by code that predates it.
+    partial_tp_level: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -364,6 +399,13 @@ class _Position:
     entry_index: int = 0
     # ATR reading locked at entry (used by ``stop_loss_atr`` / ``take_profit_atr``).
     entry_atr: float | None = None
+    # Engine v7 scale-out state. ``partial_tp_taken`` makes the partial take profit fire at most
+    # once; ``be_forced`` is the breakeven stop it armed on the runner (``partial_tp_move_sl_to_be``);
+    # ``partial_pnl`` is the realised P&L of the slice it closed, so the loss-streak breaker can
+    # judge the *position* rather than only its last leg.
+    partial_tp_taken: bool = False
+    be_forced: bool = False
+    partial_pnl: float = 0.0
 
     @property
     def basis(self) -> float:
@@ -759,17 +801,47 @@ def _breakeven_level(
     trigger_pct: float,
     offset_pct: float,
     side: str = "long",
+    force_armed: bool = False,
 ) -> float | None:
-    """Armed breakeven / profit-lock stop level once ``watermark`` clears ``trigger_pct`` in favour."""
-    if not (trigger_pct and trigger_pct > 0 and entry_price > 0):
-        return None
+    """Armed breakeven / profit-lock stop level once ``watermark`` clears ``trigger_pct`` in favour.
+
+    ``force_armed`` (engine v7) is the stop a filled partial take profit armed on the runner: it
+    sits at ``offset_pct`` from entry whatever the trigger, or even with no trigger configured.
+    """
     long_side = side == "long"
     sign = 1.0 if long_side else -1.0
+    if force_armed:
+        if not entry_price > 0:
+            return None
+        return entry_price * (1.0 + sign * max(offset_pct, 0.0) / 100.0)
+    if not (trigger_pct and trigger_pct > 0 and entry_price > 0):
+        return None
     trigger_price = entry_price * (1.0 + sign * trigger_pct / 100.0)
     armed = (watermark >= trigger_price) if long_side else (watermark <= trigger_price)
     if not armed:
         return None
     return entry_price * (1.0 + sign * max(offset_pct, 0.0) / 100.0)
+
+
+def _first_touch(start: float, targets: list[float], level: float, above: bool,
+                 start_counts: bool) -> float:
+    """Fractional position along a bar's price path where ``level`` is first reached.
+
+    The path runs from ``start`` through each leg target in turn; leg ``j`` spans positions
+    ``[j, j + 1]``. ``above`` means "price >= level" (else "<="). ``start_counts`` is whether the
+    starting point itself is a print (a bar's open) or only where a fill left off. ``inf`` when the
+    level is never reached on this path.
+    """
+    if start_counts and ((start >= level) if above else (start <= level)):
+        return 0.0
+    a = start
+    for j, b in enumerate(targets):
+        if (b >= level) if above else (b <= level):
+            span = b - a
+            frac = (level - a) / span if span != 0 else 0.0
+            return j + min(max(frac, 0.0), 1.0)
+        a = b
+    return math.inf
 
 
 def _fixed_sl_level(
@@ -844,6 +916,7 @@ def _adverse_stop(
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
     be_level = _breakeven_level(
         pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+        force_armed=pos.be_forced,
     )
 
     dd_level = None
@@ -938,6 +1011,10 @@ def _eval_protective_bar(
     be_offset_pct: float = 0.0,
     sl_atr: float = 0.0,
     tp_atr: float = 0.0,
+    ptp_level: float | None = None,
+    on_partial: Callable[[float], float] | None = None,
+    rule_price: float | None = None,
+    rule_kind: int | None = None,
 ) -> tuple[float | None, str, float, float | None, float | None, float | None, float | None]:
     """Walk one OHLC bar sequentially for protective stops, take profit, and max drawdown.
 
@@ -945,6 +1022,14 @@ def _eval_protective_bar(
     When ``entry_kind`` is set, the position opened intrabar on this same bar, so only the legs
     remaining *after* the entry price are evaluated. Long and short walk the same path; only
     which direction counts as adverse differs.
+
+    Partial take profit (engine v7): ``ptp_level`` is checked on the favourable legs, in path
+    order, and only while ``pos.partial_tp_taken`` is false. Reaching it calls
+    ``on_partial(fill_price)``, which realises the slice and returns the cash it credited; the walk
+    then carries on with the smaller runner. It never fires once a full exit already happened on
+    the path (the walk has returned by then), never when the full take profit sits at or inside
+    it, and never at or after the point an intrabar exit rule (``rule_price``/``rule_kind``) was
+    reached on this bar — that rule closes the whole position first.
     """
     long_side = pos.side == "long"
     tp_level = _fixed_tp_level(pos.entry_price, pos.side, tp_pct, tp_atr, pos.entry_atr)
@@ -952,7 +1037,22 @@ def _eval_protective_bar(
     trail_level = _trailing_level(pos.watermark, atr_now, stop_mult, trail_pct, pos.side)
     be_level = _breakeven_level(
         pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+        force_armed=pos.be_forced,
     )
+
+    legs = _bar_legs(bar_o, bar_h, bar_l, bar_c, entry_kind)
+    # Where this bar's path starts: its open, or (on the entry bar) the price the order filled at.
+    path_start = bar_o if entry_kind is None else (pos.trigger_price or pos.entry_price)
+    partial_live = (
+        ptp_level is not None and on_partial is not None and not pos.partial_tp_taken
+        and (tp_level is None or ((ptp_level < tp_level) if long_side else (ptp_level > tp_level)))
+    )
+    rule_touch = math.inf
+    if partial_live and rule_price is not None and rule_kind is not None:
+        rule_touch = _first_touch(path_start, [t for t, _ in legs], rule_price,
+                                  rule_kind == _CROSS_ABOVE, entry_kind is None)
+    # (leg index, leg start price) of the leg being walked; None while checking the open's gap.
+    cur_leg: tuple[int, float] | None = None
 
     def record_adverse(reach: float) -> None:
         """Track how far price travelled against the position (Maximum Adverse Excursion)."""
@@ -981,8 +1081,31 @@ def _eval_protective_bar(
         record_adverse(fill)
         return fill, reason
 
+    def check_partial(target: float, gap_open: bool) -> None:
+        """Scale out once, at the partial level, if this favourable move reaches it first."""
+        nonlocal balance, be_level, partial_live
+        if not partial_live or not ((target >= ptp_level) if long_side else (target <= ptp_level)):
+            return
+        if gap_open or cur_leg is None:
+            touch = 0.0
+        else:
+            j, start = cur_leg
+            span = target - start
+            frac = (ptp_level - start) / span if span != 0 else 0.0
+            touch = j + min(max(frac, 0.0), 1.0)
+        if not touch < rule_touch:
+            return  # the exit rule's level printed first and closes the whole position there
+        partial_live = False
+        balance += on_partial(bar_o if gap_open else ptp_level)
+        # The runner may now carry a breakeven stop the partial armed; it guards every later leg.
+        be_level = _breakeven_level(
+            pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+            force_armed=pos.be_forced,
+        )
+
     def check_favorable(target: float, gap_open: bool = False) -> tuple[float | None, str]:
         nonlocal peak_equity, trail_level, be_level
+        check_partial(target, gap_open)
         if tp_level is not None and ((target >= tp_level) if long_side else (target <= tp_level)):
             return (bar_o if gap_open else tp_level), "take_profit"
         if (target > pos.watermark) if long_side else (target < pos.watermark):
@@ -992,6 +1115,7 @@ def _eval_protective_bar(
             # onwards, never against a low that printed before the high reached the trigger.
             be_level = _breakeven_level(
                 pos.entry_price, pos.watermark, be_trigger_pct, be_offset_pct, pos.side,
+                force_armed=pos.be_forced,
             )
         best_eq = balance + _mtm_value(pos, target)
         if best_eq > peak_equity:
@@ -1005,10 +1129,13 @@ def _eval_protective_bar(
             if fill is not None:
                 return fill, reason, peak_equity, sl_level, tp_level, trail_level, be_level
 
-    for target, up in _bar_legs(bar_o, bar_h, bar_l, bar_c, entry_kind):
+    leg_start = path_start
+    for j, (target, up) in enumerate(legs):
+        cur_leg = (j, leg_start)
         fill, reason = (check_favorable if up == long_side else check_adverse)(target)
         if fill is not None:
             return fill, reason, peak_equity, sl_level, tp_level, trail_level, be_level
+        leg_start = target
 
     return None, "", peak_equity, sl_level, tp_level, trail_level, be_level
 
@@ -1117,10 +1244,53 @@ def run_backtest(
     be_trigger_pct = config.breakeven_trigger_pct or 0.0
     be_offset_pct = float(config.breakeven_offset_pct or 0.0)
     cooldown = max(int(config.cooldown_candles or 0), 0)
+
+    # ── Engine v7: partial take profit, loss-streak pause, dynamic sizing ────
+    # Every default below switches the feature off, which leaves the v6 arithmetic untouched.
+    ptp_pct = float(getattr(config, "partial_tp_pct", None) or 0.0)
+    if not (math.isfinite(ptp_pct) and ptp_pct > 0):
+        ptp_pct = 0.0
+    try:
+        ptp_size_pct = float(getattr(config, "partial_tp_size_pct", 50.0))
+    except (TypeError, ValueError):
+        ptp_size_pct = 50.0
+    # A stored config is lenient: never let a "partial" close all of a position (or none of it).
+    ptp_size_pct = min(max(ptp_size_pct if math.isfinite(ptp_size_pct) else 50.0, 5.0), 95.0)
+    ptp_frac = ptp_size_pct / 100.0
+    # The runner's stop has to sit behind the partial fill or it would close the runner on the
+    # tick that armed it, at a level the market is not at. StrategyConfigInput already rejects that
+    # pairing; a lenient stored config simply does not arm it.
+    ptp_move_be = bool(getattr(config, "partial_tp_move_sl_to_be", False)) and be_offset_pct < ptp_pct
+    pause_after = max(int(getattr(config, "max_consecutive_losses_pause", 0) or 0), 0)
+    pause_candles = max(int(getattr(config, "loss_pause_candles", 0) or 0), 0)
+    pause_on = pause_after > 0 and pause_candles > 0
+
     # Leverage always needs intrabar stepping: a liquidation can print long before a candle closes.
     has_protective = bool(sl_pct or tp_pct or trail_pct
                           or ((stop_mult or sl_atr or tp_atr) and atr is not None)
-                          or max_dd_pct or be_trigger_pct or leverage > 1.0)
+                          or max_dd_pct or be_trigger_pct or leverage > 1.0
+                          or ptp_pct)
+
+    sizing_mode = str(getattr(config, "sizing_mode", "fixed_pct") or "fixed_pct").strip().lower()
+    if sizing_mode not in ("volatility_target", "risk_per_trade"):
+        sizing_mode = "fixed_pct"
+    target_vol = float(getattr(config, "target_vol_pct", None) or 0.0)
+    risk_pct = float(getattr(config, "risk_per_trade_pct", None) or 0.0)
+    # Realised volatility, annualised, known at each candle's close: ``ann_vol[j]`` reads the log
+    # returns of candles ``j - lookback + 1 .. j`` and nothing later (NaN until that many exist).
+    ann_vol: list | None = None
+    if sizing_mode == "volatility_target" and target_vol > 0 and n >= 2:
+        lookback = max(2, int(getattr(config, "vol_lookback_bars", 20) or 20))
+        close_arr = cols.get("close")
+        log_ret = np.full(n, np.nan)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            prev_c, cur_c = close_arr[:-1], close_arr[1:]
+            log_ret[1:] = np.where((prev_c > 0) & (cur_c > 0), np.log(cur_c / prev_c), np.nan)
+        per_year = _periods_per_year(times_ms)
+        ann_vol = (
+            pd.Series(log_ret).rolling(lookback, min_periods=lookback).std(ddof=1)
+            * math.sqrt(per_year) * 100.0
+        ).tolist() if per_year > 0 else None
 
     # Optional finer-resolution sub-bars ("bar magnifier") for real-price intrabar execution.
     sub_ms: np.ndarray | None = None
@@ -1203,8 +1373,13 @@ def run_backtest(
     stop_loss_levels = np.full(n, np.nan)
     take_profit_levels = np.full(n, np.nan)
     breakeven_levels = np.full(n, np.nan)
+    partial_tp_levels = np.full(n, np.nan)
 
     last_exit_index: int | None = None
+    loss_streak = 0                  # losing positions in a row (engine v7 loss-streak pause)
+    pause_index: int | None = None   # candle the current loss-streak pause started on
+    loss_pauses = 0
+    partial_exits = 0
     peak_equity = initial
     halted = False
     halt_date: str | None = None
@@ -1214,10 +1389,60 @@ def run_backtest(
     gate_ok = dict(prev_gate_ok)
 
     def can_open(i: int) -> bool:
-        """Entries are blocked after a circuit breaker, and during the cooldown after an exit."""
+        """Entries are blocked after a circuit breaker, during the cooldown after an exit, and
+        while a loss-streak pause (engine v7) is running."""
         if halted:
             return False
+        if pause_index is not None and i - pause_index <= pause_candles:
+            return False
         return cooldown == 0 or last_exit_index is None or i - last_exit_index > cooldown
+
+    def allocation_frac(side: str, raw_price: float, i: int, intrabar_fill: bool,
+                        entry_atr: float | None) -> float:
+        """Fraction of the balance committed as margin by a new position (engine v7 sizing).
+
+        ``fixed_pct`` is ``position_size_pct`` exactly. The dynamic modes only ever scale *down*
+        from it, never below 1%, and fall back to it whenever they have nothing to scale on. The
+        engine holds one position at a time, so at entry the balance *is* the equity.
+        """
+        if sizing_mode == "fixed_pct":
+            return size_frac
+        if sizing_mode == "volatility_target":
+            if ann_vol is None:
+                return size_frac
+            # Zero lookahead: an intrabar order only knows the previous close's volatility.
+            j = i - 1 if intrabar_fill else i
+            vol = ann_vol[j] if 0 <= j < n else math.nan
+            if not (vol == vol and vol > 0):
+                return size_frac  # still warming up, or a perfectly flat window
+            pct = target_vol / vol * 100.0 / leverage
+        else:  # risk_per_trade
+            if not risk_pct > 0:
+                return size_frac
+            dist = initial_stop_distance_pct(side, raw_price, entry_atr)
+            if dist is None:
+                return size_frac  # no stop configured: there is no risk to size against
+            # notional = equity * risk / stop distance; margin = notional / leverage.
+            pct = risk_pct / dist * 100.0 / leverage
+        return min(max(pct / 100.0, 0.01), size_frac)
+
+    def initial_stop_distance_pct(side: str, raw_price: float,
+                                  entry_atr: float | None) -> float | None:
+        """Distance in % from the fill to the tightest stop that will guard the new position.
+
+        Uses the very level functions the walk will use (fixed % / ATR stop loss, and the % / ATR
+        trailing stop as it stands at entry), anchored at the slipped fill price.
+        """
+        price = _apply_slippage(raw_price, side, True)
+        if not price > 0:
+            return None
+        levels = (
+            _fixed_sl_level(price, side, sl_pct, sl_atr, entry_atr),
+            _trailing_level(price, entry_atr, stop_mult, trail_pct, side),
+        )
+        dists = [abs(price - lvl) / price * 100.0 for lvl in levels if lvl is not None]
+        dists = [d for d in dists if math.isfinite(d) and d > 0]
+        return min(dists) if dists else None
 
     def news_gate_ok(side: str, idx: int) -> bool:
         if news_sent is None or not (0 <= idx < n):
@@ -1318,6 +1543,15 @@ def run_backtest(
         if reason == "liquidation":
             lvl = f" at {_fmt_price(p.liq_price)}" if p.liq_price is not None else ""
             return f"Isolated margin liquidation ({leverage:g}× leverage{lvl})"
+        if reason == "partial_tp":
+            sign = "+" if long_side else "-"
+            detail = (f"Partial TP ({sign}{ptp_pct:g}% · {ptp_size_pct:g}% closed "
+                      f"→ {_fmt_price(exec_price)})")
+            if ptp_move_be:
+                lock = (f"{sign}{be_offset_pct:g}% profit lock" if be_offset_pct > 0
+                        else "breakeven")
+                detail += f"; runner stop → {lock}"
+            return detail
         if reason == "time_stop":
             return f"Time stop (held {time_stop} candles without exit)"
         if reason == "end_of_data":
@@ -1339,10 +1573,15 @@ def run_backtest(
         entry_detail: str | None = None,
         entry_index: int = 0,
         entry_atr: float | None = None,
+        intrabar_fill: bool = False,
     ) -> _Position | None:
-        """Commit isolated margin and open ``side``, or None when there is nothing left to risk."""
+        """Commit isolated margin and open ``side``, or None when there is nothing left to risk.
+
+        ``intrabar_fill`` tells the dynamic sizing modes what the order could know when it filled:
+        an intrabar fill sizes on the previous close, a close fill on its own candle's close.
+        """
         nonlocal balance, total_fees, total_slippage
-        margin = balance * size_frac
+        margin = balance * allocation_frac(side, price, entry_index, intrabar_fill, entry_atr)
         if not margin > 0 or not price > 0:
             return None
         raw_price = price
@@ -1395,6 +1634,7 @@ def run_backtest(
         advanced the funding clock to this bar's open.
         """
         nonlocal balance, total_fees, last_exit_index, total_slippage
+        nonlocal loss_streak, pause_index, loss_pauses
         last_exit_index = i
         # Hard invariant: a trade can never exit before it was opened. Entry timestamps are
         # refined to sub-bar precision, so candle-close exits can land on the entry's own candle.
@@ -1437,6 +1677,23 @@ def run_backtest(
         # exchange happened to close it at.
         mae_pct = -100.0 if reason == "liquidation" else round(max(-100.0, min(0.0, adv)), 2)
 
+        # ── Loss-streak pause (engine v7) ──────────────────────────────────────
+        # Counted per *position*: a runner stopped at breakeven after a partial take profit banked
+        # its gain is a winner, so the slice it already realised is part of the verdict.
+        if pause_on:
+            if round(pnl + p.partial_pnl, 2) < 0:
+                loss_streak += 1
+                if loss_streak >= pause_after:
+                    pause_index = i
+                    loss_streak = 0  # the pause serves the streak; trading resumes from scratch
+                    loss_pauses += 1
+                    note = (f"Loss-streak pause: {pause_after} losing trade"
+                            f"{'s' if pause_after != 1 else ''} in a row → no new entries for "
+                            f"{pause_candles} candle{'s' if pause_candles != 1 else ''}")
+                    exit_detail = f"{exit_detail} · {note}" if exit_detail else note
+            else:
+                loss_streak = 0  # a winner (or a flat trade) breaks the streak, as in _streaks
+
         trades.append(TradeRecord(
             entry_date=_iso(p.entry_ms),
             exit_date=_iso(exit_ms),
@@ -1454,6 +1711,69 @@ def run_backtest(
             mfe_pct=round(max(0.0, fav), 2),
             duration_hours=round(max(0.0, (exit_ms - p.entry_ms) / 3_600_000.0), 2),
         ))
+
+    def partial_close(p: _Position, exit_ms: int, price: float) -> float:
+        """Realise ``ptp_frac`` of ``p`` at ``price`` (the partial take profit); returns the cash.
+
+        Funding is settled on the whole position up to the fill instant first, so the slice takes
+        exactly its share of everything accrued so far and the runner keeps the rest. Taker fee and
+        slippage apply to the slice alone. The runner keeps its entry price, liquidation level and
+        leverage; only its size (qty, margin, entry fee) shrinks. Never touches the cooldown.
+        """
+        nonlocal balance, total_fees, total_slippage, partial_exits
+        exit_ms = max(exit_ms, p.entry_ms)
+        accrue_to(p, exit_ms, price)
+        raw_price = price
+        price = _apply_slippage(raw_price, p.side, False)
+        qty = p.qty * ptp_frac
+        margin = p.margin * ptp_frac
+        entry_fee = p.entry_fee * ptp_frac
+        funding = p.funding_pnl * ptp_frac
+        total_slippage += abs(price - raw_price) * qty
+        exit_fee = qty * price * fee_rate
+        total_fees += exit_fee
+        move = (price - p.entry_price) if p.side == "long" else (p.entry_price - price)
+        proceeds = max(0.0, (margin - entry_fee) + qty * move + funding - exit_fee)
+        balance += proceeds
+        pnl = proceeds - margin
+
+        # The runner: whatever the slice did not take.
+        p.qty -= qty
+        p.margin -= margin
+        p.entry_fee -= entry_fee
+        p.funding_pnl -= funding
+        p.partial_tp_taken = True
+        p.partial_pnl += pnl
+        if ptp_move_be:
+            p.be_forced = True
+
+        # Excursions of the slice: the path up to (and including) its own fill.
+        if p.side == "long":
+            fav = (max(p.watermark, price, p.entry_price) / p.entry_price - 1.0) * 100.0 * leverage
+            adv = (min(p.adverse_watermark, price, p.entry_price) / p.entry_price - 1.0) * 100.0 * leverage
+        else:
+            fav = (1.0 - min(p.watermark, price, p.entry_price) / p.entry_price) * 100.0 * leverage
+            adv = (1.0 - max(p.adverse_watermark, price, p.entry_price) / p.entry_price) * 100.0 * leverage
+        coin = getattr(config, "coin", "BTC")
+        partial_exits += 1
+        trades.append(TradeRecord(
+            entry_date=_iso(p.entry_ms),
+            exit_date=_iso(exit_ms),
+            entry_price=round_price(p.entry_price, coin) or 0.0,
+            exit_price=round_price(price, coin) or 0.0,
+            pnl=round(pnl, 2),
+            pnl_pct=round(pnl / margin * 100 if margin > 0 else 0.0, 2),
+            side=p.side,
+            exit_reason="partial_tp",
+            entry_reason=p.entry_reason,
+            entry_detail=p.entry_detail,
+            exit_detail=format_protective_detail(p, "partial_tp", price, None),
+            funding_pnl=round(funding, 2),
+            mae_pct=round(max(-100.0, min(0.0, adv)), 2),
+            mfe_pct=round(max(0.0, fav), 2),
+            duration_hours=round(max(0.0, (exit_ms - p.entry_ms) / 3_600_000.0), 2),
+        ))
+        return proceeds
 
     def sub_bar_span(i: int) -> tuple[int, int] | None:
         """``[lo, hi)`` sub-bar indices covering candle ``i``, or None when it has none."""
@@ -1520,9 +1840,15 @@ def run_backtest(
         c_ms = int(times_ms[i])
         sl_lvl = tp_lvl = trail_lvl = be_lvl = None
         idle = not has_protective and rule_price is None  # nothing on this candle can exit
+        # Partial take profit still pending on this position (engine v7): its level is fixed off
+        # the entry price, so it is known before the candle starts.
+        ptp_lvl = None
+        if ptp_pct and not p.partial_tp_taken and p.entry_price > 0:
+            ptp_lvl = p.entry_price * ((1.0 + ptp_pct / 100.0) if p.side == "long"
+                                       else (1.0 - ptp_pct / 100.0))
 
         def walk(bar_o: float, bar_h: float, bar_l: float, bar_c: float,
-                 kind: int | None) -> tuple[float | None, str]:
+                 kind: int | None, bar_ms: int) -> tuple[float | None, str]:
             """Resolve one bar: the earlier of a protective exit and the exit-rule level."""
             nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl
             fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl = _eval_protective_bar(
@@ -1531,6 +1857,9 @@ def run_backtest(
                 balance, peak_equity, entry_kind=kind,
                 be_trigger_pct=be_trigger_pct, be_offset_pct=be_offset_pct,
                 sl_atr=sl_atr, tp_atr=tp_atr,
+                ptp_level=ptp_lvl,
+                on_partial=(lambda px: partial_close(p, bar_ms, px)) if ptp_lvl is not None else None,
+                rule_price=rule_price, rule_kind=rule_kind,
             )
             if rule_price is not None:
                 high_px, low_px = _post_entry_extremes(bar_o, bar_h, bar_l, bar_c, kind)
@@ -1553,6 +1882,8 @@ def run_backtest(
                 p.adverse_watermark = adv
 
         def record_levels() -> None:
+            if ptp_lvl is not None:
+                partial_tp_levels[i] = ptp_lvl
             if sl_lvl is not None:
                 stop_loss_levels[i] = sl_lvl
             if tp_lvl is not None:
@@ -1583,7 +1914,7 @@ def run_backtest(
                     return None, "", c_ms
                 for s in range(start_s, hi):
                     fill, reason = walk(sub_O[s], sub_H[s], sub_L[s], sub_C[s],
-                                        entry_kind if s == start_s else None)
+                                        entry_kind if s == start_s else None, int(sub_ms[s]))
                     if fill is not None:
                         record_levels()
                         return fill, reason, int(sub_ms[s])
@@ -1595,7 +1926,7 @@ def run_backtest(
         if idle:
             track_extremes(*_post_entry_extremes(O[i], H[i], L[i], C[i], entry_kind))
             return None, "", c_ms
-        fill, reason = walk(O[i], H[i], L[i], C[i], entry_kind)
+        fill, reason = walk(O[i], H[i], L[i], C[i], entry_kind, c_ms)
         record_levels()
         return fill, reason, c_ms
 
@@ -1708,6 +2039,7 @@ def run_backtest(
                     entry_detail=format_entry_detail(entry_side, i, entry_fired, entry_kind is not None),
                     entry_index=i,
                     entry_atr=_entry_atr_for(i, entry_kind is not None),
+                    intrabar_fill=entry_kind is not None,
                 )
                 start_funding_clock(pos, entry_kind, c_close_ms)
             if pos is None:
@@ -1835,6 +2167,7 @@ def run_backtest(
                             entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
                             entry_index=i,
                             entry_atr=_entry_atr_for(i, flip_kind is not None),
+                            intrabar_fill=flip_kind is not None,
                         )
                         start_funding_clock(pos, flip_kind, c_close_ms)
                     else:
@@ -1857,6 +2190,7 @@ def run_backtest(
                                         entry_detail=format_entry_detail(cur, i, re_fired, re_kind is not None),
                                         entry_index=i,
                                         entry_atr=_entry_atr_for(i, re_kind is not None),
+                                        intrabar_fill=re_kind is not None,
                                     )
                                     start_funding_clock(pos, re_kind, c_close_ms)
                                 if pos is None:
@@ -1876,6 +2210,7 @@ def run_backtest(
                                 entry_detail=format_entry_detail(opp, i, flip_fired, flip_kind is not None),
                                 entry_index=i,
                                 entry_atr=_entry_atr_for(i, flip_kind is not None),
+                                intrabar_fill=flip_kind is not None,
                             )
                             start_funding_clock(pos, flip_kind, c_close_ms)
                 if pos is not None:
@@ -1949,6 +2284,8 @@ def run_backtest(
         long_trades=long_trades,
         short_trades=len(trades) - long_trades,
         liquidations=sum(1 for t in trades if t.exit_reason == "liquidation"),
+        partial_exits=partial_exits,
+        loss_pauses=loss_pauses,
         halted_by_drawdown=halted,
         drawdown_halt_date=halt_date,
         total_funding=round(total_funding, 2),
@@ -1996,4 +2333,5 @@ def run_backtest(
         stop_loss_level=stop_loss_levels,
         take_profit_level=take_profit_levels,
         breakeven_level=breakeven_levels,
+        partial_tp_level=partial_tp_levels,
     )

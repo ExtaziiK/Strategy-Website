@@ -13,6 +13,7 @@ higher-timeframe candle that had already *closed* when it opened.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -40,7 +41,9 @@ EVENT_COLUMNS = (
     "day_of_week",
     "day_of_month",
 )
-PLAIN_COLUMNS = MACD_COLUMNS + SENTIMENT_COLUMNS + PERP_COLUMNS + NEWS_COLUMNS + EVENT_COLUMNS  # indicators without a period suffix
+VOLUME_COLUMNS = ("obv",)
+PLAIN_COLUMNS = (MACD_COLUMNS + SENTIMENT_COLUMNS + PERP_COLUMNS + NEWS_COLUMNS + EVENT_COLUMNS
+                 + VOLUME_COLUMNS)  # indicators without a period suffix
 
 # Canonical Bitcoin halving dates (UTC) plus projected future halvings (~1,458 days / 210,000 blocks)
 # so both historical backtests and live Hyperliquid bots transition across cycles cleanly.
@@ -87,6 +90,11 @@ DEFAULT_PERIODS = {
     "roc": 14,
     "volume_ratio": 20,
     "drawdown": 90,
+    # Engine v7
+    "hma": 20,
+    "ema_slope": 20,
+    "keltner_width": 20,
+    "obv_ema": 20,
 }
 # Longest name first so the alternation never settles for a shorter prefix.
 _PERIOD_REF_RE = re.compile(
@@ -628,7 +636,110 @@ def add_news_indicators(
     return df
 
 
+# ── Engine v7 pro indicators ─────────────────────────────────────────────────
+# Same contract as everything above: a value at candle ``i`` reads candles ``<= i`` only, and every
+# series is defined from the first candle (min_periods=1 semantics) so overlays start at bar 0.
+
+def _wma(values: np.ndarray, period: int) -> np.ndarray:
+    """Linearly weighted moving average (newest bar weighs ``period``, oldest 1).
+
+    Strictly causal. Before ``period`` bars exist it is the WMA of every bar seen so far, which is
+    what a rolling window with ``min_periods=1`` means for a weighted average.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    n = len(values)
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out
+    w = max(1, int(period))
+    warm = min(n, w - 1)
+    if warm > 0:
+        ranks = np.arange(1, warm + 1, dtype=np.float64)
+        out[:warm] = np.cumsum(ranks * values[:warm]) / (ranks * (ranks + 1.0) / 2.0)
+    if n >= w:
+        weights = np.arange(1, w + 1, dtype=np.float64)
+        windows = np.lib.stride_tricks.sliding_window_view(values, w)
+        out[w - 1:] = windows @ weights / (w * (w + 1) / 2.0)
+    return out
+
+
+def add_hma(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``hma_{period}``: Hull MA = ``WMA(2*WMA(close, n/2) - WMA(close, n), floor(sqrt(n)))``."""
+    close = df["close"].to_numpy(dtype=np.float64)
+    n = max(1, int(period))
+    half = max(1, n // 2)
+    root = max(1, math.isqrt(n))
+    raw = 2.0 * _wma(close, half) - _wma(close, n)
+    df[f"hma_{period}"] = _wma(raw, root)
+    return df
+
+
+def add_ema_slope(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``ema_slope_{period}``: % change of ``EMA(period)`` over one bar (0 on the first bar)."""
+    ema = df["close"].ewm(span=period, min_periods=1, adjust=False).mean().to_numpy(dtype=np.float64)
+    slope = np.zeros(len(ema), dtype=np.float64)
+    if len(ema) > 1:
+        prev = ema[:-1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            slope[1:] = np.where(prev != 0, (ema[1:] - prev) / np.where(prev != 0, prev, 1.0) * 100.0, 0.0)
+    df[f"ema_slope_{period}"] = slope
+    return df
+
+
+def add_keltner_width(df: pd.DataFrame, period: int = 20, multiplier: float = 2.0) -> pd.DataFrame:
+    """Add ``keltner_width_{period}``: Keltner channel width as a % of its EMA midline.
+
+    Built from exactly the same EMA and ATR as :func:`add_keltner`, so it pairs with ``bb_width``
+    for a TTM-style squeeze (Bollinger width inside Keltner width).
+    """
+    mid = df["close"].ewm(span=period, min_periods=1, adjust=False).mean()
+    atr = _true_range(df).ewm(span=period, min_periods=1, adjust=False).mean()
+    upper = (mid + multiplier * atr).to_numpy(dtype=np.float64)
+    lower = (mid - multiplier * atr).to_numpy(dtype=np.float64)
+    mid_arr = mid.to_numpy(dtype=np.float64)
+    df[f"keltner_width_{period}"] = np.where(
+        mid_arr > 0, (upper - lower) / np.where(mid_arr > 0, mid_arr, 1.0) * 100.0, 0.0,
+    )
+    return df
+
+
+def _obv_values(df: pd.DataFrame) -> np.ndarray:
+    """On-Balance Volume, anchored at 0 on the first candle of the frame.
+
+    The level is relative to wherever the frame starts (a backtest window, a live warm-up), so a
+    rule should compare it with its own average (``obv > obv_ema_20``) rather than a fixed number.
+    """
+    if "obv" in df.columns:
+        return df["obv"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    vol = df["volume"].to_numpy(dtype=np.float64)
+    n = len(close)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    step = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        direction = np.sign(np.diff(close))
+        flow = direction * vol[1:]
+        step[1:] = np.where(np.isfinite(flow), flow, 0.0)
+    return np.cumsum(step)
+
+
+def add_obv(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``obv``: cumulative volume, signed by each candle's close-to-close direction."""
+    if "obv" not in df.columns:
+        df["obv"] = _obv_values(df)
+    return df
+
+
+def add_obv_ema(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+    """Add ``obv_ema_{period}``: EMA of :func:`add_obv`'s series, for ``obv`` crossovers."""
+    obv = pd.Series(_obv_values(df), index=df.index)
+    df[f"obv_ema_{period}"] = obv.ewm(span=period, min_periods=1, adjust=False).mean()
+    return df
+
+
 _PLAIN_ADDERS = {
+    "obv": add_obv,
     "fear_greed": add_fear_greed,
     "halving_days": add_halving_days,
     "days_since_halving": add_days_since_halving,
@@ -672,6 +783,10 @@ _ADDERS = {
     "roc": add_roc,
     "volume_ratio": add_volume_ratio,
     "drawdown": add_drawdown,
+    "hma": add_hma,
+    "ema_slope": add_ema_slope,
+    "keltner_width": add_keltner_width,
+    "obv_ema": add_obv_ema,
 }
 
 

@@ -354,7 +354,7 @@ def test_backtest_endpoint_includes_news_series_and_events(fake_market, monkeypa
     resp = client.post("/backtest/", json={"config": cfg})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["engine_version"] == 6
+    assert body["engine_version"] == 7
     assert "news_sentiment" in body["indicators"]
     assert "news_volume" in body["indicators"]
     assert "news_shock" in body["indicators"]

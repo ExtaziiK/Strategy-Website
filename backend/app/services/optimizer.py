@@ -69,10 +69,14 @@ INTRABAR_CONFIG_PARAMS = frozenset({
     "stop_loss_pct", "take_profit_pct", "stop_loss_atr", "take_profit_atr",
     "trailing_stop_pct", "trailing_stop_atr",
     "max_drawdown_pct", "breakeven_trigger_pct", "leverage",
+    "partial_tp_pct",
 })
 
-# Config fields that are whole numbers of candles rather than a continuous amount.
-INTEGER_CONFIG_PARAMS = frozenset({"cooldown_candles", "trailing_stop_atr_period", "time_stop_candles"})
+# Config fields that are whole numbers (of candles, or of trades) rather than a continuous amount.
+INTEGER_CONFIG_PARAMS = frozenset({
+    "cooldown_candles", "trailing_stop_atr_period", "time_stop_candles",
+    "loss_pause_candles", "max_consecutive_losses_pause", "vol_lookback_bars",
+})
 
 CONFIG_LABELS = {
     "stop_loss_pct": "Stop loss (%)",
@@ -89,6 +93,13 @@ CONFIG_LABELS = {
     "leverage": "Leverage (x)",
     "max_drawdown_pct": "Max drawdown (%)",
     "position_size_pct": "Position size (%)",
+    "partial_tp_pct": "Partial take profit (%)",
+    "partial_tp_size_pct": "Partial take profit size (%)",
+    "target_vol_pct": "Volatility target (% / yr)",
+    "vol_lookback_bars": "Volatility lookback (candles)",
+    "risk_per_trade_pct": "Risk per trade (%)",
+    "max_consecutive_losses_pause": "Losses before pause",
+    "loss_pause_candles": "Loss pause (candles)",
 }
 
 RULE_LIST_LABELS = {
@@ -146,6 +157,11 @@ INDICATOR_LABELS = {
     "month_of_year": "Month",
     "day_of_week": "Day of Week",
     "day_of_month": "Day of Month",
+    "hma": "HMA",
+    "ema_slope": "EMA Slope",
+    "keltner_width": "Keltner Width",
+    "obv": "OBV",
+    "obv_ema": "OBV EMA",
 }
 
 # "ema_50" -> ("ema", 50); longest indicator name first so nothing settles for a shorter prefix.
@@ -385,6 +401,7 @@ def _needs_intrabar(config: StrategyConfig, rules: list) -> bool:
         or config.trailing_stop_atr
         or config.max_drawdown_pct
         or config.breakeven_trigger_pct
+        or getattr(config, "partial_tp_pct", None)
         or (config.leverage or 1.0) > 1.0
         or any(r.indicator == "price" and r.comparator in ("crosses_above", "crosses_below")
                for r in rules)
