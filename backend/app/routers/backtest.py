@@ -10,6 +10,8 @@ from app.coins import get_coin_spec, normalize_coin
 from app.database import DatabaseNotConfigured, get_supabase
 from app.models import BacktestRequest, BacktestResultResponse, StrategyConfigInput
 from app.models_research import (
+    MonteCarloRequest,
+    MonteCarloSummary,
     OptimizeRequest,
     OptimizeResponse,
     PortfolioRequest,
@@ -18,6 +20,7 @@ from app.models_research import (
     WalkForwardResponse,
 )
 from app.services.backtester import BacktestOutput, run_backtest
+from app.services.monte_carlo import run_monte_carlo
 from app.services.optimizer import run_optimization, run_walk_forward
 from app.services.portfolio import run_portfolio_backtest
 from app.services.data_fetcher import (
@@ -390,6 +393,19 @@ def portfolio_endpoint(request: PortfolioRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/monte-carlo", response_model=MonteCarloSummary)
+def monte_carlo_endpoint(request: MonteCarloRequest):
+    """Backtest once, then re-sequence the trades thousands of times: drawdown and ruin risk."""
+    try:
+        summary = run_monte_carlo(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    # The summary was validated when it was built; skip a second pass over every band and path.
+    return ORJSONResponse(summary.model_dump())
 
 
 @router.get("/{strategy_id}")

@@ -3,9 +3,10 @@
 The first two features sweep a strategy's parameters, so they share one description of *what* may
 be swept (:class:`OptimizeParamSpec`) and one objective metric vocabulary. The third
 (:class:`PortfolioRequest`) sweeps the *market* instead: the same strategy, unchanged, across
-several coins at once. Everything here is strict: a sweep that would run thousands of backtests,
-point at a rule that does not exist, or allocate a portfolio with no capital in it, is rejected
-with a 422 before a single candle is downloaded.
+several coins at once. The fourth (:class:`MonteCarloRequest`) runs the strategy once and
+re-sequences its trades to stress-test the result. Everything here is strict: a sweep that would
+run thousands of backtests, point at a rule that does not exist, or allocate a portfolio with no
+capital in it, is rejected with a 422 before a single candle is downloaded.
 """
 from __future__ import annotations
 
@@ -410,4 +411,77 @@ class PortfolioResponse(BaseModel):
     correlation_coins: list[str]
     # Pairwise correlation of per-candle equity returns; None where the pair barely overlaps.
     correlation_matrix: list[list[Optional[float]]]
+    elapsed_ms: int
+
+
+# ── Monte Carlo stress test ──────────────────────────────────────────────────
+# The backtest runs once; its realised trades are then re-sequenced thousands of times:
+#   shuffle   - a random permutation of the same trades. Compounded on the whole account the final
+#               balance cannot change, so this isolates *path* risk: how deep the drawdown could
+#               have been had the same trades arrived in a different order.
+#   bootstrap - sampling with replacement. Tests drawdown *and* return variance: the confidence
+#               interval on what this edge might have earned over the same number of trades.
+MonteCarloMethod = Literal["shuffle", "bootstrap"]
+
+# Band / sample-path x-axis budget: every trade index up to 250 trades, thinned beyond that.
+MC_MAX_BAND_POINTS = 251
+MC_SAMPLE_PATHS = 15
+MC_HISTOGRAM_BINS = 20
+
+
+class MonteCarloRequest(BaseModel):
+    config: StrategyConfigInput
+    simulations: int = Field(500, ge=50, le=2000)
+    method: MonteCarloMethod = "bootstrap"
+    # A path counts towards the risk of ruin once its peak-to-trough drawdown reaches this.
+    ruin_drawdown_pct: float = Field(50.0, ge=5.0, le=99.0)
+    # Fixed by default so the same request always draws the same paths; a "re-roll" sends a new one.
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+
+
+class MonteCarloPercentileBand(BaseModel):
+    """The distribution of account equity after ``trade_index`` trades (0 = the initial balance)."""
+
+    trade_index: int
+    p5: float
+    p25: float
+    p50: float
+    p75: float
+    p95: float
+    actual: float  # the real, chronological backtest's equity at this trade index
+
+
+class HistogramBin(BaseModel):
+    bin_min: float
+    bin_max: float
+    count: int
+
+
+class MonteCarloSummary(BaseModel):
+    simulations: int
+    trade_count: int
+    method: MonteCarloMethod
+    initial_balance: float
+    actual_final_balance: float
+    actual_roi_pct: float
+    # Measured on the same closed-trade equity path the simulations produce, so it compares like
+    # for like with the simulated drawdowns. It is therefore <= the backtest's own candle-level
+    # ``max_drawdown``, which also counts the open-trade dips between exits.
+    actual_max_drawdown_pct: float
+    median_final_balance: float
+    p5_final_balance: float
+    p95_final_balance: float
+    median_roi_pct: float
+    p5_roi_pct: float
+    p95_roi_pct: float
+    median_max_drawdown_pct: float
+    p95_max_drawdown_pct: float
+    worst_max_drawdown_pct: float
+    prob_profit_pct: float   # % of paths that end above initial_balance
+    prob_ruin_pct: float     # % of paths whose max drawdown reaches ruin_drawdown_pct
+    ruin_drawdown_pct: float
+    bands: list[MonteCarloPercentileBand]
+    # Up to MC_SAMPLE_PATHS simulated equity paths, on the same x-axis as ``bands``.
+    sample_paths: list[list[float]]
+    final_roi_histogram: list[HistogramBin]
     elapsed_ms: int
