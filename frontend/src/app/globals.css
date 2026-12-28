@@ -1,40 +1,41 @@
 @import "tailwindcss";
 
 @theme {
-  /* Hyperliquid × Intel.trade obsidian-emerald surface ramp */
-  --color-canvas: #040a08;
-  --color-panel: #0a1310;
-  --color-raised: #0f1c18;
-  --color-hover: #152620;
-  --color-line: #192b25;
-  --color-line-strong: #264037;
+  /* Neutral cool-slate surface ramp: canvas < panel < raised < hover */
+  --color-canvas: #0b0d10;
+  --color-panel: #111419;
+  --color-raised: #171b22;
+  --color-hover: #1e232c;
+  --color-line: #232833;
+  --color-line-strong: #313846;
 
-  /* Crisp sage-white text ramp */
-  --color-fg: #edf5f2;
-  --color-muted: #8aa39a;
-  --color-faint: #556e66;
+  /* Neutral ink ramp */
+  --color-fg: #eef1f5;
+  --color-muted: #939dad;
+  --color-faint: #636d7e;
 
-  /* Brand (Hyperliquid Mint) & trading semantics */
-  --color-brand: #97fce4;
-  --color-brand-hover: #b8ffef;
-  --color-brand-soft: #97fce4;
-  --color-brand-ink: #041410;
-  --color-up: #2dd4a8;
-  --color-down: #f05462;
-  --color-warn: #f5b841;
-  --color-buy: #56e3cf;
-  --color-sell: #fb923c;
-  /* Short side: deliberately far from mint-long and coral-red candles */
-  --color-short: #e879f9;
+  /* Cobalt-steel brand: solid fills only, never glows */
+  --color-brand: #3b82f6;
+  --color-brand-hover: #60a5fa;
+  --color-brand-soft: #93c5fd;
+  --color-brand-ink: #ffffff;
+
+  /* Trading semantics */
+  --color-up: #22c55e;
+  --color-down: #ef4444;
+  --color-warn: #f59e0b;
+  --color-buy: #22c55e;
+  --color-sell: #f97316;
+  /* Short side: violet stays clear of both green longs and red down candles */
+  --color-short: #c084fc;
   --color-short-exit: #38bdf8;
-  --color-series-a: #56e3cf;
+  --color-series-a: #3b82f6;
   --color-series-b: #f59e0b;
 }
 
 @theme inline {
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --font-display: var(--font-instrument-serif), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-ibm-plex-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-ibm-plex-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
@@ -47,17 +48,13 @@
   body {
     min-height: 100dvh;
     background-color: var(--color-canvas);
-    background-image:
-      radial-gradient(ellipse 75% 38% at 50% -10%, rgba(151, 252, 228, 0.085), transparent 68%),
-      radial-gradient(ellipse 45% 28% at 88% 0%, rgba(45, 212, 168, 0.05), transparent 62%);
-    background-repeat: no-repeat;
     color: var(--color-fg);
     font-family: var(--font-sans);
     text-rendering: optimizeLegibility;
   }
 
   ::selection {
-    background-color: color-mix(in oklab, var(--color-brand) 30%, transparent);
+    background-color: color-mix(in oklab, var(--color-brand) 35%, transparent);
     color: var(--color-fg);
   }
 
@@ -65,7 +62,7 @@
     outline-color: var(--color-brand);
   }
 
-  /* Thin, quiet emerald-tinted scrollbars */
+  /* Thin, quiet scrollbars */
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--color-line-strong) transparent;
@@ -74,26 +71,23 @@
   input[type="date"]::-webkit-calendar-picker-indicator {
     opacity: 0.6;
     cursor: pointer;
-    filter: invert(0.8) sepia(0.2) hue-rotate(115deg);
+    filter: invert(0.75);
+  }
+
+  /* Search fields draw their own clear button so it matches across browsers. */
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
   }
 }
 
 @utility select-chevron {
   padding-right: 1.9rem;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238aa39a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23939dad' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 0.55rem center;
   background-size: 0.9rem;
-}
-
-/* Pure-CSS Intel.trade / Hyperliquid subtle dot-matrix atmosphere (0 JS cost) */
-@utility bg-dot-matrix {
-  background-image: radial-gradient(rgba(151, 252, 228, 0.14) 1px, transparent 1px);
-  background-size: 18px 18px;
-}
-
-@utility panel-highlight {
-  box-shadow: inset 0 1px 0 rgba(151, 252, 228, 0.05);
 }
 
 /* Keep the TradingView attribution required by the chart library's license, just quieter. */

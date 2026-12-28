@@ -3,7 +3,7 @@
  * The navbar's identity control: a sign-in button, or who you are and what that unlocks.
  *
  * Avatars are user-supplied URLs, so every one of them has a deterministic fallback derived from
- * the account id — a broken or blocked image degrades to initials on a stable emerald tile instead
+ * the account id — a broken or blocked image degrades to initials on a stable slate-blue tile instead
  * of an empty box, and the tile is the same colour on every device for the same account.
  */
 import Link from "next/link";
@@ -37,12 +37,10 @@ function hashOf(value: string): number {
   return Math.abs(hash);
 }
 
-/** Emerald-through-teal only, so no account ever lands outside the palette. */
+/** Steel-through-cobalt hues at low saturation only, so no account ever lands outside the palette. */
 function tileStyle(seed: string): React.CSSProperties {
-  const hue = 138 + (hashOf(seed) % 52);
-  return {
-    backgroundImage: `linear-gradient(135deg, hsl(${hue} 62% 30%), hsl(${hue + 14} 55% 15%))`,
-  };
+  const hue = 205 + (hashOf(seed) % 30);
+  return { backgroundColor: `hsl(${hue} 32% 26%)` };
 }
 
 export function UserAvatar({
@@ -80,7 +78,7 @@ export function UserAvatar({
       aria-hidden="true"
       style={{ ...tileStyle(user.id || user.display_name), width: size, height: size }}
       className={cn(
-        "inline-flex shrink-0 select-none items-center justify-center rounded-full border border-brand/25 font-mono font-semibold uppercase leading-none text-brand-soft",
+        "inline-flex shrink-0 select-none items-center justify-center rounded-full border border-line-strong font-semibold uppercase leading-none text-fg",
         className,
       )}
     >
@@ -121,7 +119,7 @@ export function UserMenu() {
   }, [open]);
 
   if (loading && !user) {
-    return <Skeleton className="h-8 w-[76px] shrink-0 rounded-lg" />;
+    return <Skeleton className="h-8 w-[76px] shrink-0 rounded-md" />;
   }
 
   if (!user) {
@@ -129,7 +127,7 @@ export function UserMenu() {
       <button
         type="button"
         onClick={openAuthModal}
-        className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-brand/30 bg-brand/[0.10] px-3 text-[13px] font-medium text-brand-soft transition-colors hover:bg-brand/[0.18] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+        className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-line bg-raised px-3 text-[13px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
       >
         <Icon name="user" size={13} />
         Sign in
@@ -150,8 +148,8 @@ export function UserMenu() {
         aria-controls={open ? menuId : undefined}
         title={`${user.display_name} · ${identityLine(user)}`}
         className={cn(
-          "inline-flex h-8 max-w-[168px] cursor-pointer items-center gap-1.5 rounded-lg border px-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:px-2",
-          open ? "border-brand/35 bg-brand/[0.1] text-fg" : "border-line bg-panel/80 text-muted hover:border-line-strong hover:text-fg",
+          "inline-flex h-8 max-w-[168px] cursor-pointer items-center gap-1.5 rounded-md border px-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:px-2",
+          open ? "border-line-strong bg-hover text-fg" : "border-line bg-raised text-muted hover:border-line-strong hover:text-fg",
         )}
       >
         <UserAvatar user={user} size={22} />
@@ -171,14 +169,14 @@ export function UserMenu() {
           id={menuId}
           role="menu"
           aria-label="Account"
-          className="panel-highlight absolute right-0 top-[calc(100%+6px)] z-50 w-60 overflow-hidden rounded-xl border border-line-strong bg-panel shadow-2xl"
+          className="absolute right-0 top-[calc(100%+6px)] z-50 w-60 overflow-hidden rounded-lg border border-line-strong bg-panel shadow-xl shadow-black/40"
         >
           <div className="border-b border-line px-3 py-2.5">
             <div className="flex items-center gap-2">
               <UserAvatar user={user} size={30} />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[13px] font-semibold text-fg">{user.display_name}</p>
-                <p className="truncate font-mono text-[10px] text-faint">{identityLine(user)}</p>
+                <p className="truncate text-xs text-faint">{identityLine(user)}</p>
               </div>
             </div>
             {user.is_admin && (
@@ -191,11 +189,11 @@ export function UserMenu() {
 
           <Link href={routes.profile} role="menuitem" onClick={close} className={itemClass}>
             <Icon name="user" size={14} className="shrink-0 text-faint" />
-            Profile &amp; Preferences
+            Profile &amp; preferences
           </Link>
           <Link href="/bots" role="menuitem" onClick={close} className={itemClass}>
             <Icon name="bot" size={14} className="shrink-0 text-faint" />
-            <span className="flex-1">Trading Bots</span>
+            <span className="flex-1">Trading bots</span>
             {user.is_admin && (
               <Badge tone="brand" className="shrink-0 text-[10px]">
                 Admin unlocked

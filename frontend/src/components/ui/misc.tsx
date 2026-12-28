@@ -26,14 +26,14 @@ export function Skeleton({ className }: { className?: string }) {
 type Tone = "neutral" | "brand" | "up" | "down" | "warn" | "buy" | "sell" | "short";
 
 const BADGE_TONES: Record<Tone, string> = {
-  neutral: "border-line bg-raised/85 text-muted",
-  brand: "border-brand/30 bg-brand/[0.09] text-brand-soft",
-  up: "border-up/25 bg-up/[0.09] text-up",
-  down: "border-down/30 bg-down/[0.09] text-down",
-  warn: "border-warn/30 bg-warn/[0.09] text-warn",
-  buy: "border-buy/30 bg-buy/[0.09] text-buy",
-  sell: "border-sell/30 bg-sell/[0.09] text-sell",
-  short: "border-short/30 bg-short/[0.09] text-short",
+  neutral: "border-line bg-raised text-muted",
+  brand: "border-brand/30 bg-brand/10 text-brand-soft",
+  up: "border-up/25 bg-up/[0.08] text-up",
+  down: "border-down/25 bg-down/[0.08] text-down",
+  warn: "border-warn/25 bg-warn/[0.08] text-warn",
+  buy: "border-buy/25 bg-buy/[0.08] text-buy",
+  sell: "border-sell/25 bg-sell/[0.08] text-sell",
+  short: "border-short/25 bg-short/[0.08] text-short",
 };
 
 export function Badge({ tone = "neutral", children, className, title }: { tone?: Tone; children: ReactNode; className?: string; title?: string }) {
@@ -41,7 +41,7 @@ export function Badge({ tone = "neutral", children, className, title }: { tone?:
     <span
       title={title}
       className={cn(
-        "inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[11px] font-medium",
+        "inline-flex h-5 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-medium leading-none",
         BADGE_TONES[tone],
         className,
       )}
@@ -51,14 +51,14 @@ export function Badge({ tone = "neutral", children, className, title }: { tone?:
   );
 }
 
-/** Crisp asset ticker badge with a subtle colour dot, shared across cards, headers and forms. */
+/** Asset ticker badge with the coin's identity dot, shared across cards, tables, headers and forms. */
 export function CoinBadge({ coin, showPair = false, className }: { coin?: string | null; showPair?: boolean; className?: string }) {
   const meta = coinMeta(coin);
   return (
     <span
-      title={`${meta.name} (${meta.pair} · ${meta.sourceLabel})`}
+      title={`${meta.name}, ${meta.pair} on ${meta.sourceLabel}`}
       className={cn(
-        "inline-flex h-5 items-center gap-1.5 whitespace-nowrap rounded-md border border-line-strong/80 bg-raised px-1.5 font-mono text-[11px] font-semibold tracking-tight text-fg",
+        "inline-flex h-5 items-center gap-1.5 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 font-mono text-[11px] font-medium leading-none text-fg",
         className,
       )}
     >
@@ -69,14 +69,14 @@ export function CoinBadge({ coin, showPair = false, className }: { coin?: string
 }
 
 export function Card({ children, className }: { children: ReactNode; className?: string }) {
-  return <section className={cn("panel-highlight rounded-xl border border-line bg-panel", className)}>{children}</section>;
+  return <section className={cn("rounded-lg border border-line bg-panel", className)}>{children}</section>;
 }
 
 export function CardHeader({ title, meta, actions }: { title: ReactNode; meta?: ReactNode; actions?: ReactNode }) {
   return (
-    <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5">
-      <h2 className="text-sm font-semibold tracking-tight text-fg">{title}</h2>
-      {meta && <div className="text-xs text-faint">{meta}</div>}
+    <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2">
+      <h2 className="text-sm font-semibold text-fg">{title}</h2>
+      {meta && <div className="text-xs text-muted">{meta}</div>}
       {actions && <div className="ml-auto flex items-center gap-1.5">{actions}</div>}
     </div>
   );
@@ -96,12 +96,12 @@ export function Alert({
   className?: string;
 }) {
   const styles = {
-    error: "border-down/30 bg-down/[0.07] text-down",
-    warn: "border-warn/30 bg-warn/[0.07] text-warn",
-    info: "border-brand/30 bg-brand/[0.07] text-brand-soft",
+    error: "border-down/30 bg-down/[0.06] text-down",
+    warn: "border-warn/30 bg-warn/[0.06] text-warn",
+    info: "border-brand/30 bg-brand/[0.06] text-brand-soft",
   }[tone];
   return (
-    <div role={tone === "error" ? "alert" : "status"} className={cn("flex items-start gap-3 rounded-xl border px-4 py-3 text-sm", styles, className)}>
+    <div role={tone === "error" ? "alert" : "status"} className={cn("flex items-start gap-3 rounded-lg border px-4 py-3 text-sm", styles, className)}>
       <Icon name={tone === "info" ? "info" : "alert"} size={16} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
         {title && <p className="font-medium">{title}</p>}
@@ -112,9 +112,13 @@ export function Alert({
   );
 }
 
+/**
+ * Keyboard shortcut chip. It inherits the surrounding text colour and derives its border and fill
+ * from it, so it stays legible inside a cobalt primary button (white) and on neutral surfaces alike.
+ */
 export function Kbd({ children }: { children: ReactNode }) {
   return (
-    <kbd className="rounded border border-brand-ink/20 bg-brand-ink/10 px-1 font-mono text-[10px] font-semibold leading-4 text-brand-ink/80">
+    <kbd className="rounded border border-current/30 bg-current/10 px-1 font-mono text-[10px] font-medium leading-4">
       {children}
     </kbd>
   );

@@ -41,6 +41,9 @@ const PATHS = {
   mail: "M3 6.5h18v11H3zM3.5 7l8.5 6 8.5-6",
   layers: "M12 3L3 8l9 5 9-5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5",
   news: "M4 5h12v14H6a2 2 0 0 1-2-2V5zM16 9h4v8a2 2 0 0 1-2 2h-2M8 9h4M8 13h4",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4.2-4.2",
+  rows: "M3 5h18v14H3zM3 10h18M3 14.5h18",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
 } as const;
 
 export type IconName = keyof typeof PATHS;
@@ -72,22 +75,13 @@ export function Icon({ name, size = 16, strokeWidth = 1.9, ...props }: IconProps
 }
 
 export function LogoMark({ size = 28 }: { size?: number }) {
+  // Two candles on a slate tile: flat fills, no gradients, so it holds up at favicon size.
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <defs>
-        <linearGradient id="logo-hl-bg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#0d2922" />
-          <stop offset="100%" stopColor="#05130f" />
-        </linearGradient>
-        <linearGradient id="logo-hl-mint" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#b8ffef" />
-          <stop offset="100%" stopColor="#2dd4a8" />
-        </linearGradient>
-      </defs>
-      <rect width="31" height="31" x="0.5" y="0.5" rx="8" fill="url(#logo-hl-bg)" stroke="#264037" />
-      <path d="M10.5 7v18M21.5 5.5v21" stroke="#97fce4" strokeOpacity=".42" strokeWidth="1.5" strokeLinecap="round" />
-      <rect x="7.5" y="11" width="6" height="9.5" rx="1.6" fill="url(#logo-hl-mint)" />
-      <rect x="18.5" y="8" width="6" height="8.5" rx="1.6" fill="#97fce4" fillOpacity=".9" />
+      <rect width="31" height="31" x="0.5" y="0.5" rx="7" fill="#171b22" stroke="#313846" />
+      <path d="M10.5 7v18M21.5 5.5v21" stroke="#636d7e" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="7.5" y="11" width="6" height="9.5" rx="1.4" fill="#3b82f6" />
+      <rect x="18.5" y="8" width="6" height="8.5" rx="1.4" fill="#93c5fd" />
     </svg>
   );
 }

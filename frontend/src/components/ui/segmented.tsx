@@ -21,7 +21,8 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className={cn("inline-flex rounded-lg border border-line bg-canvas p-0.5", className)}>
+    // 26px option + 2×2px padding + 2×1px border = 32px, the same height as `sm` buttons and selects.
+    <div role="radiogroup" aria-label={label} className={cn("inline-flex rounded-md border border-line bg-canvas p-0.5", className)}>
       {options.map((option) => {
         const active = option.value === value;
         return (
@@ -32,8 +33,8 @@ export function Segmented<T extends string>({
             aria-checked={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-              active ? "border border-brand/25 bg-brand/[0.11] text-brand-soft shadow-sm shadow-black/40" : "border border-transparent text-muted hover:text-fg",
+              "inline-flex h-6.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+              active ? "bg-hover text-fg" : "text-muted hover:text-fg",
             )}
           >
             {option.label}
@@ -67,7 +68,7 @@ export function Switch({
     >
       <span
         className={cn(
-          "absolute left-0.5 top-0.5 h-4 w-4 rounded-full shadow transition-transform",
+          "absolute left-0.5 top-0.5 h-4 w-4 rounded-full transition-transform",
           checked ? "translate-x-4 bg-brand-ink" : "bg-fg",
         )}
       />
@@ -97,7 +98,7 @@ export function ToggleChip({
       onClick={onClick}
       className={cn(
         "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-        pressed ? "border-brand/35 bg-brand/[0.09] text-brand-soft" : "border-line bg-canvas/60 text-faint hover:border-line-strong hover:text-muted",
+        pressed ? "border-line-strong bg-hover text-fg" : "border-line bg-transparent text-faint hover:border-line-strong hover:text-muted",
       )}
     >
       {swatch && <span className={cn("inline-flex", !pressed && "opacity-40")}>{swatch}</span>}
