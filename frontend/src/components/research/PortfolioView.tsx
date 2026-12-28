@@ -29,9 +29,13 @@ interface Run {
 }
 
 const ALL_COINS = COINS.map((coin) => coin.symbol);
-/** The combined curve, in the same emerald the app uses for "this is your strategy". */
-const PORTFOLIO_COLOR = "#56e3cf";
-const BENCHMARK_COLOR = "#64748b";
+/**
+ * The combined curve in series A cobalt (the app's "this is your strategy" colour), the benchmark in
+ * the chart theme's muted slate. Literal mirrors of `CHART.seriesA` / `CHART.benchmark`: importing
+ * the chart theme here would pull the charting library into this page's initial bundle.
+ */
+const PORTFOLIO_COLOR = "#3b82f6";
+const BENCHMARK_COLOR = "#6b7587";
 const BENCHMARK_ID = "Weighted B&H";
 
 const pts = (value: number) => `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(1)} pts`;
@@ -151,7 +155,7 @@ export function PortfolioView({ config, name, onSelectCoin }: Props) {
           </Field>
 
           {allocation === "custom" && selected.length > 0 && (
-            <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-line bg-canvas/40 p-3 sm:grid-cols-3 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-2.5 rounded-md border border-line bg-canvas/40 p-3 sm:grid-cols-3 xl:grid-cols-6">
               {selected.map((coin) => {
                 const weight = Math.max(0, weights[coin] ?? 0);
                 const share = weightTotal > 0 ? (weight / weightTotal) * 100 : 0;
@@ -280,13 +284,13 @@ function PortfolioTiles({ data }: { data: PortfolioResponse }) {
     },
   ];
   return (
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+    <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-3 xl:grid-cols-6">
       {tiles.map((tile) => (
-        <div key={tile.label} title={tile.title} className="panel-highlight min-w-0 rounded-xl border border-line bg-panel px-4 py-3.5">
-          <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{tile.label}</dt>
+        <div key={tile.label} title={tile.title} className="min-w-0 bg-panel px-4 py-3">
+          <dt className="truncate text-xs text-muted">{tile.label}</dt>
           <dd
             className={cn(
-              "mt-1 truncate font-mono text-xl font-semibold tracking-tight tabular-nums",
+              "mt-1 truncate font-mono text-xl font-semibold leading-7 tabular-nums",
               tile.tone === "up" ? "text-up" : tile.tone === "down" ? "text-down" : "text-fg",
             )}
           >
@@ -295,8 +299,8 @@ function PortfolioTiles({ data }: { data: PortfolioResponse }) {
           {tile.sub && (
             <dd
               className={cn(
-                "mt-0.5 truncate text-xs",
-                tile.subTone === "up" ? "text-up/90" : tile.subTone === "down" ? "text-down/90" : "text-muted",
+                "mt-0.5 truncate text-xs tabular-nums",
+                tile.subTone === "up" ? "text-up" : tile.subTone === "down" ? "text-down" : "text-muted",
               )}
             >
               {tile.sub}
@@ -458,15 +462,15 @@ function CoinMatrix({ data, onSelectCoin }: { data: PortfolioResponse; onSelectC
         title="Cross-coin performance"
         meta={`${data.available_coins} of ${data.coins.length} coins had data for this window`}
       />
-      <div className="overflow-x-auto border-t border-line">
+      <div className="overflow-x-auto">
         <table className="w-full min-w-[1040px] border-collapse font-mono text-[11px] tabular-nums">
-          <thead className="bg-canvas/40 text-faint">
+          <thead className="bg-canvas/40 font-sans text-xs text-muted">
             <tr>
-              <th scope="col" className="px-3 py-1.5 text-left font-medium uppercase tracking-[0.12em]">
+              <th scope="col" className="px-3 py-1.5 text-left font-medium">
                 <button
                   type="button"
                   onClick={() => setSort((s) => ({ key: "order", dir: s.key === "order" && s.dir === 1 ? -1 : 1 }))}
-                  className="inline-flex items-center gap-1 rounded uppercase tracking-[0.12em] text-inherit hover:text-fg focus-visible:outline-2 focus-visible:outline-brand"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded text-inherit hover:text-fg focus-visible:outline-2 focus-visible:outline-brand"
                 >
                   Coin
                   <Icon
@@ -494,7 +498,7 @@ function CoinMatrix({ data, onSelectCoin }: { data: PortfolioResponse; onSelectC
           </thead>
           <tbody>
             {ok.map((row) => (
-              <tr key={row.coin} className="border-t border-line/60">
+              <tr key={row.coin} className="border-t border-line">
                 <th scope="row" className="px-3 py-1.5 text-left font-normal">
                   <span className="flex items-center gap-1.5">
                     <CoinBadge coin={row.coin} />
@@ -532,7 +536,7 @@ function CoinMatrix({ data, onSelectCoin }: { data: PortfolioResponse; onSelectC
               </tr>
             ))}
             {missing.map((row) => (
-              <tr key={row.coin} className="border-t border-line/60 opacity-55">
+              <tr key={row.coin} className="border-t border-line opacity-55">
                 <th scope="row" className="px-3 py-1.5 text-left font-normal">
                   <CoinBadge coin={row.coin} />
                 </th>
@@ -576,11 +580,11 @@ function CorrelationCard({ data }: { data: PortfolioResponse }) {
         title="Return correlation"
         meta="Candle-by-candle equity returns; green pairs are the ones diversification actually pays for"
       />
-      <div className="overflow-x-auto border-t border-line">
+      <div className="overflow-x-auto">
         <table className="w-full min-w-[420px] border-collapse font-mono text-[11px] tabular-nums">
-          <thead className="bg-canvas/40 text-faint">
+          <thead className="bg-canvas/40 font-sans text-xs text-muted">
             <tr>
-              <th scope="col" className="px-3 py-1.5 text-left font-medium uppercase tracking-[0.12em]">
+              <th scope="col" className="px-3 py-1.5 text-left font-medium">
                 Pair
               </th>
               {coins.map((coin) => (
@@ -592,7 +596,7 @@ function CorrelationCard({ data }: { data: PortfolioResponse }) {
           </thead>
           <tbody>
             {coins.map((coin, row) => (
-              <tr key={coin} className="border-t border-line/60">
+              <tr key={coin} className="border-t border-line">
                 <th scope="row" className="px-3 py-1.5 text-left font-semibold text-muted">
                   <span className="flex items-center gap-1.5">
                     <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: coinMeta(coin).color }} />

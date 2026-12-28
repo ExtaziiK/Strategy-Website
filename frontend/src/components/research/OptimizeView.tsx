@@ -528,11 +528,11 @@ function RankedTable({ data, onApply }: { data: OptimizeResponse; onApply: (cell
   return (
     <Card>
       <CardHeader title="Ranked results" meta={`${data.x_label}, best first`} />
-      <div className="overflow-x-auto border-t border-line">
+      <div className="overflow-x-auto">
         <table className="w-full min-w-[920px] border-collapse font-mono text-[11px] tabular-nums">
-          <thead className="bg-canvas/40 text-faint">
+          <thead className="bg-canvas/40 font-sans text-xs text-muted">
             <tr>
-              <th scope="col" className="px-3 py-1.5 text-left font-medium uppercase tracking-[0.12em]">
+              <th scope="col" className="px-3 py-1.5 text-left font-medium">
                 {data.x_label}
               </th>
               <th scope="col" className="px-2 py-1.5 text-left font-medium">
@@ -558,7 +558,7 @@ function RankedTable({ data, onApply }: { data: OptimizeResponse; onApply: (cell
                 <tr
                   key={key}
                   className={cn(
-                    "border-t border-line/60",
+                    "border-t border-line",
                     key === bestKey && "bg-brand/[0.06]",
                     !cell.valid && "text-faint/60",
                     cell.valid && !cell.meets_min_trades && "text-faint/80",

@@ -1,14 +1,28 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
+import { Segmented } from "@/components/ui/segmented";
 import { api } from "@/lib/api";
 import { COINS, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatDateUTC } from "@/lib/format";
 import type { LiveNewsResponse, NewsEventRecord } from "@/lib/types";
 
 type CoinChoice = "ALL" | CoinSymbol;
+
+const COIN_OPTIONS: { value: CoinChoice; label: ReactNode }[] = [
+  { value: "ALL", label: "All crypto" },
+  ...COINS.map((c) => ({
+    value: c.symbol as CoinChoice,
+    label: (
+      <>
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
+        <span className="font-mono">{c.symbol}</span>
+      </>
+    ),
+  })),
+];
 
 const REGIME_META: Record<
   LiveNewsResponse["regime"],
@@ -115,7 +129,7 @@ export function LiveNewsPulse({
           <div>
             <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
               <Icon name="news" size={15} className="text-brand-soft" />
-              Live Crypto News Pulse
+              Live news pulse
             </h2>
             <p className="mt-0.5 text-xs text-muted">
               Real-time scored headlines from CoinTelegraph, Decrypt, The Block, U.Today, BeInCrypto &amp; Google News
@@ -139,36 +153,13 @@ export function LiveNewsPulse({
           </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter news by coin">
-          <button
-            type="button"
-            onClick={() => selectCoin("ALL")}
-            className={cn(
-              "h-7 cursor-pointer rounded-md border px-2.5 font-mono text-xs transition-colors",
-              coin === "ALL"
-                ? "border-brand/50 bg-brand/[0.12] font-semibold text-brand-soft"
-                : "border-line bg-canvas/60 text-muted hover:text-fg",
-            )}
-          >
-            All Crypto
-          </button>
-          {COINS.map((c) => (
-            <button
-              key={c.symbol}
-              type="button"
-              onClick={() => selectCoin(c.symbol)}
-              className={cn(
-                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs transition-colors",
-                coin === c.symbol
-                  ? "border-brand/50 bg-brand/[0.12] font-semibold text-brand-soft"
-                  : "border-line bg-canvas/60 text-muted hover:text-fg",
-              )}
-            >
-              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
-              {c.symbol}
-            </button>
-          ))}
-        </div>
+        <Segmented
+          label="Filter news by coin"
+          value={coin}
+          onChange={selectCoin}
+          options={COIN_OPTIONS}
+          className="mt-3 max-w-full overflow-x-auto"
+        />
 
         {error && (
           <div className="mt-3">
@@ -183,12 +174,10 @@ export function LiveNewsPulse({
             <Spinner size={14} /> Fetching live headlines…
           </div>
         ) : data ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-3">
-            <div className="rounded-lg border border-line bg-canvas/50 p-3">
+          <div className="mt-4 grid gap-px overflow-hidden rounded-md border border-line bg-line sm:grid-cols-3">
+            <div className="bg-panel p-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-faint">
-                  24h Sentiment
-                </span>
+                <span className="text-xs text-muted">24h sentiment</span>
                 {regime && <Badge tone={regime.tone}>{regime.label}</Badge>}
               </div>
               <p
@@ -206,16 +195,14 @@ export function LiveNewsPulse({
               </p>
               <div className="relative mt-2 h-1.5 overflow-hidden rounded-full bg-gradient-to-r from-down/60 via-line-strong to-up/60">
                 <span
-                  className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-canvas bg-fg shadow"
+                  className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-panel bg-fg"
                   style={{ left: `${needlePct}%` }}
                 />
               </div>
             </div>
 
-            <div className="rounded-lg border border-line bg-canvas/50 p-3">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-faint">
-                Peak News Shock (24h)
-              </span>
+            <div className="bg-panel p-3">
+              <span className="text-xs text-muted">Peak news shock (24h)</span>
               <p
                 className={cn(
                   "mt-1 font-mono text-2xl font-semibold tabular-nums",
@@ -233,10 +220,8 @@ export function LiveNewsPulse({
               </p>
             </div>
 
-            <div className="rounded-lg border border-line bg-canvas/50 p-3">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-faint">
-                Headline Flow (24h)
-              </span>
+            <div className="bg-panel p-3">
+              <span className="text-xs text-muted">Headline flow (24h)</span>
               <div className="mt-1 flex items-baseline gap-2">
                 <p className="font-mono text-2xl font-semibold tabular-nums text-fg">{data.headline_count_24h}</p>
                 <span className="font-mono text-xs text-muted">{data.volume_24h.toFixed(1)}× baseline</span>
@@ -253,20 +238,21 @@ export function LiveNewsPulse({
 
       {data && (
         <Card>
-          <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
-              Latest Scored Headlines ({data.headlines.length})
+          <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-line px-4 py-2">
+            <h3 className="flex items-baseline gap-2 text-sm font-semibold text-fg">
+              Latest scored headlines
+              <span className="font-mono text-xs font-normal tabular-nums text-faint">{data.headlines.length}</span>
             </h3>
-            <span className="text-[11px] text-faint">
+            <span className="text-xs text-faint">
               Used live by News Reactor guardrails &amp; news_* indicators
             </span>
           </div>
           {data.headlines.length === 0 ? (
             <p className="px-4 py-8 text-center text-xs text-faint">
-              No recent headlines matched this filter. Try switching to All Crypto or refreshing.
+              No recent headlines matched this filter. Try switching to All crypto or refreshing.
             </p>
           ) : (
-            <div className={cn("divide-y divide-line/60", compact && "max-h-80 overflow-y-auto")}>
+            <div className={cn("divide-y divide-line", compact && "max-h-80 overflow-y-auto")}>
               {data.headlines.map((item) => (
                 <div key={item.id} className="flex flex-wrap items-start gap-x-3 gap-y-1.5 px-4 py-2.5 text-xs">
                   <div className="flex shrink-0 items-center gap-1.5 pt-0.5 tabular-nums">

@@ -54,11 +54,9 @@ export function AxisEditor({
   const patch = (next: Partial<Axis>) => onChange({ ...axis, ...next });
 
   return (
-    <div className="rounded-xl border border-line bg-canvas/40 p-3">
+    <div className="rounded-md border border-line bg-canvas/40 p-3">
       <div className="mb-2.5 flex items-center gap-2">
-        <span className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">
-          Parameter {index}
-        </span>
+        <span className="text-xs font-medium text-fg">Parameter {index}</span>
         {param && (
           <span className="text-[11px] text-faint">
             now {formatNumber(param.current)}
@@ -137,7 +135,7 @@ export function Metric({
 }) {
   return (
     <div className="min-w-0" title={title}>
-      <dt className="font-mono text-[10px] uppercase tracking-[0.12em] text-faint">{label}</dt>
+      <dt className="truncate text-xs text-muted">{label}</dt>
       <dd
         className={cn(
           "mt-0.5 truncate font-mono text-base font-semibold tabular-nums",

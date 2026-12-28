@@ -119,7 +119,7 @@ export function EquitySparkline({
         >
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={stroke} stopOpacity="0.28" />
+              <stop offset="0%" stopColor={stroke} stopOpacity="0.16" />
               <stop offset="100%" stopColor={stroke} stopOpacity="0" />
             </linearGradient>
           </defs>
@@ -154,9 +154,15 @@ export function EquitySparkline({
             />
           )}
 
-          {/* Latest mark-to-market equity, glowing so the live end of the curve reads instantly. */}
-          <circle cx={geometry.last.x} cy={geometry.last.y} r="4.5" fill={stroke} opacity="0.22" />
-          <circle cx={geometry.last.x} cy={geometry.last.y} r="2.25" fill={stroke} />
+          {/* Latest mark-to-market equity: a solid dot ringed in the panel colour, so the live end reads instantly. */}
+          <circle
+            cx={geometry.last.x}
+            cy={geometry.last.y}
+            r="3"
+            fill={stroke}
+            stroke="var(--color-panel)"
+            strokeWidth="1.5"
+          />
           {active && active !== geometry.last && (
             <circle cx={active.x} cy={active.y} r="2.25" fill={stroke} />
           )}
@@ -165,7 +171,7 @@ export function EquitySparkline({
 
       {active && (
         <div
-          className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-line-strong bg-canvas px-2 py-1 text-[11px] tabular-nums shadow-lg shadow-black/50"
+          className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-line-strong bg-raised px-2 py-1 text-[11px] tabular-nums shadow-md shadow-black/40"
           style={{ left: Math.min(Math.max(active.x, 56), Math.max(width - 56, 56)) }}
         >
           <span className="font-medium text-fg">{formatUsd(active.point.equity)}</span>

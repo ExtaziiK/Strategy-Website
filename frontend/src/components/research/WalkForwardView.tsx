@@ -391,23 +391,19 @@ function OutOfSampleTiles({ data }: { data: WalkForwardResponse }) {
     },
   ];
   return (
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+    <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-3 xl:grid-cols-6">
       {tiles.map((tile) => (
-        <div
-          key={tile.label}
-          title={tile.title}
-          className="panel-highlight min-w-0 rounded-xl border border-line bg-panel px-4 py-3.5"
-        >
-          <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{tile.label}</dt>
+        <div key={tile.label} title={tile.title} className="min-w-0 bg-panel px-4 py-3">
+          <dt className="truncate text-xs text-muted">{tile.label}</dt>
           <dd
             className={cn(
-              "mt-1 truncate font-mono text-xl font-semibold tracking-tight tabular-nums",
+              "mt-1 truncate font-mono text-xl font-semibold leading-7 tabular-nums",
               tile.tone === "up" ? "text-up" : tile.tone === "down" ? "text-down" : "text-fg",
             )}
           >
             {tile.value}
           </dd>
-          {tile.sub && <dd className="mt-0.5 truncate text-xs text-muted">{tile.sub}</dd>}
+          {tile.sub && <dd className="mt-0.5 truncate text-xs tabular-nums text-muted">{tile.sub}</dd>}
         </div>
       ))}
     </dl>
@@ -427,11 +423,11 @@ function FoldTable({ data }: { data: WalkForwardResponse }) {
   return (
     <Card>
       <CardHeader title="Per-fold breakdown" meta="In-sample is what it was fitted on; out-of-sample is the test" />
-      <div className="overflow-x-auto border-t border-line">
+      <div className="overflow-x-auto">
         <table className="w-full min-w-[1000px] border-collapse font-mono text-[11px] tabular-nums">
-          <thead className="bg-canvas/40 text-faint">
+          <thead className="bg-canvas/40 font-sans text-xs text-muted">
             <tr>
-              <th scope="col" className="px-3 py-1.5 text-left font-medium uppercase tracking-[0.12em]">
+              <th scope="col" className="px-3 py-1.5 text-left font-medium">
                 Fold
               </th>
               <th scope="col" className="px-2 py-1.5 text-left font-medium">In-sample</th>
@@ -451,7 +447,7 @@ function FoldTable({ data }: { data: WalkForwardResponse }) {
           </thead>
           <tbody>
             {data.folds.map((fold) => (
-              <tr key={fold.fold} className="border-t border-line/60">
+              <tr key={fold.fold} className="border-t border-line">
                 <th scope="row" className="px-3 py-1.5 text-left font-semibold text-fg">
                   #{fold.fold}
                 </th>

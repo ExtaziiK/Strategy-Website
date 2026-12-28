@@ -134,16 +134,20 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
       {(data.news_events?.length ?? 0) > 0 && <NewsEventsPanel events={data.news_events ?? []} />}
 
       <Card>
-        <div className="flex min-h-12 items-center gap-3 px-4 py-2">
+        <div className={cn("flex min-h-11 items-center gap-3 px-4 py-2", open && trades.length > 0 && "border-b border-line")}>
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
             aria-expanded={open}
-            className="inline-flex items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
+            className="inline-flex cursor-pointer items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
           >
-            <Icon name="chevronRight" size={14} className={cn("text-muted transition-transform", open && "rotate-90")} />
+            <Icon
+              name="chevronRight"
+              size={14}
+              className={cn("text-muted transition-transform motion-reduce:transition-none", open && "rotate-90")}
+            />
             Trade history
-            <span className="font-normal text-faint">{trades.length}</span>
+            <span className="font-mono text-xs font-normal tabular-nums text-faint">{trades.length}</span>
           </button>
           {open && trades.length > 0 && (
             <span className="hidden text-xs text-faint sm:inline">Click a trade to show it on the chart</span>

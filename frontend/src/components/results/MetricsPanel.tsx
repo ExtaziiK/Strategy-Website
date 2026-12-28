@@ -157,13 +157,14 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
 
   return (
     <div className="@container space-y-3">
-      <dl className="grid grid-cols-2 gap-3 @xl:grid-cols-3 @5xl:grid-cols-6">
+      {/* Headline KPIs: one hairline-divided strip, so the six numbers read as a single row of facts. */}
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line @xl:grid-cols-3 @5xl:grid-cols-6">
         {tiles.map((tile) => (
-          <div key={tile.label} title={tile.title} className="panel-highlight min-w-0 rounded-xl border border-line bg-panel px-4 py-3.5">
-            <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{tile.label}</dt>
+          <div key={tile.label} title={tile.title} className="min-w-0 bg-panel px-4 py-3">
+            <dt className="truncate text-xs text-muted">{tile.label}</dt>
             <dd
               className={cn(
-                "mt-1 truncate font-mono text-xl font-semibold tracking-tight tabular-nums",
+                "mt-1 truncate font-mono text-xl font-semibold leading-7 tabular-nums",
                 tile.tone === "up" ? "text-up" : tile.tone === "down" ? "text-down" : "text-fg",
               )}
             >
@@ -172,15 +173,15 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
             {tile.sub && (
               <dd
                 className={cn(
-                  "mt-0.5 truncate text-xs",
-                  tile.subTone === "up" ? "text-up/90" : tile.subTone === "down" ? "text-down/90" : "text-muted",
+                  "mt-0.5 truncate text-xs tabular-nums",
+                  tile.subTone === "up" ? "text-up" : tile.subTone === "down" ? "text-down" : "text-muted",
                 )}
               >
                 {tile.sub}
               </dd>
             )}
             {(tile.extra || tile.pill) && (
-              <dd className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-faint">
+              <dd className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-faint">
                 {tile.extra}
                 {tile.pill && <Badge tone="warn">{tile.pill}</Badge>}
               </dd>
@@ -188,21 +189,30 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
           </div>
         ))}
       </dl>
-      <dl className="panel-highlight grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-xl border border-line bg-panel px-4 py-3 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-6">
-        {stats.map((stat) => (
-          <div key={stat.label} title={stat.title} className="min-w-0">
-            <dt className="truncate font-mono text-[10px] uppercase tracking-[0.12em] text-faint">{stat.label}</dt>
-            <dd
-              className={cn(
-                "mt-0.5 truncate font-mono text-[13px] font-medium tabular-nums",
-                stat.tone === "up" ? "text-up" : stat.tone === "down" ? "text-down" : "text-fg",
-              )}
+
+      {/* Secondary statistics: label left, figure right, a hairline between rows. The -mt-px hides the
+          first row's top rule under the frame's own border, however many columns the width allows. */}
+      <div className="overflow-hidden rounded-lg border border-line bg-panel px-4">
+        <dl className="-mt-px grid grid-cols-1 gap-x-8 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
+          {stats.map((stat) => (
+            <div
+              key={stat.label}
+              title={stat.title}
+              className="flex min-w-0 items-baseline justify-between gap-3 border-t border-line py-2"
             >
-              {stat.value}
-            </dd>
-          </div>
-        ))}
-      </dl>
+              <dt className="min-w-0 truncate text-xs text-muted">{stat.label}</dt>
+              <dd
+                className={cn(
+                  "shrink-0 font-mono text-[13px] font-medium tabular-nums",
+                  stat.tone === "up" ? "text-up" : stat.tone === "down" ? "text-down" : "text-fg",
+                )}
+              >
+                {stat.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </div>
       {result.halted_by_drawdown && (
         <Alert tone="warn" title="Max drawdown circuit breaker triggered">
           {result.drawdown_halt_date

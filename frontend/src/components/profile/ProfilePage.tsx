@@ -55,15 +55,15 @@ function identityName(identity: LinkedIdentity): string {
 function ProfileSkeleton() {
   return (
     <div className="space-y-6" aria-busy="true" aria-label="Loading profile">
-      <Skeleton className="h-[188px] w-full rounded-2xl" />
+      <Skeleton className="h-[188px] w-full rounded-lg" />
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="space-y-6 lg:col-span-7">
-          <Skeleton className="h-64 w-full rounded-xl" />
-          <Skeleton className="h-72 w-full rounded-xl" />
+          <Skeleton className="h-64 w-full rounded-lg" />
+          <Skeleton className="h-72 w-full rounded-lg" />
         </div>
         <div className="space-y-6 lg:col-span-5">
-          <Skeleton className="h-72 w-full rounded-xl" />
-          <Skeleton className="h-56 w-full rounded-xl" />
+          <Skeleton className="h-72 w-full rounded-lg" />
+          <Skeleton className="h-56 w-full rounded-lg" />
         </div>
       </div>
     </div>
@@ -79,41 +79,28 @@ const UNLOCKS = [
 
 function SignedOut({ onSignIn }: { onSignIn: () => void }) {
   return (
-    <section className="panel-highlight relative mx-auto max-w-2xl overflow-hidden rounded-2xl border border-line bg-panel px-5 py-6 sm:px-7 sm:py-8">
-      <div
-        aria-hidden="true"
-        className="bg-dot-matrix pointer-events-none absolute inset-0 opacity-45 [mask-image:radial-gradient(ellipse_75%_80%_at_80%_15%,#000_20%,transparent_80%)]"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-brand/[0.08] blur-3xl"
-      />
-      <div className="relative">
-        <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
-          03 · Account
-        </p>
-        <h1 className="mt-1 text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">Your HyperBacktest profile</h1>
-        <p className="mt-1.5 max-w-xl text-sm text-muted">
-          Sign-in is optional — previews stay open either way. An account adds a private workspace on top of it.
-        </p>
+    <section className="mx-auto max-w-2xl rounded-lg border border-line bg-panel px-5 py-6 sm:px-6">
+      <h1 className="text-2xl font-semibold text-fg">Your HyperBacktest profile</h1>
+      <p className="mt-1.5 max-w-xl text-sm text-muted">
+        Sign-in is optional — previews stay open either way. An account adds a private workspace on top of it.
+      </p>
 
-        <ul className="mt-5 space-y-2.5">
-          {UNLOCKS.map((item) => (
-            <li key={item} className="flex items-start gap-2.5 text-sm text-muted">
-              <Icon name="check" size={14} className="mt-[3px] shrink-0 text-brand-soft" />
-              {item}
-            </li>
-          ))}
-        </ul>
+      <ul className="mt-5 space-y-2.5">
+        {UNLOCKS.map((item) => (
+          <li key={item} className="flex items-start gap-2.5 text-sm text-muted">
+            <Icon name="check" size={14} className="mt-[3px] shrink-0 text-brand-soft" />
+            {item}
+          </li>
+        ))}
+      </ul>
 
-        <div className="mt-6 flex flex-wrap items-center gap-2">
-          <Button variant="primary" icon="wallet" onClick={onSignIn}>
-            Sign in with Wallet or Google
-          </Button>
-          <ButtonLink href="/" variant="secondary" icon="arrowLeft">
-            Back to Strategies
-          </ButtonLink>
-        </div>
+      <div className="mt-6 flex flex-wrap items-center gap-2">
+        <Button variant="primary" icon="wallet" onClick={onSignIn}>
+          Sign in with wallet or Google
+        </Button>
+        <ButtonLink href="/" variant="secondary" icon="arrowLeft">
+          Back to strategies
+        </ButtonLink>
       </div>
     </section>
   );
@@ -121,36 +108,25 @@ function SignedOut({ onSignIn }: { onSignIn: () => void }) {
 
 // ── Hero ─────────────────────────────────────────────────────────────────────
 
-function Kpi({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+/** One cell of the account summary strip: a sentence-case label above its value. */
+function Kpi({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className={className}>
-      <dd className="flex min-h-[26px] flex-wrap items-center gap-1.5 font-mono text-base font-semibold tabular-nums text-fg">
+    <div className="min-w-0 bg-panel px-5 py-3">
+      <dt className="text-xs text-muted">{label}</dt>
+      <dd className="mt-1 flex min-h-[26px] flex-wrap items-center gap-1.5 font-mono text-base font-semibold tabular-nums text-fg">
         {children}
       </dd>
-      <dt className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.14em] text-faint">{label}</dt>
     </div>
   );
 }
 
 function Hero({ user }: { user: UserProfile }) {
   return (
-    <section className="panel-highlight relative overflow-hidden rounded-2xl border border-line bg-panel px-5 py-5 sm:px-6 sm:py-6">
-      <div
-        aria-hidden="true"
-        className="bg-dot-matrix pointer-events-none absolute inset-0 opacity-45 [mask-image:radial-gradient(ellipse_75%_80%_at_80%_20%,#000_20%,transparent_80%)]"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-brand/[0.08] blur-3xl"
-      />
-
-      <div className="relative flex flex-wrap items-start gap-4">
+    <section className="overflow-hidden rounded-lg border border-line bg-panel">
+      <div className="flex flex-wrap items-start gap-4 px-5 py-5">
         <UserAvatar user={user} size={56} />
         <div className="min-w-0 flex-1">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
-            03 · Account
-          </p>
-          <h1 className="mt-1 flex flex-wrap items-center gap-2.5 text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">
+          <h1 className="flex flex-wrap items-center gap-2.5 text-2xl font-semibold text-fg">
             <span className="min-w-0 break-words">{user.display_name}</span>
             {user.is_admin ? (
               <Badge tone="brand">
@@ -164,27 +140,25 @@ function Hero({ user }: { user: UserProfile }) {
           <p className={cn("mt-1 max-w-2xl text-sm", user.bio ? "text-muted" : "text-faint")}>
             {user.bio || "No bio yet — add one below to label this workspace."}
           </p>
-          <p className="mt-1.5 font-mono text-[11px] text-faint">
+          <p className="mt-1.5 text-xs tabular-nums text-faint">
             Member since {user.created_at ? formatLongDate(user.created_at) : "—"}
             {user.last_login_at && ` · last sign-in ${timeAgo(user.last_login_at)}`}
           </p>
         </div>
       </div>
 
-      <dl className="relative mt-5 grid grid-cols-2 gap-4 border-t border-line/80 pt-4 sm:grid-cols-4">
-        <Kpi label="Saved Strategies">{user.stats.saved_strategies}</Kpi>
-        <Kpi label="Connected Methods" className="border-l border-line/60 pl-4">
-          {user.identities.length}
-        </Kpi>
-        <Kpi label="Default Market" className="sm:border-l sm:border-line/60 sm:pl-4">
+      <dl aria-label="Account summary" className="grid grid-cols-2 gap-px border-t border-line bg-line sm:grid-cols-4">
+        <Kpi label="Saved strategies">{user.stats.saved_strategies}</Kpi>
+        <Kpi label="Connected methods">{user.identities.length}</Kpi>
+        <Kpi label="Default market">
           <CoinBadge coin={user.default_coin} />
-          <span className="text-[11px] font-medium text-muted">
+          <span className="font-sans text-xs font-medium text-muted">
             {user.default_exchange} · {timeframeLabel(user.default_timeframe)}
           </span>
         </Kpi>
-        <Kpi label="Bot Access" className="border-l border-line/60 pl-4">
-          <span className={cn("text-[13px]", user.is_admin ? "text-brand-soft" : "text-muted")}>
-            {user.is_admin ? "Admin Unlocked" : "Standard"}
+        <Kpi label="Bot access">
+          <span className={cn("font-sans text-[13px]", user.is_admin ? "text-brand-soft" : "text-muted")}>
+            {user.is_admin ? "Admin unlocked" : "Standard"}
           </span>
         </Kpi>
       </dl>
@@ -222,7 +196,7 @@ function ProfileDetailsCard({ user }: { user: UserProfile }) {
 
   return (
     <Card>
-      <CardHeader title="Profile Details" meta="Shown in the navbar and on this page" />
+      <CardHeader title="Profile details" meta="Shown in the navbar and on this page" />
       <div className="space-y-4 p-4">
         <Field label="Display name">
           <TextInput
@@ -254,7 +228,7 @@ function ProfileDetailsCard({ user }: { user: UserProfile }) {
               rows={3}
               maxLength={BIO_LIMIT}
               placeholder="What do you trade? Which systems are you testing?"
-              className={cn(CONTROL, fill(), "resize-y rounded-lg px-3 py-2 text-sm leading-6")}
+              className={cn(CONTROL, fill(), "resize-y rounded-md px-3 py-2 text-sm leading-6")}
             />
           </label>
         </div>
@@ -322,7 +296,7 @@ function TradingPreferencesCard({ user }: { user: UserProfile }) {
 
   return (
     <Card>
-      <CardHeader title="Trading Preferences" meta="Pre-fills every new blank strategy" />
+      <CardHeader title="Trading preferences" meta="Pre-fills every new blank strategy" />
       <div className="space-y-5 p-4">
         <div>
           <p className="mb-2 text-xs font-medium text-muted">Default coin</p>
@@ -341,7 +315,7 @@ function TradingPreferencesCard({ user }: { user: UserProfile }) {
                   }}
                   title={`${c.name} · ${c.pair}`}
                   className={cn(
-                    "inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    "inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md border font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                     active
                       ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
                       : "border-line bg-raised/60 text-muted hover:border-line-strong hover:text-fg",
@@ -385,7 +359,7 @@ function TradingPreferencesCard({ user }: { user: UserProfile }) {
                     setSaved(false);
                   }}
                   className={cn(
-                    "inline-flex h-8 w-12 cursor-pointer items-center justify-center rounded-lg border font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    "inline-flex h-8 w-12 cursor-pointer items-center justify-center rounded-md border font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                     active
                       ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
                       : "border-line bg-raised/60 text-muted hover:border-line-strong hover:text-fg",
@@ -524,7 +498,7 @@ function ConnectedAccountsCard({ user }: { user: UserProfile }) {
   return (
     <Card>
       <CardHeader
-        title="Connected Accounts"
+        title="Connected accounts"
         meta={`${user.identities.length} linked`}
         actions={
           <Button size="xs" variant="ghost" icon="refresh" onClick={refresh} title="Rescan installed wallets">
@@ -539,9 +513,9 @@ function ConnectedAccountsCard({ user }: { user: UserProfile }) {
             return (
               <li
                 key={identity.id}
-                className="flex items-center gap-2.5 rounded-xl border border-line bg-raised/50 px-3 py-2.5"
+                className="flex items-center gap-2.5 rounded-md border border-line bg-raised/50 px-3 py-2.5"
               >
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong/70 bg-canvas text-muted">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line-strong bg-canvas text-muted">
                   {identityMark(identity)}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -592,9 +566,7 @@ function ConnectedAccountsCard({ user }: { user: UserProfile }) {
         )}
 
         <div className="space-y-2.5 border-t border-line pt-4">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-faint">
-            Add a sign-in method
-          </p>
+          <p className="text-xs font-medium text-muted">Add a sign-in method</p>
           <div className="flex flex-wrap gap-1.5">
             {linkTargets.map(({ wallet, name, mark }) => (
               <button
@@ -604,7 +576,7 @@ function ConnectedAccountsCard({ user }: { user: UserProfile }) {
                 onClick={() => wallet && void link(wallet)}
                 title={wallet ? `Link ${name} to this account` : `${name} is not installed in this browser`}
                 className={cn(
-                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-45",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-45",
                   busy === wallet?.id
                     ? "border-brand/45 bg-brand/[0.09] text-brand-soft"
                     : "border-line bg-raised/60 text-muted hover:border-line-strong hover:text-fg",
@@ -665,11 +637,11 @@ function WorkspaceSecurityCard({ user }: { user: UserProfile }) {
 
   return (
     <Card>
-      <CardHeader title="Workspace &amp; Security" />
+      <CardHeader title="Workspace &amp; security" />
       <div className="space-y-4 p-4">
         <div
           className={cn(
-            "rounded-xl border px-3 py-2.5",
+            "rounded-md border px-3 py-2.5",
             user.is_admin ? "border-brand/30 bg-brand/[0.06]" : "border-line bg-raised/50",
           )}
         >
@@ -689,7 +661,7 @@ function WorkspaceSecurityCard({ user }: { user: UserProfile }) {
           {user.is_admin ? (
             <div className="mt-2">
               <ButtonLink href="/bots" size="xs" variant="secondary" icon="bot">
-                Open Trading Bots
+                Open trading bots
               </ButtonLink>
             </div>
           ) : (
@@ -702,7 +674,7 @@ function WorkspaceSecurityCard({ user }: { user: UserProfile }) {
         </div>
 
         {legacy > 0 && claimed === null && (
-          <div className="rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5">
+          <div className="rounded-md border border-warn/30 bg-warn/[0.06] px-3 py-2.5">
             <p className="text-[13px] font-semibold text-warn">
               {legacy} legacy {legacy === 1 ? "strategy" : "strategies"} without an owner
             </p>
@@ -729,7 +701,7 @@ function WorkspaceSecurityCard({ user }: { user: UserProfile }) {
         )}
 
         <div className="space-y-2 border-t border-line pt-4">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-faint">Session</p>
+          <p className="text-xs font-medium text-muted">Session</p>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" icon="logout" loading={signingOut} onClick={() => void endSession(false)}>
               Sign out

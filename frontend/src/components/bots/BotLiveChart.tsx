@@ -551,13 +551,13 @@ export default function BotLiveChart({ botId, token, strategyTimeframe, refreshN
   const hasLevels = Boolean(data?.position_side);
 
   return (
-    <div className="mt-3 w-full min-w-0 overflow-hidden rounded-xl border border-line bg-canvas/80">
+    <div className="mt-3 w-full min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
       {/* Compact real-time toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-panel/70 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider",
+              "inline-flex h-5 items-center gap-1.5 rounded border px-1.5 text-[11px] font-medium",
               wsStatus === "live"
                 ? "border-brand/35 bg-brand/10 text-brand-soft"
                 : wsStatus === "reconnecting" || wsStatus === "connecting"
@@ -592,9 +592,7 @@ export default function BotLiveChart({ botId, token, strategyTimeframe, refreshN
                   title={isStrategy ? "Bot strategy timeframe (includes strategy overlays)" : `Switch chart to ${tf}`}
                   className={cn(
                     "cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors",
-                    active
-                      ? "bg-brand/15 text-brand-soft"
-                      : "text-muted hover:text-fg",
+                    active ? "bg-hover text-fg" : "text-muted hover:text-fg",
                   )}
                 >
                   {formatTfChip(tf)}
@@ -643,7 +641,7 @@ export default function BotLiveChart({ botId, token, strategyTimeframe, refreshN
       {/* Live OHLC telemetry strip */}
       <div
         ref={readoutRef}
-        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line/60 bg-canvas/70 px-3 py-1.5 font-mono text-[11px] tabular-nums text-muted"
+        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-canvas/50 px-3 py-1.5 font-mono text-[11px] tabular-nums text-muted"
       >
         <span data-k="date" className="text-faint">
           —

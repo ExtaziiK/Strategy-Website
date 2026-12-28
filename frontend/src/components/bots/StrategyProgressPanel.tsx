@@ -5,12 +5,12 @@ import type { ProtectionLevels, RuleProgressItem, RuleSection, StrategyProgress 
 import { cn, formatNumber, formatPct, formatPrice, formatSignedUsd } from "@/lib/format";
 
 const SECTION_META: Record<RuleSection, { label: string; group: "long" | "short"; tone: string }> = {
-  buy: { label: "Long Entry", group: "long", tone: "text-buy" },
-  filter: { label: "Long Filter", group: "long", tone: "text-brand-soft" },
-  sell: { label: "Long Exit", group: "long", tone: "text-sell" },
-  short: { label: "Short Entry", group: "short", tone: "text-short" },
-  short_filter: { label: "Bear Filter", group: "short", tone: "text-brand-soft" },
-  cover: { label: "Short Cover", group: "short", tone: "text-short-exit" },
+  buy: { label: "Long entry", group: "long", tone: "text-buy" },
+  filter: { label: "Long filter", group: "long", tone: "text-brand-soft" },
+  sell: { label: "Long exit", group: "long", tone: "text-sell" },
+  short: { label: "Short entry", group: "short", tone: "text-short" },
+  short_filter: { label: "Bear filter", group: "short", tone: "text-brand-soft" },
+  cover: { label: "Short cover", group: "short", tone: "text-short-exit" },
 };
 
 const GROUP_ORDER: Record<RuleSection, number> = {
@@ -47,7 +47,7 @@ export function entryReadiness(rules: RuleProgressItem[], group: "long" | "short
   const blocking = entries.find((r) => !r.met);
   return {
     group,
-    label: group === "long" ? "Long Entry" : "Short Entry",
+    label: group === "long" ? "Long entry" : "Short entry",
     met,
     total: entries.length,
     ready: met === entries.length,
@@ -105,20 +105,20 @@ function RuleCard({ item }: { item: RuleProgressItem }) {
           <p className="text-[13px] font-medium leading-5 text-fg" title={item.label}>
             {item.label}
           </p>
-          <p className={cn("mt-0.5 text-[11px] font-semibold uppercase tracking-wide", meta.tone)}>{meta.label}</p>
+          <p className={cn("mt-0.5 text-[11px] font-medium", meta.tone)}>{meta.label}</p>
         </div>
         <span
           className={cn(
-            "inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[11px] font-semibold",
+            "inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[11px] font-medium",
             item.met ? "border-up/30 bg-up/10 text-up" : "border-line bg-raised text-muted",
           )}
         >
           {item.met ? (
             <>
-              MET <Icon name="check" size={10} />
+              Met <Icon name="check" size={10} />
             </>
           ) : (
-            "WAITING"
+            "Waiting"
           )}
         </span>
       </div>
@@ -175,7 +175,7 @@ function RuleGroup({
       <div className="mb-1.5 flex flex-wrap items-center gap-2">
         <span
           className={cn(
-            "inline-flex h-5 items-center rounded-md border px-1.5 text-[11px] font-semibold uppercase tracking-wide",
+            "inline-flex h-5 items-center rounded border px-1.5 text-[11px] font-semibold",
             accent,
           )}
         >
@@ -187,7 +187,7 @@ function RuleGroup({
           >
             {entryReady ? (
               <>
-                Entry Ready <Icon name="check" size={11} />
+                Entry ready <Icon name="check" size={11} />
               </>
             ) : (
               `Entry: ${metEntries}/${entries.length} met`
@@ -207,8 +207,8 @@ function RuleGroup({
       {exits.length > 0 && (
         <div className={cn(entries.length > 0 && "mt-2.5 border-t border-line pt-2.5")}>
           <div className="mb-1.5 flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
-              {group === "long" ? "Exit Rule" : "Cover Rule"}
+            <span className="text-xs font-medium text-muted">
+              {group === "long" ? "Exit rule" : "Cover rule"}
             </span>
             <span className={cn("text-xs", exitTriggered ? "font-semibold text-sell" : "text-muted")}>
               {exitTriggered ? "Triggered" : "Waiting"}
@@ -229,7 +229,7 @@ interface Level {
   key: string;
   label: string;
   price: number;
-  /** Tailwind text colour for the chip, and the CSS colour used for the rail tick. */
+  /** Tailwind text colour for the chip, and the matching background class for the rail tick. */
   text: string;
   tick: string;
 }
@@ -241,20 +241,20 @@ function buildLevels(protection: ProtectionLevels, side: "long" | "short"): Leve
       levels.push({ key, label, price, text, tick });
     }
   };
-  push("liquidation", "Liquidation", protection.liquidation_price, "text-down", "var(--color-down)");
-  push("stop", "Emergency SL", protection.stop_loss_price, "text-down", "var(--color-down)");
-  push("entry", "Entry", protection.entry_price, "text-fg", "var(--color-fg)");
+  push("liquidation", "Liquidation", protection.liquidation_price, "text-down", "bg-down");
+  push("stop", "Emergency SL", protection.stop_loss_price, "text-down", "bg-down");
+  push("entry", "Entry", protection.entry_price, "text-fg", "bg-fg");
   push(
     "watermark",
-    side === "long" ? "Peak Watermark" : "Trough Watermark",
+    side === "long" ? "Peak watermark" : "Trough watermark",
     protection.watermark,
     side === "long" ? "text-buy" : "text-short",
-    side === "long" ? "var(--color-buy)" : "var(--color-short)",
+    side === "long" ? "bg-buy" : "bg-short",
   );
-  push("lock", "Profit-Lock", protection.breakeven_lock_price, "text-sky-400", "#38bdf8");
-  push("trigger", "Lock Trigger", protection.breakeven_trigger_price, "text-sky-400", "#38bdf8");
-  push("takeProfit", "Take Profit", protection.take_profit_price, "text-up", "var(--color-up)");
-  push("trailing", "Trailing Stop", protection.trailing_stop_price, "text-warn", "var(--color-warn)");
+  push("lock", "Profit lock", protection.breakeven_lock_price, "text-sky-400", "bg-sky-400");
+  push("trigger", "Lock trigger", protection.breakeven_trigger_price, "text-sky-400", "bg-sky-400");
+  push("takeProfit", "Take profit", protection.take_profit_price, "text-up", "bg-up");
+  push("trailing", "Trailing stop", protection.trailing_stop_price, "text-warn", "bg-warn");
   return levels;
 }
 
@@ -299,8 +299,8 @@ function ProtectionLadder({
     <div className="mt-3 rounded-lg border border-line bg-canvas/60 p-3">
       <div className="flex flex-wrap items-center gap-2">
         <Icon name="shield" size={13} className="text-brand-soft" />
-        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted">Protection Price Ladder</h4>
-        <Badge tone={side === "long" ? "buy" : "short"}>{side.toUpperCase()}</Badge>
+        <h4 className="text-xs font-semibold text-fg">Protection ladder</h4>
+        <Badge tone={side === "long" ? "buy" : "short"}>{side === "long" ? "Long" : "Short"}</Badge>
         <span
           className={cn(
             "ml-auto text-[13px] font-semibold tabular-nums",
@@ -329,8 +329,8 @@ function ProtectionLadder({
           <span
             key={level.key}
             title={`${level.label}: $${formatPrice(level.price)}`}
-            className="absolute top-[-3px] h-[14px] w-[2px] -translate-x-1/2 rounded-full"
-            style={{ left: `${position(level.price)}%`, backgroundColor: level.tick }}
+            className={cn("absolute top-[-3px] h-[14px] w-[2px] -translate-x-1/2 rounded-full", level.tick)}
+            style={{ left: `${position(level.price)}%` }}
           />
         ))}
         {current !== null && (
@@ -348,25 +348,25 @@ function ProtectionLadder({
       <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
         {levels.map((level) => (
           <div key={level.key} className="rounded-md border border-line bg-panel px-2 py-1.5">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{level.label}</p>
+            <p className="text-[11px] text-muted">{level.label}</p>
             <p className={cn("text-[13px] font-semibold tabular-nums", level.text)}>${formatPrice(level.price)}</p>
           </div>
         ))}
       </div>
 
-      {/* Profit-Lock: the single most reassuring thing on this card once it arms. */}
+      {/* Profit lock: the single most reassuring thing on this card once it arms. */}
       {(protection.breakeven_trigger_price !== null || armed) && (
         <div
           className={cn(
             "mt-2.5 rounded-lg border px-2.5 py-2",
-            armed ? "border-sky-400/45 bg-sky-400/[0.08] shadow-[0_0_18px_-6px_rgba(56,189,248,0.6)]" : "border-line bg-panel",
+            armed ? "border-sky-400/40 bg-sky-400/[0.07]" : "border-line bg-panel",
           )}
         >
           {armed ? (
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex h-5 items-center gap-1 rounded-md border border-sky-400/50 bg-sky-400/15 px-1.5 text-[11px] font-bold uppercase tracking-wide text-sky-300">
+              <span className="inline-flex h-5 items-center gap-1 rounded border border-sky-400/40 bg-sky-400/10 px-1.5 text-[11px] font-semibold text-sky-300">
                 <Icon name="lock" size={10} />
-                Profit Lock Armed
+                Profit lock armed
               </span>
               <span className="text-[13px] font-semibold tabular-nums text-sky-200">
                 @ ${formatPrice(protection.breakeven_lock_price ?? 0)}
@@ -374,7 +374,7 @@ function ProtectionLadder({
               </span>
               <span
                 className={cn(
-                  "ml-auto inline-flex h-5 items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium",
+                  "ml-auto inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[11px] font-medium",
                   nativeSynced ? "border-up/30 bg-up/10 text-up" : "border-warn/30 bg-warn/10 text-warn",
                 )}
                 title={
@@ -385,17 +385,17 @@ function ProtectionLadder({
               >
                 {nativeSynced ? (
                   <>
-                    Native SL Synced <Icon name="check" size={10} />
+                    Native SL synced <Icon name="check" size={10} />
                   </>
                 ) : (
-                  "15s Bot Guard"
+                  "15s bot guard"
                 )}
               </span>
             </div>
           ) : (
             <>
               <div className="flex flex-wrap items-baseline gap-2 text-xs">
-                <span className="font-medium text-muted">Profit-Lock arming</span>
+                <span className="font-medium text-muted">Profit lock arming</span>
                 <span className="tabular-nums text-muted">
                   Trigger @ ${formatPrice(protection.breakeven_trigger_price ?? 0)}
                 </span>
@@ -403,7 +403,7 @@ function ProtectionLadder({
               </div>
               <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-raised">
                 <div
-                  className="h-full rounded-full bg-sky-400 transition-all duration-700"
+                  className="h-full rounded-full bg-sky-400 transition-all duration-700 motion-reduce:transition-none"
                   style={{ width: `${progress}%` }}
                 />
               </div>
@@ -426,7 +426,7 @@ export function StrategyProgressPanel({ progress }: { progress: StrategyProgress
     <div className="mt-3 rounded-lg border border-line bg-canvas/40 p-3">
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
         <Icon name="sparkle" size={13} className="text-brand-soft" />
-        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted">Live Rule Progress</h4>
+        <h4 className="text-xs font-semibold text-fg">Live rule progress</h4>
         {progress.btc_price !== null && (
           <span className="text-xs tabular-nums text-muted">
             BTC <span className="font-semibold text-fg">${formatPrice(progress.btc_price)}</span>
@@ -445,9 +445,9 @@ export function StrategyProgressPanel({ progress }: { progress: StrategyProgress
         </p>
       ) : (
         <div className="flex flex-col gap-3 lg:flex-row">
-          <RuleGroup title="Long Side" group="long" rules={longRules} accent="border-buy/30 bg-buy/10 text-buy" />
+          <RuleGroup title="Long side" group="long" rules={longRules} accent="border-buy/30 bg-buy/10 text-buy" />
           <RuleGroup
-            title="Short Side"
+            title="Short side"
             group="short"
             rules={shortRules}
             accent="border-short/30 bg-short/10 text-short"
@@ -466,7 +466,7 @@ export function StrategyProgressPanel({ progress }: { progress: StrategyProgress
           </div>
           <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-raised">
             <div
-              className="h-full rounded-full bg-warn transition-all duration-500"
+              className="h-full rounded-full bg-warn transition-all duration-500 motion-reduce:transition-none"
               style={{
                 width: `${cooldownTotal > 0 ? ((cooldownTotal - cooldownLeft) / cooldownTotal) * 100 : 0}%`,
               }}

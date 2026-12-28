@@ -9,6 +9,12 @@ import type { TradeRecord } from "@/lib/types";
 type SortKey = "index" | "duration" | "pnl" | "pnl_pct";
 const PAGE_SIZE = 25;
 
+// Dense cells. The header sticks inside its own scroll frame and draws its bottom rule as an inset
+// shadow, because a collapsed-table border scrolls away from a sticky cell.
+const TH = "sticky top-0 z-10 bg-panel px-3 py-2 font-medium shadow-[inset_0_-1px_0_var(--color-line)]";
+const TD = "px-3 py-1.5";
+const NUM = "px-3 py-1.5 text-right font-mono tabular-nums";
+
 interface Row extends TradeRecord {
   index: number;
   duration: number;
@@ -139,17 +145,21 @@ export function TradeTable({
   const header = (key: SortKey, label: string, align: "left" | "right" = "right") => {
     const active = sort.key === key;
     return (
-      <th scope="col" className={cn("px-3 py-2 font-medium", align === "right" ? "text-right" : "text-left")} aria-sort={active ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
+      <th scope="col" className={cn(TH, align === "right" ? "text-right" : "text-left")} aria-sort={active ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
         <button
           type="button"
           onClick={() => {
             setSort((s) => ({ key, dir: s.key === key ? (s.dir === 1 ? -1 : 1) : key === "index" ? 1 : -1 }));
             setPage(0);
           }}
-          className={cn("inline-flex items-center gap-1 rounded hover:text-fg focus-visible:outline-2 focus-visible:outline-brand", active && "text-fg")}
+          className={cn("inline-flex cursor-pointer items-center gap-1 rounded hover:text-fg focus-visible:outline-2 focus-visible:outline-brand", active && "text-fg")}
         >
           {label}
-          <Icon name="chevronDown" size={12} className={cn("transition-transform", !active && "opacity-0", active && sort.dir === 1 && "rotate-180")} />
+          <Icon
+            name="chevronDown"
+            size={12}
+            className={cn("transition-transform motion-reduce:transition-none", !active && "opacity-0", active && sort.dir === 1 && "rotate-180")}
+          />
         </button>
       </th>
     );
@@ -157,33 +167,33 @@ export function TradeTable({
 
   return (
     <div>
-      <div className="overflow-x-auto">
+      <div className="max-h-[min(70vh,880px)] overflow-auto">
         <table
           className="w-full text-[13px] tabular-nums"
           style={{ minWidth: `${860 + (showSide ? 80 : 0) + (showFunding ? 90 : 0) + (showExcursion ? 130 : 0)}px` }}
         >
-          <thead className="border-y border-line bg-canvas/40 text-xs text-muted">
+          <thead className="text-xs text-muted">
             <tr>
               {header("index", "#", "left")}
-              {showSide && <th scope="col" className="px-3 py-2 text-left font-medium">Side</th>}
-              <th scope="col" className="px-3 py-2 text-left font-medium">Entry (UTC)</th>
-              <th scope="col" className="px-3 py-2 text-left font-medium">Exit (UTC)</th>
+              {showSide && <th scope="col" className={cn(TH, "text-left")}>Side</th>}
+              <th scope="col" className={cn(TH, "text-left")}>Entry (UTC)</th>
+              <th scope="col" className={cn(TH, "text-left")}>Exit (UTC)</th>
               {header("duration", "Held")}
-              <th scope="col" className="px-3 py-2 text-right font-medium">Entry price</th>
-              <th scope="col" className="px-3 py-2 text-right font-medium">Exit price</th>
+              <th scope="col" className={cn(TH, "text-right")}>Entry price</th>
+              <th scope="col" className={cn(TH, "text-right")}>Exit price</th>
               {header("pnl", "P&L")}
               {header("pnl_pct", "Return")}
               {showFunding && (
-                <th scope="col" className="px-3 py-2 text-right font-medium" title="Perpetual funding earned (+) or paid (−) while this position was open">
+                <th scope="col" className={cn(TH, "text-right")} title="Perpetual funding earned (+) or paid (−) while this position was open">
                   Funding
                 </th>
               )}
               {showExcursion && (
-                <th scope="col" className="px-3 py-2 text-right font-medium" title="How far this trade ran against you, and how far in your favour, before it closed">
+                <th scope="col" className={cn(TH, "text-right")} title="How far this trade ran against you, and how far in your favour, before it closed">
                   MAE / MFE
                 </th>
               )}
-              <th scope="col" className="px-3 py-2 text-left font-medium">Exit</th>
+              <th scope="col" className={cn(TH, "text-left")}>Exit</th>
             </tr>
           </thead>
           <tbody>
@@ -194,9 +204,9 @@ export function TradeTable({
                 <tr
                   key={t.index}
                   onClick={onSelect ? () => onSelect(t.index) : undefined}
-                  className={cn("border-b border-line/60 transition-colors last:border-0", onSelect && "cursor-pointer hover:bg-raised/60")}
+                  className={cn("border-b border-line transition-colors last:border-0 hover:bg-raised/60", onSelect && "cursor-pointer")}
                 >
-                  <td className="px-3 py-2">
+                  <td className={TD}>
                     <span className="inline-flex items-center gap-1.5">
                       {onSelect ? (
                         <button
@@ -206,37 +216,37 @@ export function TradeTable({
                             onSelect(t.index);
                           }}
                           title="Show this trade on the chart"
-                          className="rounded font-medium text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-brand"
+                          className="cursor-pointer rounded font-mono font-medium text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-brand"
                         >
                           {t.index + 1}
                         </button>
                       ) : (
-                        <span className="text-muted">{t.index + 1}</span>
+                        <span className="font-mono text-muted">{t.index + 1}</span>
                       )}
                       {t.index === best && <Badge tone="up">Best</Badge>}
                       {t.index === worst && <Badge tone="down">Worst</Badge>}
                     </span>
                   </td>
                   {showSide && (
-                    <td className="px-3 py-2">
+                    <td className={TD}>
                       {t.side === "short" ? <Badge tone="short">Short</Badge> : <Badge tone="buy">Long</Badge>}
                     </td>
                   )}
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90" title={t.entry_detail ? `Entry trigger: ${t.entry_detail.replace(/\n/g, " · ")}` : undefined}>
+                  <td className={cn(TD, "whitespace-nowrap text-fg/90")} title={t.entry_detail ? `Entry trigger: ${t.entry_detail.replace(/\n/g, " · ")}` : undefined}>
                     {formatDateUTC(t.entry_date, showTime)}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-fg/90" title={t.exit_detail ? `Exit trigger: ${t.exit_detail.replace(/\n/g, " · ")}` : undefined}>
+                  <td className={cn(TD, "whitespace-nowrap text-fg/90")} title={t.exit_detail ? `Exit trigger: ${t.exit_detail.replace(/\n/g, " · ")}` : undefined}>
                     {formatDateUTC(t.exit_date, showTime)}
                   </td>
-                  <td className="px-3 py-2 text-right text-muted">{formatDuration(t.duration)}</td>
-                  <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.entry_price)}</td>
-                  <td className="px-3 py-2 text-right text-fg/90">${formatPrice(t.exit_price)}</td>
-                  <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatSignedUsd(t.pnl)}</td>
-                  <td className={cn("px-3 py-2 text-right font-medium", tone)}>{formatPct(t.pnl_pct)}</td>
+                  <td className={cn(NUM, "text-muted")}>{formatDuration(t.duration)}</td>
+                  <td className={cn(NUM, "text-fg/90")}>${formatPrice(t.entry_price)}</td>
+                  <td className={cn(NUM, "text-fg/90")}>${formatPrice(t.exit_price)}</td>
+                  <td className={cn(NUM, "font-medium", tone)}>{formatSignedUsd(t.pnl)}</td>
+                  <td className={cn(NUM, "font-medium", tone)}>{formatPct(t.pnl_pct)}</td>
                   {showFunding && (
                     <td
                       className={cn(
-                        "px-3 py-2 text-right",
+                        NUM,
                         (t.funding_pnl ?? 0) > 0 ? "text-up" : (t.funding_pnl ?? 0) < 0 ? "text-down" : "text-faint",
                       )}
                     >
@@ -244,7 +254,7 @@ export function TradeTable({
                     </td>
                   )}
                   {showExcursion && (
-                    <td className="whitespace-nowrap px-3 py-2 text-right">
+                    <td className={cn(NUM, "whitespace-nowrap")}>
                       {t.mae_pct == null && t.mfe_pct == null ? (
                         <span className="text-faint">—</span>
                       ) : (
@@ -256,7 +266,7 @@ export function TradeTable({
                       )}
                     </td>
                   )}
-                  <td className="px-3 py-2" title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : undefined}>
+                  <td className={TD} title={t.exit_detail ? t.exit_detail.replace(/\n/g, " · ") : undefined}>
                     {reason ? <Badge tone={reason.tone}>{reason.label}</Badge> : <span className="text-faint">—</span>}
                   </td>
                 </tr>
@@ -272,7 +282,7 @@ export function TradeTable({
           </span>
           <div className="flex items-center gap-1">
             <Button size="xs" variant="ghost" icon="arrowLeft" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(current - 1)} />
-            <span className="px-1 tabular-nums">
+            <span className="px-1 font-mono tabular-nums">
               {current + 1} / {pages}
             </span>
             <Button size="xs" variant="ghost" icon="arrowRight" aria-label="Next page" disabled={current >= pages - 1} onClick={() => setPage(current + 1)} />

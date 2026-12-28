@@ -230,7 +230,7 @@ export function renderTradeTooltip(
 
     const triggerBox = el("div", "mt-1.5 rounded-md border border-line/70 bg-canvas/85 px-2 py-1.5");
     triggerBox.appendChild(
-      el("div", "text-[9px] font-semibold uppercase tracking-wider text-faint", "Triggered by"),
+      el("div", "text-[10px] font-medium text-faint", "Triggered by"),
     );
     lines.forEach((line, li) => {
       const isFilter = line.startsWith("Filter:");

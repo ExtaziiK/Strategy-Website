@@ -16,14 +16,14 @@ import { MAX_LEVERAGE, type Strategy, type StrategyConfig } from "@/lib/types";
 
 /** The two presets we actually stand behind, with the record that earns them the top slot. */
 const FLAGSHIP_PRESETS: { key: string; tagline: string }[] = [
-  { key: "ema-8h-drawdown-regime-ls", tagline: "Recommended Flagship · 63% WR · 9/9 yrs" },
-  { key: "ema-4h-regime-ls", tagline: "Low-Loss 4H · 66% WR · 9/9 yrs" },
+  { key: "ema-8h-drawdown-regime-ls", tagline: "Recommended flagship · 63% WR · 9/9 yrs" },
+  { key: "ema-4h-regime-ls", tagline: "Low-loss 4H · 66% WR · 9/9 yrs" },
 ];
 
 const CAPITAL_PRESETS = [20, 100, 500, 1000];
 
 const MODE_OPTIONS: { value: BotMode; label: string }[] = [
-  { value: "paper", label: "Paper (Simulated)" },
+  { value: "paper", label: "Paper (simulated)" },
   { value: "testnet", label: "HL Testnet" },
   { value: "mainnet", label: "HL Mainnet" },
 ];
@@ -73,12 +73,12 @@ function Disclosure({
   children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-lg border border-line bg-canvas/50">
+    <div className="rounded-md border border-line bg-canvas/50">
       <button
         type="button"
         aria-expanded={open}
         onClick={onToggle}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-3.5 py-2.5 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none"
+        className="flex w-full cursor-pointer items-center gap-2 rounded-md px-3.5 py-2.5 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none"
       >
         <Icon
           name="chevronRight"
@@ -118,9 +118,9 @@ function StrategyCard({
       aria-checked={selected}
       onClick={onSelect}
       className={cn(
-        "flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+        "flex w-full cursor-pointer flex-col gap-1.5 rounded-md border px-3 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
         selected
-          ? "border-brand/55 bg-brand/[0.08] shadow-sm shadow-black/20"
+          ? "border-brand/55 bg-brand/[0.08]"
           : "border-line bg-canvas/50 hover:border-line-strong hover:bg-hover",
       )}
     >
@@ -331,9 +331,9 @@ export function CreateBotPanel({
   const stopLine = [
     cfg?.stop_loss_pct ? `Emergency SL ${formatNumber(cfg.stop_loss_pct)}%` : null,
     cfg?.breakeven_trigger_pct
-      ? `Profit-Lock +${formatNumber(cfg.breakeven_trigger_pct)}% → +${formatNumber(cfg.breakeven_offset_pct ?? 0)}%`
+      ? `Profit lock +${formatNumber(cfg.breakeven_trigger_pct)}% → +${formatNumber(cfg.breakeven_offset_pct ?? 0)}%`
       : null,
-    cfg?.take_profit_pct ? `Take Profit ${formatNumber(cfg.take_profit_pct)}%` : null,
+    cfg?.take_profit_pct ? `Take profit ${formatNumber(cfg.take_profit_pct)}%` : null,
   ].filter(Boolean);
 
   const walletReady = (target: BotMode) =>
@@ -357,10 +357,10 @@ export function CreateBotPanel({
 
   const startLabel =
     mode === "mainnet"
-      ? "Create & Start on Mainnet"
+      ? "Create & start on Mainnet"
       : mode === "testnet"
-        ? "Create & Start on Testnet"
-        : "Create & Start Paper Bot";
+        ? "Create & start on Testnet"
+        : "Create & start paper bot";
 
   return (
     <Card>
@@ -375,7 +375,7 @@ export function CreateBotPanel({
       />
 
       <div className="space-y-5 p-4">
-        <Step index={1} title="Choose Strategy">
+        <Step index={1} title="Choose strategy">
           <div role="radiogroup" aria-label="Strategy" className="grid gap-2.5 sm:grid-cols-2">
             {cards.map((card) => (
               <StrategyCard
@@ -460,7 +460,7 @@ export function CreateBotPanel({
           )}
         </Step>
 
-        <Step index={2} title="Market, Venue & Capital">
+        <Step index={2} title="Market, venue & capital">
           <div>
             <p className="mb-1.5 text-xs font-medium text-muted">
               Perpetual asset{" "}
@@ -482,7 +482,7 @@ export function CreateBotPanel({
                       setNameOverride(null);
                     }}
                     className={cn(
-                      "flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                      "flex cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2.5 py-2 font-mono text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                       active
                         ? "border-brand/50 bg-brand/[0.11] text-brand-soft"
                         : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
@@ -512,7 +512,7 @@ export function CreateBotPanel({
                     setError(null);
                   }}
                   className={cn(
-                    "cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+                    "cursor-pointer rounded-md border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
                     active
                       ? option.value === "mainnet"
                         ? "border-warn/55 bg-warn/[0.09]"
@@ -531,7 +531,7 @@ export function CreateBotPanel({
 
           <div className="grid gap-2.5 md:grid-cols-2">
             <div>
-              <Field label="Capital (Margin USD)" hint="Isolated margin committed per position">
+              <Field label="Capital (margin, USD)" hint="Isolated margin committed per position">
                 <NumberInput
                   value={capitalUsd}
                   onChange={(v) => setCapitalUsd(v ?? 100)}
@@ -560,8 +560,8 @@ export function CreateBotPanel({
               </div>
             </div>
 
-            <div className="rounded-lg border border-line bg-canvas/50 px-3.5 py-3">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-muted">Order Sizing Summary</p>
+            <div className="rounded-md border border-line bg-canvas/50 px-3.5 py-3">
+              <p className="text-xs font-medium text-muted">Order sizing</p>
               <p className="mt-1.5 text-[13px] leading-5 text-fg">
                 <strong className="font-semibold tabular-nums">{formatUsd(capitalUsd, 0)} margin</strong> ×{" "}
                 <strong className="font-semibold tabular-nums">{formatNumber(leverage)}× isolated</strong> ={" "}
@@ -631,7 +631,7 @@ export function CreateBotPanel({
               </div>
 
               <div className="grid gap-2.5 sm:grid-cols-2">
-                <div className="rounded-lg border border-line bg-panel p-3">
+                <div className="rounded-md border border-line bg-panel p-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-xs font-medium text-fg">Daily loss circuit breaker</p>
@@ -657,7 +657,7 @@ export function CreateBotPanel({
                   )}
                 </div>
 
-                <div className="rounded-lg border border-line bg-panel p-3">
+                <div className="rounded-md border border-line bg-panel p-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-xs font-medium text-fg">Exchange-native SL / TP</p>
@@ -705,7 +705,7 @@ export function CreateBotPanel({
           )}
 
           {mode === "mainnet" && (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-down/35 bg-down/[0.06] px-3 py-2.5 text-xs text-fg">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-down/35 bg-down/[0.06] px-3 py-2.5 text-xs text-fg">
               <input
                 type="checkbox"
                 checked={confirmMainnet}
@@ -713,7 +713,7 @@ export function CreateBotPanel({
                 className="mt-0.5 cursor-pointer accent-down"
               />
               <span className="leading-5">
-                <strong>Real Money Confirmation:</strong> I understand this bot will place live {activeCoin} perpetual
+                <strong>Real-money confirmation:</strong> I understand this bot will place live {activeCoin} perpetual
                 orders on <strong>Hyperliquid Mainnet</strong> with up to{" "}
                 <strong>${maxPositionUsd.toLocaleString("en-US")}</strong> notional at <strong>{leverage}×</strong>{" "}
                 isolated leverage.
@@ -741,7 +741,7 @@ export function CreateBotPanel({
               disabled={submitting !== null || liveBlocked}
               onClick={() => submit(false)}
             >
-              Create Stopped
+              Create stopped
             </Button>
           </div>
         </Step>

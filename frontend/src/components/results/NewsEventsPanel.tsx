@@ -45,17 +45,21 @@ export function NewsEventsPanel({ events }: { events: NewsEventRecord[] }) {
 
   return (
     <Card>
-      <div className="flex min-h-12 flex-wrap items-center gap-2 px-4 py-2">
+      <div className="flex min-h-11 flex-wrap items-center gap-2 px-4 py-2">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
-          className="inline-flex items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
+          className="inline-flex cursor-pointer items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
         >
-          <Icon name="chevronRight" size={14} className={cn("text-muted transition-transform", open && "rotate-90")} />
+          <Icon
+            name="chevronRight"
+            size={14}
+            className={cn("text-muted transition-transform motion-reduce:transition-none", open && "rotate-90")}
+          />
           <Icon name="news" size={14} className="text-brand-soft" />
           News events in window
-          <span className="font-normal text-faint">{events.length}</span>
+          <span className="font-mono text-xs font-normal tabular-nums text-faint">{events.length}</span>
         </button>
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {bullish > 0 && <Badge tone="up">{bullish} bullish</Badge>}
@@ -65,7 +69,7 @@ export function NewsEventsPanel({ events }: { events: NewsEventRecord[] }) {
 
       {open && (
         <div className="border-t border-line">
-          <div className="divide-y divide-line/60">
+          <div className="divide-y divide-line">
             {visible.map((ev) => (
               <div key={ev.id} className="flex flex-wrap items-start gap-x-3 gap-y-1.5 px-4 py-2.5 text-xs">
                 <div className="flex shrink-0 items-center gap-1.5 pt-0.5 tabular-nums">
@@ -108,7 +112,7 @@ export function NewsEventsPanel({ events }: { events: NewsEventRecord[] }) {
               <button
                 type="button"
                 onClick={() => setShowAll((v) => !v)}
-                className="text-xs font-medium text-brand-soft hover:underline"
+                className="cursor-pointer rounded text-xs font-medium text-brand-soft underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-brand"
               >
                 {showAll ? "Show fewer events" : `Show all ${events.length} news events`}
               </button>

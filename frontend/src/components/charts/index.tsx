@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/misc";
 
 export const BacktestChart = dynamic(() => import("./BacktestChart"), {
   ssr: false,
-  loading: () => <Skeleton className="h-[372px] rounded-xl sm:h-[492px]" />,
+  loading: () => <Skeleton className="h-[372px] rounded-lg sm:h-[492px]" />,
 });
 
 export const EquityChart = dynamic(() => import("./EquityChart"), {
@@ -21,7 +21,7 @@ export const ReturnsChart = dynamic(() => import("./EquityChart").then((m) => m.
 
 export const BotLiveChart = dynamic(() => import("@/components/bots/BotLiveChart"), {
   ssr: false,
-  loading: () => <Skeleton className="mt-3 h-[330px] rounded-xl" />,
+  loading: () => <Skeleton className="mt-3 h-[330px] rounded-lg" />,
 });
 
 /** Start downloading the chart code while a backtest is still running. */

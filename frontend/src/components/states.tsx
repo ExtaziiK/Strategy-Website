@@ -4,7 +4,7 @@ import { Skeleton, Spinner } from "./ui/misc";
 export function StrategyNotFound() {
   return (
     <div className="mx-auto flex max-w-md flex-col items-center py-24 text-center">
-      <h1 className="text-2xl font-semibold tracking-tight">Strategy not found</h1>
+      <h1 className="text-2xl font-semibold text-fg">Strategy not found</h1>
       <p className="mt-2 text-sm text-muted">It may have been deleted, or the link is incomplete.</p>
       <ButtonLink href="/" variant="primary" icon="arrowLeft" className="mt-6">
         Back to strategies
@@ -20,14 +20,19 @@ export function ResultsSkeleton({ label = "Fetching candles and simulating trade
         <Spinner size={14} />
         {label}
       </p>
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
+      {/* Mirrors MetricsPanel: one hairline KPI strip, then the secondary statistics strip. */}
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-3 2xl:grid-cols-6">
         {Array.from({ length: 6 }, (_, i) => (
-          <Skeleton key={i} className="h-[88px] rounded-xl" />
+          <div key={i} className="space-y-2 bg-panel px-4 py-3">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="h-6 w-24" />
+            <Skeleton className="h-3 w-20" />
+          </div>
         ))}
       </div>
-      <Skeleton className="h-11 rounded-xl" />
-      <Skeleton className="h-[420px] rounded-xl sm:h-[540px]" />
-      <Skeleton className="h-[330px] rounded-xl" />
+      <Skeleton className="h-[112px] rounded-lg" />
+      <Skeleton className="h-[420px] rounded-lg sm:h-[540px]" />
+      <Skeleton className="h-[330px] rounded-lg" />
     </div>
   );
 }
@@ -39,8 +44,8 @@ export function BuilderSkeleton() {
         <Skeleton className="h-8 w-56" />
         <Skeleton className="h-4 w-80 max-w-full" />
       </div>
-      <Skeleton className="h-[640px] rounded-xl lg:col-start-2 lg:row-span-2 lg:row-start-1" />
-      <Skeleton className="h-[420px] rounded-xl lg:col-start-1 lg:row-start-2" />
+      <Skeleton className="h-[640px] rounded-lg lg:col-start-2 lg:row-span-2 lg:row-start-1" />
+      <Skeleton className="h-[420px] rounded-lg lg:col-start-1 lg:row-start-2" />
     </div>
   );
 }

@@ -59,14 +59,18 @@ export function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] })
 
   return (
     <Card>
-      <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5">
+      <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
-          className="inline-flex items-center gap-2 rounded text-sm font-semibold tracking-tight text-fg focus-visible:outline-2 focus-visible:outline-brand"
+          className="inline-flex cursor-pointer items-center gap-2 rounded text-sm font-semibold text-fg focus-visible:outline-2 focus-visible:outline-brand"
         >
-          <Icon name="chevronRight" size={14} className={cn("text-muted transition-transform", open && "rotate-90")} />
+          <Icon
+            name="chevronRight"
+            size={14}
+            className={cn("text-muted transition-transform motion-reduce:transition-none", open && "rotate-90")}
+          />
           Monthly returns
         </button>
         <Badge tone={positive * 2 >= returns.length ? "up" : "down"} title="Months that closed above the previous month">
@@ -76,9 +80,9 @@ export function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] })
       {open && (
         <div className="overflow-x-auto border-t border-line">
           <table className="w-full min-w-[720px] border-collapse font-mono text-[11px] tabular-nums">
-            <thead className="bg-canvas/40 text-faint">
+            <thead className="bg-canvas/40 font-sans text-xs text-muted">
               <tr>
-                <th scope="col" className="px-3 py-1.5 text-left font-medium uppercase tracking-[0.12em]">
+                <th scope="col" className="px-3 py-1.5 text-left font-medium">
                   Year
                 </th>
                 {MONTHS.map((month) => (
@@ -86,14 +90,14 @@ export function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] })
                     {month}
                   </th>
                 ))}
-                <th scope="col" className="px-3 py-1.5 text-right font-medium uppercase tracking-[0.12em]">
+                <th scope="col" className="border-l border-line px-3 py-1.5 text-right font-medium">
                   Total
                 </th>
               </tr>
             </thead>
             <tbody>
               {rows.map((row) => (
-                <tr key={row.year} className="border-t border-line/60">
+                <tr key={row.year} className="border-t border-line">
                   <th scope="row" className="px-3 py-1.5 text-left font-semibold text-muted">
                     {row.year}
                   </th>

@@ -17,10 +17,13 @@ import { cn, formatDateUTC, formatPrice, formatSignedUsd, formatUsd, timeAgo } f
 export type DrawerTab = "monitor" | "orders" | "events";
 
 const SEVERITY: Record<AlertSeverity, { tone: "down" | "warn" | "brand"; label: string; ring: string }> = {
-  critical: { tone: "down", label: "CRITICAL", ring: "border-down/35 bg-down/[0.07]" },
-  warning: { tone: "warn", label: "WARNING", ring: "border-warn/35 bg-warn/[0.07]" },
-  info: { tone: "brand", label: "INFO", ring: "border-brand/30 bg-brand/[0.06]" },
+  critical: { tone: "down", label: "Critical", ring: "border-down/35 bg-down/[0.07]" },
+  warning: { tone: "warn", label: "Warning", ring: "border-warn/35 bg-warn/[0.07]" },
+  info: { tone: "brand", label: "Info", ring: "border-brand/30 bg-brand/[0.06]" },
 };
+
+/** "Long" / "Short" / "Flat" for a nullable position side. */
+const sideName = (side: string | null | undefined) => (side ? side.charAt(0).toUpperCase() + side.slice(1) : "Flat");
 
 const MODE_TONE: Record<string, "neutral" | "brand" | "warn"> = {
   paper: "neutral",
@@ -67,8 +70,8 @@ function StatCard({
   }[tone];
   const headlineColor = { up: "text-up", warn: "text-warn", down: "text-down", neutral: "text-fg" }[tone];
   return (
-    <div className={cn("rounded-lg border px-2.5 py-2", ring)}>
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{title}</p>
+    <div className={cn("rounded-md border px-2.5 py-2", ring)}>
+      <p className="text-xs text-muted">{title}</p>
       <p className={cn("mt-0.5 text-[13px] font-semibold", headlineColor)}>{headline}</p>
       {children && <div className="mt-1 space-y-0.5 text-xs tabular-nums text-muted">{children}</div>}
     </div>
@@ -78,7 +81,7 @@ function StatCard({
 function AlertCard({ alert }: { alert: MonitorAlert }) {
   const severity = SEVERITY[alert.severity] ?? SEVERITY.info;
   return (
-    <li className={cn("rounded-lg border px-2.5 py-2", severity.ring)}>
+    <li className={cn("rounded-md border px-2.5 py-2", severity.ring)}>
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={severity.tone}>{severity.label}</Badge>
         <span className="min-w-0 flex-1 text-[13px] font-medium leading-5 text-fg">{alert.title}</span>
@@ -129,20 +132,42 @@ export function ExecutionMonitorDrawer({
   return (
     <div className="mt-4 border-t border-line pt-3">
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
-        <Button size="xs" variant={tab === "monitor" ? "primary" : "ghost"} onClick={() => onTabChange("monitor")}>
-          Monitor
-          {alertCount > 0 && (
-            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-down px-1 text-[11px] font-bold tabular-nums text-white">
-              {alertCount}
-            </span>
-          )}
-        </Button>
-        <Button size="xs" variant={tab === "orders" ? "primary" : "ghost"} onClick={() => onTabChange("orders")}>
-          Orders ({orders.length})
-        </Button>
-        <Button size="xs" variant={tab === "events" ? "primary" : "ghost"} onClick={() => onTabChange("events")}>
-          Events ({events.length})
-        </Button>
+        <Segmented
+          label="Execution monitor view"
+          value={tab}
+          onChange={onTabChange}
+          options={[
+            {
+              value: "monitor",
+              label: (
+                <>
+                  Monitor
+                  {alertCount > 0 && (
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded bg-down/15 px-1 font-mono text-[10px] font-semibold tabular-nums text-down">
+                      {alertCount}
+                    </span>
+                  )}
+                </>
+              ),
+            },
+            {
+              value: "orders",
+              label: (
+                <>
+                  Orders <span className="font-mono tabular-nums text-faint">{orders.length}</span>
+                </>
+              ),
+            },
+            {
+              value: "events",
+              label: (
+                <>
+                  Events <span className="font-mono tabular-nums text-faint">{events.length}</span>
+                </>
+              ),
+            },
+          ]}
+        />
         <Button size="xs" variant="ghost" icon="refresh" className="ml-auto" onClick={onRefresh} disabled={loading}>
           Refresh
         </Button>
@@ -159,14 +184,14 @@ export function ExecutionMonitorDrawer({
           <div className="space-y-2.5">
             <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
               <StatCard
-                title="Strategy Parity"
+                title="Strategy parity"
                 tone={parity?.in_sync ? "up" : "down"}
-                headline={parity?.in_sync ? "In Sync ✓" : "Position Drift!"}
+                headline={parity?.in_sync ? "In sync" : "Position drift"}
               >
                 <p>
                   Expected{" "}
-                  <span className="text-fg">{parity?.expected_side?.toUpperCase() ?? "FLAT"}</span> · Actual{" "}
-                  <span className="text-fg">{parity?.actual_side?.toUpperCase() ?? "FLAT"}</span>
+                  <span className="text-fg">{sideName(parity?.expected_side)}</span> · Actual{" "}
+                  <span className="text-fg">{sideName(parity?.actual_side)}</span>
                 </p>
                 <p>
                   Orders: expected <span className="text-fg">{parity?.expected_trades ?? 0}</span> · executed{" "}
@@ -179,7 +204,7 @@ export function ExecutionMonitorDrawer({
               </StatCard>
 
               <StatCard
-                title="Candle & Runner Sync"
+                title="Candle & runner sync"
                 tone={
                   (execution?.missed_candles_logged ?? 0) > 0 || (execution?.candle_lag_count ?? 0) > 0
                     ? "warn"
@@ -187,8 +212,8 @@ export function ExecutionMonitorDrawer({
                 }
                 headline={
                   (execution?.missed_candles_logged ?? 0) > 0
-                    ? `${execution?.missed_candles_logged} Missed Candles`
-                    : "0 Missed Candles"
+                    ? `${execution?.missed_candles_logged} missed candles`
+                    : "0 missed candles"
                 }
               >
                 <p>
@@ -214,7 +239,7 @@ export function ExecutionMonitorDrawer({
               </StatCard>
 
               <StatCard
-                title="Execution Quality"
+                title="Execution quality"
                 tone="neutral"
                 headline={
                   parity?.avg_slippage_bps !== null && parity?.avg_slippage_bps !== undefined
@@ -239,7 +264,7 @@ export function ExecutionMonitorDrawer({
               </StatCard>
 
               <StatCard
-                title="Alerts Feed"
+                title="Alerts feed"
                 tone={
                   monitor.health === "critical" ? "down" : monitor.health === "warning" ? "warn" : "up"
                 }
@@ -256,7 +281,7 @@ export function ExecutionMonitorDrawer({
             </div>
 
             {alertCount === 0 ? (
-              <div className="flex items-start gap-2 rounded-lg border border-up/25 bg-up/[0.05] px-2.5 py-2">
+              <div className="flex items-start gap-2 rounded-md border border-up/25 bg-up/[0.05] px-2.5 py-2">
                 <Icon name="check" size={14} className="mt-0.5 shrink-0 text-up" />
                 <p className="text-[13px] leading-5 text-up">
                   Zero missing trades, zero missed candles, and full strategy parity verified
@@ -277,13 +302,13 @@ export function ExecutionMonitorDrawer({
 
             {missedTrades.length > 0 && (
               <div>
-                <h5 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-down">
+                <h5 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-down">
                   <Icon name="alert" size={12} />
-                  Missed Trades ({missedTrades.length})
+                  Missed trades ({missedTrades.length})
                 </h5>
-                <div className="overflow-x-auto rounded-lg border border-down/30">
+                <div className="overflow-x-auto rounded-md border border-down/30">
                   <table className="w-full min-w-[460px] text-xs tabular-nums">
-                    <thead className="bg-down/[0.07] text-faint">
+                    <thead className="bg-down/[0.07] text-muted">
                       <tr>
                         <th className="px-2.5 py-1.5 text-left font-medium">Time (UTC)</th>
                         <th className="px-2.5 py-1.5 text-left font-medium">Expected</th>
@@ -317,9 +342,9 @@ export function ExecutionMonitorDrawer({
         orders.length === 0 ? (
           <p className="py-3 text-xs text-muted">No orders executed yet.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto rounded-md border border-line">
             <table className="w-full min-w-[820px] text-xs tabular-nums">
-              <thead className="border-y border-line bg-canvas/40 text-faint">
+              <thead className="border-b border-line bg-canvas/40 text-muted">
                 <tr>
                   <th className="px-2.5 py-1.5 text-left font-medium">Mode</th>
                   <th className="px-2.5 py-1.5 text-left font-medium">Time (UTC)</th>
@@ -335,7 +360,7 @@ export function ExecutionMonitorDrawer({
               </thead>
               <tbody>
                 {orders.map((o) => (
-                  <tr key={o.id} className="border-b border-line/50 last:border-0">
+                  <tr key={o.id} className="border-b border-line last:border-0 transition-colors hover:bg-raised/60">
                     <td className="px-2.5 py-1.5">
                       <Badge tone={MODE_TONE[o.mode] ?? "neutral"}>{o.mode}</Badge>
                     </td>
@@ -378,8 +403,8 @@ export function ExecutionMonitorDrawer({
             onChange={setEventFilter}
             options={[
               { value: "all", label: `All (${events.length})` },
-              { value: "alerts", label: "Alerts & Warnings" },
-              { value: "trades", label: "Trades & Mode" },
+              { value: "alerts", label: "Alerts & warnings" },
+              { value: "trades", label: "Trades & mode" },
             ]}
             className="mb-2"
           />
@@ -398,7 +423,7 @@ export function ExecutionMonitorDrawer({
                       ? "border-down/30 bg-down/[0.06]"
                       : ev.level === "warning" || ALERT_KINDS.has(ev.kind)
                         ? "border-warn/30 bg-warn/[0.05]"
-                        : "border-line/60 bg-canvas/40",
+                        : "border-line bg-canvas/40",
                   )}
                 >
                   <span className="whitespace-nowrap text-xs tabular-nums text-faint">

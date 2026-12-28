@@ -171,7 +171,7 @@ export function RuleEditor({
     });
 
   return (
-    <div className={cn("rounded-lg border bg-canvas/50 p-2", error ? "border-down/60" : "border-line")}>
+    <div className={cn("rounded-md border bg-canvas/50 p-2", error ? "border-down/60" : "border-line")}>
       <div className="flex items-center gap-1.5">
         <Select
           size="sm"

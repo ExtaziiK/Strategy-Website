@@ -69,8 +69,8 @@ function countdownLabel(ms: number): string {
 
 function KpiCell({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="bg-canvas/75 px-3 py-2">
-      <dt className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-faint">{label}</dt>
+    <div className="bg-panel px-3 py-2">
+      <dt className="text-[11px] text-muted">{label}</dt>
       {/* Never truncated: a half-shown position size or fill price is worse than a wrapped one. */}
       <dd className="mt-0.5 font-mono text-[13px] font-medium leading-5 tabular-nums text-fg">{children}</dd>
     </div>
@@ -103,8 +103,8 @@ function SectionPill({
       className={cn(
         "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
         open
-          ? "border-brand/45 bg-brand/[0.11] text-brand-soft"
-          : "border-line bg-raised/90 text-muted hover:border-line-strong hover:text-fg",
+          ? "border-line-strong bg-hover text-fg"
+          : "border-line bg-transparent text-muted hover:border-line-strong hover:text-fg",
       )}
     >
       {liveDot && (
@@ -118,8 +118,8 @@ function SectionPill({
       {count !== undefined && count > 0 && (
         <span
           className={cn(
-            "inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[11px] font-bold tabular-nums text-white",
-            tone === "down" ? "bg-down" : "bg-warn",
+            "inline-flex h-4 min-w-4 items-center justify-center rounded px-1 font-mono text-[10px] font-semibold tabular-nums",
+            tone === "down" ? "bg-down/15 text-down" : "bg-warn/15 text-warn",
           )}
         >
           {count}
@@ -417,7 +417,7 @@ export function BotCard({
   return (
     <article
       className={cn(
-        "panel-highlight min-w-0 overflow-hidden rounded-xl border bg-panel p-4 transition-colors",
+        "min-w-0 overflow-hidden rounded-lg border bg-panel p-4 transition-colors",
         monitor?.health === "critical"
           ? "border-down/40"
           : monitor?.health === "warning"
@@ -447,7 +447,7 @@ export function BotCard({
                 aria-expanded={openSection === "monitor"}
                 title={`${monitor?.alerts.length ?? 0} active alert(s) — open the execution monitor`}
                 className={cn(
-                  "inline-flex h-5 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
+                  "inline-flex h-5 cursor-pointer items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
                   health.ring,
                 )}
               >
@@ -481,18 +481,18 @@ export function BotCard({
         </div>
       </header>
 
-      <dl className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line lg:grid-cols-4">
+      <dl className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line lg:grid-cols-4">
         <KpiCell label="Position">
           {bot.position_side ? (
             <span className={bot.position_side === "long" ? "text-buy" : "text-short"}>
-              {bot.position_side.toUpperCase()} {formatAssetSize(bot.position_size_btc, coin)}
+              {bot.position_side === "long" ? "Long" : "Short"} {formatAssetSize(bot.position_size_btc, coin)}
             </span>
           ) : (
             <span className="text-muted">Flat</span>
           )}
         </KpiCell>
 
-        <KpiCell label={bot.entry_price ? "Entry → Live Mark" : `${coin} Mark`}>
+        <KpiCell label={bot.entry_price ? "Entry → live mark" : `${coin} mark`}>
           {bot.entry_price ? (
             <>
               ${formatPrice(bot.entry_price)}
@@ -506,12 +506,12 @@ export function BotCard({
           )}
         </KpiCell>
 
-        <KpiCell label={bot.mode === "paper" ? "Paper Equity / Cash" : "Equity / Capital"}>
+        <KpiCell label={bot.mode === "paper" ? "Paper equity / cash" : "Equity / capital"}>
           {formatUsd(equity)}
           <span className="text-muted"> / {formatUsd(bot.capital_usd, 0)}</span>
         </KpiCell>
 
-        <KpiCell label="Win Rate · Heartbeat">
+        <KpiCell label="Win rate · heartbeat">
           {performance && performance.closed_trades > 0 ? (
             <>
               <span className={performance.win_rate >= 50 ? "text-up" : "text-muted"}>
@@ -530,15 +530,15 @@ export function BotCard({
       {side && protection ? (
         <div
           className={cn(
-            "mt-2.5 rounded-lg border px-3 py-2",
-            armed ? "border-sky-400/45 bg-sky-400/[0.07]" : "border-line bg-canvas/60",
+            "mt-2.5 rounded-md border px-3 py-2",
+            armed ? "border-sky-400/40 bg-sky-400/[0.07]" : "border-line bg-canvas/60",
           )}
         >
           {armed ? (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="inline-flex h-5 items-center gap-1 rounded-md border border-sky-400/50 bg-sky-400/15 px-1.5 text-[11px] font-bold uppercase tracking-wide text-sky-300">
+              <span className="inline-flex h-5 items-center gap-1 rounded border border-sky-400/40 bg-sky-400/10 px-1.5 text-[11px] font-semibold text-sky-300">
                 <Icon name="lock" size={10} />
-                Profit Lock Armed
+                Profit lock armed
               </span>
               <span className="text-[13px] font-semibold tabular-nums text-sky-200">
                 @ ${formatPrice(protection.breakeven_lock_price ?? 0)}
@@ -554,17 +554,17 @@ export function BotCard({
               >
                 {nativeSynced ? (
                   <>
-                    Native SL Synced <Icon name="check" size={11} className="inline" />
+                    Native SL synced <Icon name="check" size={11} className="inline" />
                   </>
                 ) : (
-                  "15s Bot Guard"
+                  "15s bot guard"
                 )}
               </span>
             </div>
           ) : protection.breakeven_trigger_price !== null ? (
             <>
               <p className="text-xs tabular-nums text-muted">
-                <span className="font-medium text-fg">Profit-Lock:</span>{" "}
+                <span className="font-medium text-fg">Profit lock:</span>{" "}
                 {toArmingPct !== null ? `${toArmingPct.toFixed(1)}% away · arms` : "arms"} @ $
                 {formatPrice(protection.breakeven_trigger_price)}
                 <span className="text-faint"> → </span>
@@ -597,15 +597,15 @@ export function BotCard({
           )}
         </div>
       ) : monitor ? (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-canvas/60 px-3 py-2">
-          <span className="text-[11px] font-medium uppercase tracking-wide text-muted">Entry readiness</span>
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-line bg-canvas/60 px-3 py-2">
+          <span className="text-xs font-medium text-muted">Entry readiness</span>
           {[longEntry, shortEntry].map(
             (entry) =>
               entry && (
                 <span
                   key={entry.group}
                   className={cn(
-                    "inline-flex h-5 items-center gap-1 rounded-md border px-1.5 text-xs font-medium tabular-nums",
+                    "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-xs font-medium tabular-nums",
                     entry.ready
                       ? "border-up/30 bg-up/10 text-up"
                       : entry.group === "long"
@@ -626,7 +626,7 @@ export function BotCard({
               ),
           )}
           {cooldownLeft > 0 && (
-            <span className="inline-flex h-5 items-center gap-1 rounded-md border border-warn/30 bg-warn/10 px-1.5 text-xs font-medium tabular-nums text-warn">
+            <span className="inline-flex h-5 items-center gap-1 rounded border border-warn/30 bg-warn/10 px-1.5 text-xs font-medium tabular-nums text-warn">
               <Icon name="clock" size={10} />
               Cooldown {cooldownLeft}/{cooldownTotal || cooldownLeft}
             </span>
@@ -667,7 +667,7 @@ export function BotCard({
       {confirmSwitch && (
         <div
           className={cn(
-            "mt-2.5 rounded-lg border px-3 py-2.5 text-xs",
+            "mt-2.5 rounded-md border px-3 py-2.5 text-xs",
             confirmSwitch === "mainnet" ? "border-warn/40 bg-warn/[0.08]" : "border-brand/35 bg-brand/[0.07]",
           )}
         >
@@ -695,7 +695,7 @@ export function BotCard({
                 onChange={(e) => setCloseOnSwitch(e.target.checked)}
                 className="h-3.5 w-3.5 cursor-pointer accent-brand"
               />
-              Close open {bot.mode} {bot.position_side.toUpperCase()} position ({formatAssetSize(bot.position_size_btc, coin)}) &amp;
+              Close open {bot.mode} {bot.position_side} position ({formatAssetSize(bot.position_size_btc, coin)}) &amp;
               switch
             </label>
           )}
@@ -710,14 +710,14 @@ export function BotCard({
               loading={busy === "switch"}
               onClick={() => void performSwitch(confirmSwitch, closeOnSwitch)}
             >
-              {confirmSwitch === "mainnet" ? "Switch & Start on Mainnet" : "Switch & Start on Testnet"}
+              {confirmSwitch === "mainnet" ? "Switch & start on Mainnet" : "Switch & start on Testnet"}
             </Button>
           </div>
         </div>
       )}
 
       {confirmStartMainnet && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-warn/35 bg-warn/[0.08] px-3 py-2 text-xs">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-warn/35 bg-warn/[0.08] px-3 py-2 text-xs">
           <span className="mr-auto text-fg">
             Start <strong>{bot.name}</strong> on <strong>Hyperliquid Mainnet</strong> (real USDC)?
           </span>
@@ -725,13 +725,13 @@ export function BotCard({
             Cancel
           </Button>
           <Button size="xs" variant="primary" icon="play" loading={busy === "start"} onClick={handleStart}>
-            Confirm Start Mainnet
+            Confirm mainnet start
           </Button>
         </div>
       )}
 
       {confirmFlatten && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-down/35 bg-down/[0.08] px-3 py-2 text-xs">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-down/35 bg-down/[0.08] px-3 py-2 text-xs">
           <span className="mr-auto text-fg">
             Emergency flatten: close any open {coin} position, cancel resting triggers, and stop this bot?
           </span>
@@ -739,13 +739,13 @@ export function BotCard({
             Cancel
           </Button>
           <Button size="xs" variant="danger" icon="power" loading={busy === "flatten"} onClick={handleFlatten}>
-            Flatten &amp; Stop
+            Flatten &amp; stop
           </Button>
         </div>
       )}
 
       {confirmDelete && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-down/35 bg-down/[0.08] px-3 py-2 text-xs">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-down/35 bg-down/[0.08] px-3 py-2 text-xs">
           <span className="mr-auto text-fg">Delete bot &ldquo;{bot.name}&rdquo; and its logs?</span>
           <Button size="xs" variant="ghost" onClick={() => setConfirmDelete(false)}>
             Cancel
@@ -804,7 +804,7 @@ export function BotCard({
           title={switchTitle}
           className={
             targetMode === "mainnet" && switchReady
-              ? "border border-warn/50 bg-warn/15 text-warn shadow-none hover:bg-warn/25"
+              ? "border border-warn/50 bg-warn/15 text-warn hover:bg-warn/25"
               : undefined
           }
         >

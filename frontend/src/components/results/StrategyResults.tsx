@@ -35,7 +35,7 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
         <Link href="/" className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-brand">
           <Icon name="arrowLeft" size={12} /> Strategies
         </Link>
-        <h1 className="mt-1.5 truncate text-2xl font-semibold tracking-tight">{strategy.name}</h1>
+        <h1 className="mt-1.5 truncate text-2xl font-semibold text-fg">{strategy.name}</h1>
         <div className="mt-2.5 flex flex-wrap gap-1.5">
           <CoinBadge coin={coinOf(config)} showPair />
           <Badge>{timeframeLabel(config.timeframe)}</Badge>
@@ -100,7 +100,7 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
           Duplicate
         </ButtonLink>
         <ButtonLink href={routes.bots(id)} size="sm" variant="secondary" icon="bolt">
-          Deploy Bot
+          Deploy bot
         </ButtonLink>
         <ButtonLink href={routes.edit(id)} size="sm" variant="primary" icon="edit">
           Edit strategy

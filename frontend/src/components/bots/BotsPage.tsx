@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
+import { Alert, Card, Spinner } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
 import { ApiError, api, botApi } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -25,6 +25,13 @@ const REFRESH_MS = 15_000;
 type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
 type CoinFilter = "ALL" | CoinSymbol;
 type PanelKey = "deploy" | "wallets" | "news";
+
+const NETWORK_OPTIONS: { value: NetworkFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "mainnet", label: "Mainnet" },
+  { value: "testnet", label: "Testnet" },
+  { value: "paper", label: "Paper" },
+];
 
 /** `localStorage` wins: a remembered device must survive the tab that stored it. */
 function readStoredToken(): string {
@@ -77,27 +84,36 @@ async function loadBotSnapshot(activeToken: string, signal?: AbortSignal) {
   return { probe, stratList, bots, wallets };
 }
 
-function SummaryCard({
-  title,
+/** One cell of the fleet summary strip: a sentence-case label, a headline figure, a context line. */
+function SummaryCell({
+  label,
+  value,
+  valueClassName,
   children,
-  tone = "neutral",
 }: {
-  title: string;
-  children: React.ReactNode;
-  tone?: "neutral" | "up" | "warn" | "down";
+  label: string;
+  value: React.ReactNode;
+  valueClassName?: string;
+  children?: React.ReactNode;
 }) {
-  const ring = {
-    neutral: "border-line bg-panel",
-    up: "border-up/25 bg-up/[0.05]",
-    warn: "border-warn/30 bg-warn/[0.06]",
-    down: "border-down/30 bg-down/[0.06]",
-  }[tone];
   return (
-    <div className={cn("panel-highlight rounded-xl border px-4 py-3.5", ring)}>
-      <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-faint">{title}</p>
-      <div className="mt-1.5">{children}</div>
+    <div className="min-w-0 bg-panel px-4 py-3">
+      <dt className="text-xs text-muted">{label}</dt>
+      <dd className={cn("mt-1 font-mono text-xl font-semibold leading-7 tabular-nums text-fg", valueClassName)}>
+        {value}
+      </dd>
+      {children && (
+        <dd className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs tabular-nums text-muted">
+          {children}
+        </dd>
+      )}
     </div>
   );
+}
+
+/** Up/down colour for a signed figure; `zero` is the class used when it is exactly flat. */
+function signTone(value: number, zero = "text-muted"): string {
+  return value > 0 ? "text-up" : value < 0 ? "text-down" : zero;
 }
 
 /** Green once any live wallet is connected, amber while none are — never colour alone. */
@@ -271,10 +287,22 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     [bots],
   );
 
-  const activeCoins = useMemo(() => {
+  // Only coins that have bots get a filter, plus the active one so a stale filter can always be cleared.
+  const coinOptions = useMemo(() => {
     const present = new Set<CoinSymbol>(bots.map((b) => coinOf(b.config)));
-    return COINS.filter((c) => present.has(c.symbol));
-  }, [bots]);
+    return [
+      { value: "ALL" as CoinFilter, label: "All coins" },
+      ...COINS.filter((c) => present.has(c.symbol) || coinFilter === c.symbol).map((c) => ({
+        value: c.symbol as CoinFilter,
+        label: (
+          <>
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
+            <span className="font-mono">{c.symbol}</span>
+          </>
+        ),
+      })),
+    ];
+  }, [bots, coinFilter]);
 
   const visibleBots = useMemo(
     () =>
@@ -286,6 +314,12 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     [bots, networkFilter, coinFilter],
   );
 
+  const filtered = networkFilter !== "all" || coinFilter !== "ALL";
+  const clearFilters = () => {
+    setNetworkFilter("all");
+    setCoinFilter("ALL");
+  };
+
   const portfolio = useMemo(() => {
     let equity = 0;
     let totalPnl = 0;
@@ -293,6 +327,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     let longs = 0;
     let shorts = 0;
     let flat = 0;
+    let running = 0;
     let capital = 0;
     let needAttention = 0;
     let missedTrades = 0;
@@ -304,6 +339,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       const coin = coinOf(bot.config);
       const liveMark = liveMids[coin] ?? monitor?.progress.btc_price ?? null;
       capital += bot.capital_usd;
+      if (bot.status === "running") running += 1;
       if (monitor) {
         reporting += 1;
         const botUnrealized =
@@ -336,6 +372,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       longs,
       shorts,
       flat,
+      running,
       needAttention,
       missedTrades,
       reporting,
@@ -354,101 +391,90 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
 
   return (
     <div className="space-y-6">
-      <section className="panel-highlight relative overflow-hidden rounded-2xl border border-line bg-panel px-5 py-5 sm:px-6">
-        <div
-          aria-hidden="true"
-          className="bg-dot-matrix pointer-events-none absolute inset-0 opacity-45 [mask-image:radial-gradient(ellipse_75%_80%_at_80%_20%,#000_20%,transparent_80%)]"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-brand/[0.08] blur-3xl"
-        />
-        <div className="relative flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-brand-soft/85">
-              02 · Automated Execution
-            </p>
-            <h1 className="mt-1 text-2xl font-semibold tracking-tight text-fg sm:text-[28px]">
-              Hyperliquid Trading Bots
-            </h1>
-            <p className="mt-1 text-sm text-muted">
-              Deploy strategies across{" "}
-              <span className="font-mono text-xs text-fg/90">BTC · ETH · SOL · DOGE · HYPE · XMR</span> perpetuals on
-              Paper, Testnet, or Mainnet with real-time charts.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {status && (
-              <>
-                <span
-                  title={`Background poll loop · store: ${status.storage_backend}`}
-                  className={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 font-mono text-xs font-medium",
-                    status.runner_alive ? "border-up/25 bg-up/[0.07] text-up" : "border-warn/30 bg-warn/[0.07] text-warn",
-                  )}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "h-1.5 w-1.5 rounded-full motion-reduce:animate-none",
-                      status.runner_alive ? "animate-pulse bg-up" : "bg-warn",
-                    )}
-                  />
-                  {status.runner_alive ? "Runner Active" : "Paused"}
-                </span>
-                {status.admin_unlocked && user && (
-                  <span
-                    title={`Unlocked by your allowlisted account (${user.email ?? user.display_name})`}
-                    className="inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-lg border border-brand/30 bg-brand/[0.09] px-2.5 font-mono text-xs font-medium text-brand-soft"
-                  >
-                    <Icon name="shield" size={12} className="shrink-0" />
-                    <span className="truncate">Admin · {user.display_name}</span>
-                  </span>
-                )}
-                {/* Only meaningful when a BOT_API_SECRET is actually stored — an admin unlocked by
-                    their session has no token to forget. */}
-                {status.authenticated && Boolean(token) && (
-                  <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
-                    Lock
-                  </Button>
-                )}
-              </>
+      <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+        <div className="min-w-0">
+          <h1 className="flex items-baseline gap-2.5 text-2xl font-semibold text-fg">
+            Trading bots
+            {unlocked && bots.length > 0 && (
+              <span className="font-mono text-sm font-normal tabular-nums text-faint">{bots.length}</span>
             )}
-            <Button size="sm" variant="secondary" icon="refresh" loading={refreshing} onClick={() => void refresh(token)}>
-              Refresh
-            </Button>
-            {unlocked && bots.some((b) => b.status === "running" || b.position_side) && (
-              <Button
-                size="sm"
-                variant="danger"
-                icon="power"
-                loading={killingAll}
-                onClick={() => setConfirmKillAll(true)}
-              >
-                Kill all
-              </Button>
-            )}
-          </div>
+          </h1>
+          <p className="mt-1 text-sm text-muted">
+            Run strategies on Hyperliquid perpetuals in paper, testnet or mainnet mode, with live charts and an
+            execution monitor.
+          </p>
         </div>
-      </section>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {status && (
+            <>
+              <span
+                title={`Background poll loop · store: ${status.storage_backend}`}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium",
+                  status.runner_alive ? "border-up/25 bg-up/[0.07] text-up" : "border-warn/30 bg-warn/[0.07] text-warn",
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full motion-reduce:animate-none",
+                    status.runner_alive ? "animate-pulse bg-up" : "bg-warn",
+                  )}
+                />
+                {status.runner_alive ? "Runner active" : "Runner paused"}
+              </span>
+              {status.admin_unlocked && user && (
+                <span
+                  title={`Unlocked by your allowlisted account (${user.email ?? user.display_name})`}
+                  className="inline-flex h-8 max-w-[220px] items-center gap-1.5 rounded-md border border-line bg-raised px-2.5 text-xs font-medium text-muted"
+                >
+                  <Icon name="shield" size={12} className="shrink-0 text-brand-soft" />
+                  <span className="truncate">Admin · {user.display_name}</span>
+                </span>
+              )}
+              {/* Only meaningful when a BOT_API_SECRET is actually stored — an admin unlocked by
+                  their session has no token to forget. */}
+              {status.authenticated && Boolean(token) && (
+                <Button size="sm" variant="ghost" icon="lock" onClick={lock} title="Forget the stored token on this device">
+                  Lock
+                </Button>
+              )}
+            </>
+          )}
+          <Button size="sm" variant="secondary" icon="refresh" loading={refreshing} onClick={() => void refresh(token)}>
+            Refresh
+          </Button>
+          {unlocked && bots.some((b) => b.status === "running" || b.position_side) && (
+            <Button
+              size="sm"
+              variant="danger"
+              icon="power"
+              loading={killingAll}
+              onClick={() => setConfirmKillAll(true)}
+            >
+              Kill all
+            </Button>
+          )}
+        </div>
+      </header>
 
       {confirmKillAll && (
         <Alert
           tone="error"
-          title="Emergency Kill Switch — flatten every active bot?"
+          title="Emergency kill switch: flatten every active bot?"
           action={
             <div className="flex items-center gap-2">
               <Button size="xs" variant="ghost" onClick={() => setConfirmKillAll(false)}>
                 Cancel
               </Button>
               <Button size="xs" variant="danger" icon="power" loading={killingAll} onClick={handleKillAll}>
-                Confirm Kill All
+                Confirm kill all
               </Button>
             </div>
           }
         >
-          This immediately closes every open BTC position across all bots, cancels resting trigger orders, and stops
+          This immediately closes every open position across all bots, cancels resting trigger orders, and stops
           polling.
         </Alert>
       )}
@@ -498,7 +524,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                 spellCheck={false}
                 className="flex-1"
               />
-              <Button type="submit" size="sm" variant="primary" icon="lock">
+              <Button type="submit" variant="primary" icon="lock">
                 Unlock
               </Button>
             </div>
@@ -520,7 +546,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
             <div className="mt-4 border-t border-line pt-3.5">
               <p className="text-xs text-muted">Have an admin account?</p>
               <Button size="sm" variant="secondary" icon="user" className="mt-2" onClick={openAuthModal}>
-                Sign in with Wallet or Google
+                Sign in with wallet or Google
               </Button>
             </div>
           ) : (
@@ -538,124 +564,109 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
       ) : (
         <div className="space-y-6">
           {bots.length > 0 && (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <SummaryCard title="Portfolio Equity &amp; P&L">
-                <p className="font-mono text-xl font-semibold tabular-nums text-fg">{formatUsd(portfolio.equity)}</p>
-                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
-                  <span
-                    className={cn(
-                      "font-semibold",
-                      portfolio.totalPnl > 0 ? "text-up" : portfolio.totalPnl < 0 ? "text-down" : "text-muted",
-                    )}
-                  >
-                    {formatSignedUsd(portfolio.totalPnl)}
-                  </span>
-                  <Badge tone={portfolio.roi > 0 ? "up" : portfolio.roi < 0 ? "down" : "neutral"}>
-                    {formatPct(portfolio.roi, { digits: 2 })}
-                  </Badge>
-                  {portfolio.unrealized !== 0 && (
-                    <span className="text-muted">
-                      incl.{" "}
-                      <span className={portfolio.unrealized > 0 ? "text-up" : "text-down"}>
-                        {formatSignedUsd(portfolio.unrealized)}
-                      </span>{" "}
+            <dl
+              aria-label="Fleet summary"
+              className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line lg:grid-cols-4"
+            >
+              <SummaryCell
+                label="Active bots"
+                value={
+                  <>
+                    {portfolio.running}
+                    <span className="text-sm font-normal text-faint"> / {visibleBots.length}</span>
+                  </>
+                }
+              >
+                <span className="text-buy">{portfolio.longs} long</span>
+                <span className="text-faint">·</span>
+                <span className="text-short">{portfolio.shorts} short</span>
+                <span className="text-faint">·</span>
+                <span>{portfolio.flat} flat</span>
+              </SummaryCell>
+
+              <SummaryCell
+                label="Total P&L"
+                value={formatSignedUsd(portfolio.totalPnl)}
+                valueClassName={signTone(portfolio.totalPnl, "text-fg")}
+              >
+                <span className={signTone(portfolio.roi)}>{formatPct(portfolio.roi, { digits: 2 })} ROI</span>
+                {portfolio.unrealized !== 0 && (
+                  <>
+                    <span className="text-faint">·</span>
+                    <span>
+                      incl. <span className={signTone(portfolio.unrealized)}>{formatSignedUsd(portfolio.unrealized)}</span>{" "}
                       open
                     </span>
-                  )}
-                </div>
-              </SummaryCard>
+                  </>
+                )}
+              </SummaryCell>
 
-              <SummaryCard title="Live Markets &amp; Active Exposure">
-                <div className="flex items-baseline gap-2">
-                  <p className="font-mono text-xl font-semibold tabular-nums text-fg">
-                    {portfolio.btcPrice ? `$${formatPrice(portfolio.btcPrice)}` : "—"}
-                  </p>
-                  <span className="font-mono text-[11px] text-faint">
-                    BTC {wsStatus === "live" ? "· WS live" : ""}
+              <SummaryCell label="Live equity" value={formatUsd(portfolio.equity)}>
+                <span>on {formatUsd(portfolio.capital, 0)} capital</span>
+                {portfolio.btcPrice ? (
+                  <>
+                    <span className="text-faint">·</span>
+                    <span>
+                      BTC <span className="text-fg">${formatPrice(portfolio.btcPrice)}</span>
+                    </span>
+                  </>
+                ) : null}
+                {wsStatus === "live" && (
+                  <span className="inline-flex items-center gap-1 text-up" title="Marked to the live Hyperliquid feed">
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-up" />
+                    Live
                   </span>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                  <Badge tone="buy">{portfolio.longs} Long</Badge>
-                  <Badge tone="short">{portfolio.shorts} Short</Badge>
-                  <Badge tone="neutral">{portfolio.flat} Flat</Badge>
-                </div>
-              </SummaryCard>
+                )}
+              </SummaryCell>
 
-              <SummaryCard title="Execution Monitor" tone={monitorTone}>
-                <p
-                  className={cn(
-                    "text-[15px] font-semibold",
-                    monitorTone === "up" ? "text-up" : "text-down",
-                  )}
-                >
-                  {monitorTone === "up" ? (
-                    <>
-                      All Bots Synced <Icon name="check" size={13} className="inline" />
-                    </>
-                  ) : (
-                    `${attentionCount} Bot${attentionCount === 1 ? "" : "s"} Need Attention`
-                  )}
-                </p>
-                <p className="mt-1 text-xs tabular-nums text-muted">
-                  {portfolio.missedTrades === 0 ? "0 missed trades" : `${portfolio.missedTrades} missed trades`}
-                  <span className="text-faint">
-                    {" "}
-                    · {portfolio.reporting}/{visibleBots.length} reporting
-                  </span>
-                </p>
-              </SummaryCard>
-            </div>
+              <SummaryCell
+                label="Alerts"
+                value={monitorTone === "up" ? 0 : attentionCount}
+                valueClassName={monitorTone === "up" ? "text-up" : "text-down"}
+              >
+                <span className={monitorTone === "up" ? undefined : "text-down"}>
+                  {monitorTone === "up"
+                    ? "All bots synced"
+                    : `bot${attentionCount === 1 ? "" : "s"} need${attentionCount === 1 ? "s" : ""} attention`}
+                </span>
+                <span className="text-faint">·</span>
+                <span>
+                  {portfolio.missedTrades} missed trade{portfolio.missedTrades === 1 ? "" : "s"}
+                </span>
+                <span className="text-faint">·</span>
+                <span>
+                  {portfolio.reporting}/{visibleBots.length} reporting
+                </span>
+              </SummaryCell>
+            </dl>
           )}
 
           {bots.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Segmented
+                label="Filter bots by network"
+                value={networkFilter}
+                onChange={setNetworkFilter}
+                options={NETWORK_OPTIONS.map((o) => ({
+                  value: o.value,
+                  label: (
+                    <>
+                      {o.label} <span className="font-mono tabular-nums text-faint">{counts[o.value]}</span>
+                    </>
+                  ),
+                }))}
+                className="max-w-full overflow-x-auto"
+              />
+              {(coinOptions.length > 2 || coinFilter !== "ALL") && (
                 <Segmented
-                  label="Filter bots by network"
-                  value={networkFilter}
-                  onChange={setNetworkFilter}
-                  options={[
-                    { value: "all", label: `All (${counts.all})` },
-                    { value: "mainnet", label: `Mainnet (${counts.mainnet})` },
-                    { value: "testnet", label: `Testnet (${counts.testnet})` },
-                    { value: "paper", label: `Paper (${counts.paper})` },
-                  ]}
-                  className="flex-wrap"
+                  label="Filter bots by coin"
+                  value={coinFilter}
+                  onChange={setCoinFilter}
+                  options={coinOptions}
+                  className="max-w-full overflow-x-auto"
                 />
-                {activeCoins.length > 1 && (
-                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter bots by coin">
-                    <button
-                      type="button"
-                      onClick={() => setCoinFilter("ALL")}
-                      className={cn(
-                        "h-7 cursor-pointer rounded-md border px-2 font-mono text-xs transition-colors",
-                        coinFilter === "ALL"
-                          ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
-                          : "border-line bg-panel text-muted hover:text-fg",
-                      )}
-                    >
-                      All coins
-                    </button>
-                    {activeCoins.map((c) => (
-                      <button
-                        key={c.symbol}
-                        type="button"
-                        onClick={() => setCoinFilter(c.symbol)}
-                        className={cn(
-                          "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors",
-                          coinFilter === c.symbol
-                            ? "border-brand/40 bg-brand/[0.1] text-brand-soft"
-                            : "border-line bg-panel text-muted hover:text-fg",
-                        )}
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: c.color }} />
-                        {c.symbol}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
+              )}
+              <div className="ml-auto flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
                   variant={openPanel === "deploy" ? "primary" : "secondary"}
@@ -663,7 +674,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                   aria-expanded={openPanel === "deploy"}
                   onClick={() => setOpenPanel(openPanel === "deploy" ? null : "deploy")}
                 >
-                  Deploy Bot
+                  Deploy bot
                 </Button>
                 <Button
                   size="sm"
@@ -672,7 +683,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                   aria-expanded={openPanel === "news"}
                   onClick={() => setOpenPanel(openPanel === "news" ? null : "news")}
                 >
-                  News Pulse
+                  News pulse
                 </Button>
                 <Button
                   size="sm"
@@ -682,7 +693,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                   onClick={() => setOpenPanel(openPanel === "wallets" ? null : "wallets")}
                   title={anyWalletConnected ? "A live Hyperliquid wallet is connected" : "No live wallet connected yet"}
                 >
-                  API Wallets
+                  API wallets
                   <WalletDot connected={anyWalletConnected} />
                 </Button>
               </div>
@@ -717,22 +728,28 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
           )}
 
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-muted">
-                Active &amp; saved bots ({visibleBots.length}
-                {networkFilter !== "all" ? ` of ${bots.length}` : ""})
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <h2 className="flex items-baseline gap-2 text-sm font-semibold text-fg">
+                Bots
+                <span className="font-mono text-xs font-normal tabular-nums text-faint">
+                  {filtered ? `${visibleBots.length} of ${bots.length}` : bots.length}
+                </span>
               </h2>
               {hasLiveWork && <span className="text-xs text-faint">Auto-refreshing every 15s</span>}
             </div>
 
             {bots.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-faint">
-                No trading bots yet. Pick a strategy above and click <strong>Create &amp; Start Bot</strong> to launch
-                your first Paper or Hyperliquid bot.
+              <div className="rounded-lg border border-dashed border-line px-4 py-8 text-center text-sm text-muted">
+                No trading bots yet. Pick a strategy above and click <strong className="font-medium text-fg">Create &amp; start</strong>{" "}
+                to launch your first paper or Hyperliquid bot.
               </div>
             ) : visibleBots.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-faint">
-                No {networkFilter} bots. Clear the filter to see all {bots.length}.
+              <div className="rounded-lg border border-line bg-panel px-6 py-10 text-center">
+                <p className="text-sm font-medium text-fg">No bots match these filters</p>
+                <p className="mt-1 text-sm text-muted">All {bots.length} bots are hidden by the network or coin filter.</p>
+                <Button size="sm" className="mt-4" onClick={clearFilters}>
+                  Clear filters
+                </Button>
               </div>
             ) : (
               <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">

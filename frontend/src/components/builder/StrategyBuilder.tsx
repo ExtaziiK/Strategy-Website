@@ -24,7 +24,9 @@ import { StrategyForm } from "./StrategyForm";
 
 type Slot = "A" | "B";
 const SLOTS: Slot[] = ["A", "B"];
-const SLOT_COLORS: Record<Slot, string> = { A: "#56e3cf", B: "#f59e0b" };
+/** Series A cobalt / series B amber: literal mirrors of `CHART.seriesA` / `CHART.seriesB`, because these
+ *  also colour canvas chart lines (which cannot read CSS variables). */
+const SLOT_COLORS: Record<Slot, string> = { A: "#3b82f6", B: "#f59e0b" };
 
 /** What the results pane is showing. Only `compare` involves Draft B at all. */
 export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "portfolio" | "news";
@@ -298,7 +300,7 @@ export function StrategyBuilder({
     >
       <div className="flex flex-wrap items-end gap-x-4 gap-y-3 lg:col-start-1 lg:row-start-1">
         <div className="min-w-[min(100%,18rem)] flex-1">
-          <h1 className="truncate text-2xl font-semibold tracking-tight">{mode === "edit" ? `Edit ${initialName}` : "New strategy"}</h1>
+          <h1 className="truncate text-2xl font-semibold text-fg">{mode === "edit" ? `Edit ${initialName}` : "New strategy"}</h1>
           <p className="mt-1 text-sm text-muted">
             {mode === "edit"
               ? "Try changes freely: nothing is saved until you press Save."
@@ -331,10 +333,10 @@ export function StrategyBuilder({
           aria-label="Strategy settings"
           className={cn("min-w-0 lg:sticky lg:top-[4.5rem] lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start", !panelOpen && "lg:hidden")}
         >
-          <div className="flex flex-col rounded-xl border border-line bg-panel lg:max-h-[calc(100dvh-6.5rem)]">
+          <div className="flex flex-col rounded-lg border border-line bg-panel lg:max-h-[calc(100dvh-6.5rem)]">
             {compare && (
               <div className="flex items-center gap-1.5 border-b border-line p-2">
-                <div role="tablist" aria-label="Strategy being edited" className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-lg bg-canvas p-1">
+                <div role="tablist" aria-label="Strategy being edited" className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-md border border-line bg-canvas p-0.5">
                   {SLOTS.map((s) => (
                     <button
                       key={s}
@@ -343,8 +345,8 @@ export function StrategyBuilder({
                       aria-selected={active === s}
                       onClick={() => setActive(s)}
                       className={cn(
-                        "flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
-                        active === s ? "bg-raised text-fg shadow-sm shadow-black/40" : "text-muted hover:text-fg",
+                        "flex min-w-0 cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                        active === s ? "bg-hover text-fg" : "text-muted hover:text-fg",
                       )}
                     >
                       <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: SLOT_COLORS[s] }} />
@@ -362,7 +364,7 @@ export function StrategyBuilder({
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
               <StrategyForm key={slot} draft={draft} onChange={updateDraft} errors={errors} />
             </div>
-            <div className="sticky bottom-0 z-10 rounded-b-xl border-t border-line bg-panel/95 p-3 backdrop-blur lg:static">
+            <div className="sticky bottom-0 z-10 rounded-b-lg border-t border-line bg-panel p-3 lg:static">
               {notice && (
                 <p role="alert" className="mb-2 flex items-start gap-1.5 text-xs text-down">
                   <Icon name="alert" size={14} className="mt-px shrink-0" />
@@ -466,10 +468,10 @@ function SingleResults({ run, stale, onRun, shortcut }: { run?: Run; stale: bool
 function EmptyResults({ compare = false, onRun, shortcut }: { compare?: boolean; onRun: () => void; shortcut: string }) {
   return (
     <Card className="flex flex-col items-center px-6 py-16 text-center sm:py-24">
-      <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-brand/10 text-brand-soft">
+      <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-line bg-raised text-brand-soft">
         <Icon name={compare ? "compare" : "chart"} size={22} />
       </div>
-      <h2 className="mt-4 text-base font-semibold">{compare ? "Compare two variants" : "See how this strategy would have done"}</h2>
+      <h2 className="mt-4 text-base font-semibold text-fg">{compare ? "Compare two variants" : "See how this strategy would have done"}</h2>
       <p className="mt-1.5 max-w-md text-sm text-muted">
         {compare
           ? "Edit A and B in the settings panel, then run both to compare them side by side."

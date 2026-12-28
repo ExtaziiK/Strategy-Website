@@ -2,6 +2,7 @@
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, Select, TextInput } from "@/components/ui/field";
+import { Icon } from "@/components/ui/icons";
 import { Badge } from "@/components/ui/misc";
 import { NumberInput } from "@/components/ui/number-input";
 import { Segmented, Switch } from "@/components/ui/segmented";
@@ -165,7 +166,11 @@ function Section({
 }) {
   return (
     <section className="border-t border-line pt-4 first:border-t-0 first:pt-0">
-      {group && <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-faint">{group}</p>}
+      {group && (
+        <p className="mb-3 flex items-center gap-2 text-xs font-medium text-muted after:h-px after:flex-1 after:bg-line after:content-['']">
+          {group}
+        </p>
+      )}
       <div className="mb-2.5 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-[13px] font-semibold text-fg">{title}</h3>
@@ -196,7 +201,7 @@ function RiskRow({
   children?: ReactNode;
 }) {
   return (
-    <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+    <div className="rounded-md border border-line bg-canvas/50 p-2.5">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <p className="text-xs font-medium text-fg">{label}</p>
@@ -272,7 +277,7 @@ export function StrategyForm({
                   onClick={() => setConfig({ coin: coin.symbol })}
                   title={`${coin.name} (${coin.pair} · ${coin.sourceLabel} · since ${coin.listingDate})`}
                   className={cn(
-                    "flex cursor-pointer flex-col items-start gap-0.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    "flex cursor-pointer flex-col items-start gap-0.5 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                     active
                       ? "border-brand/50 bg-brand/[0.1] text-brand-soft"
                       : "border-line bg-canvas/60 text-muted hover:border-line-strong hover:text-fg",
@@ -352,7 +357,7 @@ export function StrategyForm({
         hint="Model what a perpetual actually costs: book slippage on every fill and funding on every position"
       >
         <div className="space-y-2">
-          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Slippage (%)</p>
@@ -380,9 +385,9 @@ export function StrategyForm({
                   aria-pressed={c.slippage_pct === preset}
                   onClick={() => setConfig({ slippage_pct: preset })}
                   className={cn(
-                    "h-6 min-w-9 rounded-md border px-1.5 text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    "h-6 min-w-9 cursor-pointer rounded border px-1.5 font-mono text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                     c.slippage_pct === preset
-                      ? "border-brand bg-brand/25 font-semibold text-fg"
+                      ? "border-brand/50 bg-brand/15 font-semibold text-brand-soft"
                       : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
                   )}
                 >
@@ -393,7 +398,7 @@ export function StrategyForm({
             {errors.slippage_pct && <p className="mt-1.5 text-xs text-down">{errors.slippage_pct}</p>}
           </div>
 
-          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Funding rate</p>
@@ -479,7 +484,7 @@ export function StrategyForm({
               <>
                 <span className={cn("h-2 w-2 rounded-full", section.dot)} />
                 {section.title}
-                {rules.length > 0 && <span className="font-normal text-faint">{rules.length}</span>}
+                {rules.length > 0 && <span className="font-mono text-xs font-normal tabular-nums text-faint">{rules.length}</span>}
               </>
             }
             hint={section.hint(mode === "or" ? "any" : "all")}
@@ -517,7 +522,7 @@ export function StrategyForm({
                 <button
                   type="button"
                   onClick={() => addRule(section.key, section.first)}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-line py-2.5 text-xs text-faint transition-colors hover:border-line-strong hover:text-muted focus-visible:outline-2 focus-visible:outline-brand"
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-dashed border-line py-2.5 text-xs text-faint transition-colors hover:border-line-strong hover:text-muted focus-visible:outline-2 focus-visible:outline-brand"
                 >
                   + Add {section.key === "filters" || section.key === "short_filters" ? "a filter" : "a condition"}
                 </button>
@@ -528,9 +533,17 @@ export function StrategyForm({
         );
       })}
 
-      <Section title="Risk management" hint="Protective exits, applied on top of your exit conditions">
+      <Section
+        title={
+          <>
+            <Icon name="shield" size={13} className="text-muted" />
+            Risk management
+          </>
+        }
+        hint="Protective exits, applied on top of your exit conditions"
+      >
         <div className="space-y-2">
-          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Leverage (isolated)</p>
@@ -558,9 +571,9 @@ export function StrategyForm({
                   aria-pressed={c.leverage === preset}
                   onClick={() => setConfig({ leverage: preset })}
                   className={cn(
-                    "h-6 min-w-9 rounded-md border px-1.5 text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
+                    "h-6 min-w-9 cursor-pointer rounded border px-1.5 font-mono text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-brand",
                     c.leverage === preset
-                      ? "border-brand bg-brand/25 font-semibold text-fg"
+                      ? "border-brand/50 bg-brand/15 font-semibold text-brand-soft"
                       : "border-line bg-canvas/50 text-muted hover:border-line-strong hover:text-fg",
                   )}
                 >
@@ -807,7 +820,7 @@ export function StrategyForm({
             )}
           </RiskRow>
 
-          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Time stop (candles)</p>
@@ -829,7 +842,7 @@ export function StrategyForm({
             {errors.time_stop_candles && <p className="mt-1.5 text-xs text-down">{errors.time_stop_candles}</p>}
           </div>
 
-          <div className="rounded-lg border border-line bg-canvas/50 p-2.5">
+          <div className="rounded-md border border-line bg-canvas/50 p-2.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-fg">Re-entry cooldown</p>
@@ -852,7 +865,12 @@ export function StrategyForm({
       </Section>
 
       <Section
-        title="News reactor"
+        title={
+          <>
+            <Icon name="news" size={13} className="text-muted" />
+            News reactor
+          </>
+        }
         hint="Automatically react to breaking crypto & macro headlines in both backtests and live bots (zero lookahead)"
       >
         <div className="space-y-2">

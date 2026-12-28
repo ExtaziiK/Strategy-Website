@@ -129,7 +129,7 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
               {rows.map((row) => {
                 const best = winner(row, a, b);
                 return (
-                  <tr key={row.label} className="border-b border-line/60 last:border-0">
+                  <tr key={row.label} className="border-b border-line transition-colors last:border-0 hover:bg-raised/40">
                     <th scope="row" className="px-4 py-2 text-left text-xs font-medium text-muted">
                       {row.label}
                     </th>
@@ -140,7 +140,7 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
                         <td
                           key={slot.id}
                           className={cn(
-                            "px-4 py-2 text-right",
+                            "px-4 py-2 text-right font-mono text-[13px]",
                             best === slot.id ? "bg-up/[0.06] font-semibold text-fg" : "text-fg/80",
                           )}
                         >
@@ -173,7 +173,7 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-        <h3 className="text-sm font-semibold">Details</h3>
+        <h3 className="text-sm font-semibold text-fg">Details</h3>
         <Segmented
           label="Show details for"
           value={detail}

@@ -1717,7 +1717,7 @@ export default function BacktestChart({ data, config, focus, storageKey = "defau
   const selectedDrawing = useMemo(() => drawings.find((d) => d.id === selectedId) ?? null, [drawings, selectedId]);
 
   return (
-    <div ref={frameRef} className="chart-frame flex flex-col overflow-hidden rounded-xl border border-line bg-panel">
+    <div ref={frameRef} className="chart-frame flex flex-col overflow-hidden rounded-lg border border-line bg-panel">
       <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-2">
         {model.overlays.map((overlay) => (
           <ToggleChip

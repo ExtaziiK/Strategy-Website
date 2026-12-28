@@ -176,12 +176,12 @@ export function GoogleSignInButton({
           type="button"
           disabled
           title="Google Sign-In is not configured on this server"
-          className="inline-flex h-10 w-full cursor-not-allowed items-center justify-center gap-2.5 rounded-lg border border-line bg-raised/60 px-4 text-sm font-medium text-muted opacity-60"
+          className="inline-flex h-10 w-full cursor-not-allowed items-center justify-center gap-2.5 rounded-md border border-line bg-raised/60 px-4 text-sm font-medium text-muted opacity-60"
         >
           <GoogleMark />
           {label}
         </button>
-        <p className="text-center font-mono text-[10px] leading-4 text-faint">
+        <p className="text-center text-[11px] leading-4 text-faint">
           Set GOOGLE_CLIENT_ID in server env to activate Google Sign-In
         </p>
       </div>
