@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { preloadCharts } from "@/components/charts";
 import { PageHeaderSkeleton, ResultsSkeleton, StrategyNotFound } from "@/components/states";
+import { ExportStrategyMenu } from "@/components/strategy-io/ExportStrategyMenu";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, CoinBadge, Spinner } from "@/components/ui/misc";
@@ -99,6 +100,7 @@ function Header({ strategy, id, running, onRerun }: { strategy: Strategy | null;
         <ButtonLink href={routes.duplicate(id)} size="sm" variant="secondary" icon="copy">
           Duplicate
         </ButtonLink>
+        <ExportStrategyMenu getStrategy={() => ({ name: strategy.name, config })} />
         <ButtonLink href={routes.bots(id)} size="sm" variant="secondary" icon="bolt">
           Deploy bot
         </ButtonLink>

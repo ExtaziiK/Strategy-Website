@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Icon } from "@/components/ui/icons";
 import { Badge, Card } from "@/components/ui/misc";
 import { cn, formatPct } from "@/lib/format";
@@ -47,7 +47,8 @@ function tint(value: number, peak: number): string | undefined {
   return `color-mix(in oklab, var(--color-${value > 0 ? "up" : "down"}) ${mix}%, transparent)`;
 }
 
-export function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] }) {
+/** Memoised: re-renders only for a new result, not for builder keystrokes or chart focus. */
+export const MonthlyReturnsHeatmap = memo(function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] }) {
   const rows = useMemo(() => buildRows(returns), [returns]);
   const [open, setOpen] = useState(returns.length >= 2);
 
@@ -129,4 +130,4 @@ export function MonthlyReturnsHeatmap({ returns }: { returns: MonthlyReturn[] })
       )}
     </Card>
   );
-}
+});

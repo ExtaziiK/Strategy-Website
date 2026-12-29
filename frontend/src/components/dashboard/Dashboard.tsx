@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ImportStrategyModal } from "@/components/strategy-io/ImportStrategyModal";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
@@ -184,6 +185,7 @@ export default function Dashboard() {
   const [coinFilter, setCoinFilter] = useState<CoinFilter>("ALL");
   const [query, setQuery] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [importOpen, setImportOpen] = useState(false);
   const preferredView = useSyncExternalStore(subscribeView, readView, () => "table" as View);
   // Below `md` a table cannot show its numbers without scrolling, so phones always get cards.
   const wide = useMediaQuery("(min-width: 48rem)", true);
@@ -256,11 +258,17 @@ export default function Dashboard() {
     [coinCounts, coinFilter],
   );
 
-  const remove = async (id: string) => {
+  // Stable, so memoised rows and cards skip re-rendering while the search box is typed into.
+  const remove = useCallback(async (id: string) => {
     await api.deleteStrategy(id);
     forgetStrategy(id);
     setStrategies((items) => items?.filter((s) => s.id !== id) ?? null);
-  };
+  }, []);
+
+  const closeImport = useCallback(() => setImportOpen(false), []);
+  const onImported = useCallback((saved: Strategy) => {
+    setStrategies((items) => [saved, ...(items ?? []).filter((s) => s.id !== saved.id)]);
+  }, []);
 
   const clearFilters = () => {
     setQuery("");
@@ -302,7 +310,10 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" icon="upload" onClick={() => setImportOpen(true)} aria-haspopup="dialog">
+            Import JSON
+          </Button>
           <ButtonLink href="/bots" variant="secondary" icon="bot">
             Live bots
           </ButtonLink>
@@ -440,6 +451,8 @@ export default function Dashboard() {
             ))}
           </div>
         ))}
+
+      <ImportStrategyModal open={importOpen} onClose={closeImport} onSaved={onImported} />
     </div>
   );
 }

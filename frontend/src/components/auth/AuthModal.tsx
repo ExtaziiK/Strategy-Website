@@ -10,11 +10,12 @@
  * The dialog body mounts only while the modal is open, so EIP-6963 discovery re-runs on every open
  * and a wallet installed mid-session shows up without a reload.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Spinner } from "@/components/ui/misc";
 import { useAuth } from "@/lib/auth";
 import { cn, errorMessage } from "@/lib/format";
+import { useDialogFocus } from "@/lib/use-dialog-focus";
 import {
   METAMASK_INSTALL_URL,
   RABBY_INSTALL_URL,
@@ -107,20 +108,9 @@ function AuthDialog({ onClose }: { onClose: () => void }) {
   const card = useRef<HTMLDivElement | null>(null);
   const busy = pending !== null;
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    // Freeze the page behind the dialog so a long strategy list cannot scroll under it.
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    card.current?.focus();
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = previous;
-    };
-  }, [onClose]);
+  // Escape closes, Tab stays inside, the page behind stops scrolling, and focus returns to the
+  // control that opened the dialog.
+  useDialogFocus(card, onClose);
 
   const signIn = useCallback(
     async (wallet: DetectedWallet) => {

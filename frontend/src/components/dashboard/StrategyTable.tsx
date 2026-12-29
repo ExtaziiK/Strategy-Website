@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
+import { downloadStrategyJson } from "@/components/strategy-io/ExportStrategyMenu";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { CoinBadge, Skeleton } from "@/components/ui/misc";
 import { coinOf } from "@/lib/coins";
@@ -28,7 +29,8 @@ function rulesSummary(strategy: Strategy): { label: string; tone: string; text: 
   return [buy, { label: "Sell", tone: "text-sell", text: describeExits(config) || "End of period" }];
 }
 
-function StrategyRow({ strategy, onDelete }: { strategy: Strategy; onDelete: (id: string) => Promise<void> }) {
+/** Memoised: a search keystroke re-filters the list, but a row whose strategy is unchanged skips rendering. */
+const StrategyRow = memo(function StrategyRow({ strategy, onDelete }: { strategy: Strategy; onDelete: (id: string) => Promise<void> }) {
   const { id, name, config } = strategy;
   const r = strategy.last_result;
   const { confirming, setConfirming, deleting, error, remove } = useStrategyDelete(id, onDelete);
@@ -89,6 +91,14 @@ function StrategyRow({ strategy, onDelete }: { strategy: Strategy; onDelete: (id
               title="Deploy as a Hyperliquid bot"
             />
             <ButtonLink href={routes.duplicate(id)} size="xs" variant="ghost" icon="copy" aria-label={`Duplicate ${name}`} title="Duplicate" />
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="download"
+              aria-label={`Export ${name} as JSON`}
+              title="Export JSON"
+              onClick={() => downloadStrategyJson(name, config)}
+            />
             <Button size="xs" variant="danger-ghost" icon="trash" aria-label={`Delete ${name}`} title="Delete" onClick={() => setConfirming(true)} />
           </div>
         )}
@@ -100,12 +110,12 @@ function StrategyRow({ strategy, onDelete }: { strategy: Strategy; onDelete: (id
       </td>
     </tr>
   );
-}
+});
 
 function TableFrame({ children, busy }: { children: ReactNode; busy?: boolean }) {
   return (
     <div className="overflow-x-auto rounded-lg border border-line bg-panel" aria-busy={busy || undefined}>
-      <table className="w-full min-w-[680px] table-fixed border-collapse text-[13px]">
+      <table className="w-full min-w-[712px] table-fixed border-collapse text-[13px]">
         <thead>
           <tr className="text-left text-xs text-muted">
             <th scope="col" className="h-9 pl-4 pr-3 font-medium xl:w-[24%]">
@@ -129,7 +139,7 @@ function TableFrame({ children, busy }: { children: ReactNode; busy?: boolean })
             <th scope="col" className={cn(LAST_RUN_COL, "w-28 px-3 font-medium")}>
               Last run
             </th>
-            <th scope="col" className="w-54 px-3 text-right font-medium">
+            <th scope="col" className="w-62 px-3 text-right font-medium">
               <span className="sr-only">Actions</span>
             </th>
           </tr>

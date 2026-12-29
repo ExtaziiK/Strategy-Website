@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState, type Ref } from "react";
 import { BotLiveChart } from "@/components/charts";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
@@ -86,9 +86,14 @@ function SectionPill({
   count,
   liveDot = false,
   tone = "warn",
+  buttonRef,
+  controls,
 }: {
   open: boolean;
   onToggle: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
+  /** Id of the panel this pill opens, announced while it is open. */
+  controls?: string;
   icon: "chart" | "sparkle" | "panel";
   label: string;
   count?: number;
@@ -97,8 +102,10 @@ function SectionPill({
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       aria-expanded={open}
+      aria-controls={open ? controls : undefined}
       onClick={onToggle}
       className={cn(
         "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand motion-reduce:transition-none",
@@ -134,7 +141,8 @@ function SectionPill({
   );
 }
 
-export function BotCard({
+/** Memoised: the page re-renders every second for live prices; a card only follows when its own bot, monitor wave or coin price changes. */
+export const BotCard = memo(function BotCard({
   bot,
   token,
   refreshNonce,
@@ -175,6 +183,8 @@ export function BotCard({
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [orders, setOrders] = useState<BotOrder[]>([]);
   const [events, setEvents] = useState<BotEvent[]>([]);
+  const monitorPill = useRef<HTMLButtonElement | null>(null);
+  const monitorId = useId();
 
   const [now, setNow] = useState(() => Date.now());
 
@@ -864,6 +874,8 @@ export function BotCard({
         <SectionPill
           open={openSection === "monitor"}
           onToggle={() => toggleSection("monitor")}
+          buttonRef={monitorPill}
+          controls={monitorId}
           icon="panel"
           label="Monitor & logs"
           count={issueCount}
@@ -927,6 +939,11 @@ export function BotCard({
 
       {openSection === "monitor" && (
         <ExecutionMonitorDrawer
+          id={monitorId}
+          onClose={() => {
+            setOpenSection(null);
+            monitorPill.current?.focus();
+          }}
           coin={coin}
           monitor={monitor}
           orders={orders}
@@ -942,4 +959,4 @@ export function BotCard({
       )}
     </article>
   );
-}
+});

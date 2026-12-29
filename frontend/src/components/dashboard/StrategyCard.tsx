@@ -1,5 +1,7 @@
 "use client";
 import Link from "next/link";
+import { memo } from "react";
+import { downloadStrategyJson } from "@/components/strategy-io/ExportStrategyMenu";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Badge, CoinBadge } from "@/components/ui/misc";
 import { coinOf } from "@/lib/coins";
@@ -23,7 +25,8 @@ function RuleLine({ label, dot, text }: { label: string; dot: string; text: stri
   );
 }
 
-export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDelete: (id: string) => Promise<void> }) {
+/** Memoised: a search keystroke re-filters the grid, but a card whose strategy is unchanged skips rendering. */
+export const StrategyCard = memo(function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDelete: (id: string) => Promise<void> }) {
   const { id, name, config } = strategy;
   const r = strategy.last_result;
   const { confirming, setConfirming, deleting, error, remove } = useStrategyDelete(id, onDelete);
@@ -132,6 +135,14 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
             </ButtonLink>
             <div className="ml-auto flex items-center gap-0.5">
               <ButtonLink href={routes.duplicate(id)} size="sm" variant="ghost" icon="copy" aria-label={`Duplicate ${name}`} title="Duplicate" />
+              <Button
+                size="sm"
+                variant="ghost"
+                icon="download"
+                aria-label={`Export ${name} as JSON`}
+                title="Export JSON"
+                onClick={() => downloadStrategyJson(name, config)}
+              />
               <Button size="sm" variant="danger-ghost" icon="trash" aria-label={`Delete ${name}`} title="Delete" onClick={() => setConfirming(true)} />
             </div>
           </div>
@@ -144,4 +155,4 @@ export function StrategyCard({ strategy, onDelete }: { strategy: Strategy; onDel
       </footer>
     </article>
   );
-}
+});

@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState, type PointerEvent, type ReactNode } from "react";
+import { memo, useMemo, useState, type PointerEvent, type ReactNode } from "react";
 import {
   ChartTooltip,
   HistogramChart,
@@ -53,8 +53,10 @@ interface Props {
  * How the closed trades are distributed, how far each one ran for and against the position while
  * it was open, and when and on which side the P&L was made. Everything is derived from
  * `result.trades` in the browser, so the panel costs no extra request.
+ *
+ * Memoised: the charts here only depend on the trades; focusing a trade must not redraw them.
  */
-export function TradeDiagnostics({ trades, intraday, onSelectTrade }: Props) {
+export const TradeDiagnostics = memo(function TradeDiagnostics({ trades, intraday, onSelectTrade }: Props) {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<Tab>("distribution");
 
@@ -91,7 +93,7 @@ export function TradeDiagnostics({ trades, intraday, onSelectTrade }: Props) {
         ))}
     </Card>
   );
-}
+});
 
 const toneOf = (value: number): "up" | "down" | undefined => (value > 0 ? "up" : value < 0 ? "down" : undefined);
 

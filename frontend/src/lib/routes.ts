@@ -7,6 +7,8 @@ export const routes = {
   edit: (id: string) => `/strategy/edit?id=${q(id)}`,
   portfolio: (id: string) => `/strategy/edit?id=${q(id)}&workspace=portfolio`,
   duplicate: (id: string) => `/strategy/new?from=${q(id)}`,
+  /** A strategy handed over by the Import JSON dialog (see `stashImportHandoff`). */
+  imported: (handoffId: string) => `/strategy/new?import=${q(handoffId)}`,
   bots: (strategyId?: string) => (strategyId ? `/bots?strategy=${q(strategyId)}` : "/bots"),
   profile: "/profile",
 };

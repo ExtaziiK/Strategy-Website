@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
@@ -14,7 +14,8 @@ const NETWORK_OPTIONS = [
   { value: "mainnet" as const, label: "Mainnet" },
 ];
 
-export function WalletPanel({
+/** Memoised: the bots page re-renders every second for live prices; the wallet form does not depend on them. */
+export const WalletPanel = memo(function WalletPanel({
   token,
   wallets,
   canConfigureLive,
@@ -367,4 +368,4 @@ export function WalletPanel({
       </div>
     </Card>
   );
-}
+});

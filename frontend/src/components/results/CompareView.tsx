@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ReturnsChart } from "@/components/charts";
 import type { ReturnSeries } from "@/components/charts/EquityChart";
 import { Card, CardHeader, Spinner } from "@/components/ui/misc";
@@ -83,7 +83,8 @@ function toSeries(id: string, color: string, name: string | undefined, data?: Ba
   };
 }
 
-export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
+/** Memoised: typing in the settings form leaves both compared runs untouched. */
+export const CompareView = memo(function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
   const [detail, setDetail] = useState<"A" | "B">("A");
   const [a, b] = slots;
 
@@ -206,4 +207,4 @@ export function CompareView({ slots }: { slots: [CompareSlot, CompareSlot] }) {
       )}
     </div>
   );
-}
+});

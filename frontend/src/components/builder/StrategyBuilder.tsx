@@ -9,6 +9,7 @@ import { WalkForwardView } from "@/components/research/WalkForwardView";
 import { BacktestView } from "@/components/results/BacktestView";
 import { CompareView, type CompareSlot } from "@/components/results/CompareView";
 import { ResultsSkeleton } from "@/components/states";
+import { ExportStrategyMenu } from "@/components/strategy-io/ExportStrategyMenu";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
@@ -284,17 +285,24 @@ export function StrategyBuilder({
     [configA, drafts.B],
   );
   const running = SLOTS.some((s) => runs[s]?.status === "running");
-  const slots = SLOTS.map(
-    (s): CompareSlot => ({
-      id: s,
-      color: SLOT_COLORS[s],
-      status: runs[s]?.status,
-      error: runs[s]?.error,
-      name: runs[s]?.name ?? drafts[s].name,
-      data: runs[s]?.data,
-      config: runs[s]?.config,
-    }),
-  ) as [CompareSlot, CompareSlot];
+  // Rebuilt only when a run changes (or a never-run slot is renamed), so typing other settings in
+  // Compare mode leaves the memoised CompareView alone.
+  const nameA = drafts.A.name;
+  const nameB = drafts.B.name;
+  const slots = useMemo(() => {
+    const names: Record<Slot, string> = { A: nameA, B: nameB };
+    return SLOTS.map(
+      (s): CompareSlot => ({
+        id: s,
+        color: SLOT_COLORS[s],
+        status: runs[s]?.status,
+        error: runs[s]?.error,
+        name: runs[s]?.name ?? names[s],
+        data: runs[s]?.data,
+        config: runs[s]?.config,
+      }),
+    ) as [CompareSlot, CompareSlot];
+  }, [runs, nameA, nameB]);
   const saveLabel = `${mode === "edit" ? "Save changes" : "Save strategy"}${compare ? ` (${slot})` : ""}`;
   const shortcut = `${isMac ? "⌘" : "Ctrl"} ↵`;
 
@@ -318,6 +326,8 @@ export function StrategyBuilder({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {actions}
+          {/* Exports the draft being edited (A, or the active side in Compare), unsaved changes included. */}
+          <ExportStrategyMenu getStrategy={() => ({ name: draft.name, config: fromDraft(draft) })} />
           <Select size="sm" aria-label="Load a template" value="" onChange={(e) => applyTemplate(e.target.value)} className="w-auto">
             <option value="" disabled>
               Load template…

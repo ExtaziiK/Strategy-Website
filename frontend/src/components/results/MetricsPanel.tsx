@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Alert, Badge } from "@/components/ui/misc";
 import { cn, formatDateUTC, formatDuration, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import type { BacktestResult } from "@/lib/types";
@@ -48,7 +48,8 @@ function sideSplit(result: BacktestResult): string | null {
   return `${result.long_trades ?? Math.max(0, result.total_trades - shorts)} long · ${shorts} short`;
 }
 
-export function MetricsPanel({ result, initialBalance }: { result: BacktestResult; initialBalance: number }) {
+/** Memoised: pure in its props, which only change when a new backtest lands. */
+export const MetricsPanel = memo(function MetricsPanel({ result, initialBalance }: { result: BacktestResult; initialBalance: number }) {
   const profit = result.final_balance - initialBalance;
   const edge = result.roi_pct - result.buy_hold_roi_pct;
   const split = sideSplit(result);
@@ -239,4 +240,4 @@ export function MetricsPanel({ result, initialBalance }: { result: BacktestResul
       )}
     </div>
   );
-}
+});

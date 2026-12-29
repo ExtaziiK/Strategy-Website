@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { BacktestChart, type FocusRequest } from "@/components/charts";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
@@ -105,9 +105,15 @@ function usesV7Settings(config: StrategyConfig): boolean {
   );
 }
 
-export function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
+/**
+ * One backtest's full results. Memoised: in the builder it sits beside the settings form, and every
+ * keystroke there re-renders the page while these props (the last run's response) stay the same.
+ */
+export const BacktestView = memo(function BacktestView({ data, config, name, storageKey, tradesOpen = true, showMetrics = true }: Props) {
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [open, setOpen] = useState(tradesOpen);
+  // Stable, so focusing a trade re-renders the chart but not the memoised table and diagnostics.
+  const focusTrade = useCallback((trade: number) => setFocus({ trade, nonce: Date.now() }), []);
   const intraday = isIntraday(config.timeframe);
   const trades = data.result.trades;
   const engine = data.engine_version ?? 1;
@@ -148,7 +154,7 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
       {(data.news_events?.length ?? 0) > 0 && <NewsEventsPanel events={data.news_events ?? []} />}
 
       {trades.length >= 2 && (
-        <TradeDiagnostics trades={trades} intraday={intraday} onSelectTrade={(trade) => setFocus({ trade, nonce: Date.now() })} />
+        <TradeDiagnostics trades={trades} intraday={intraday} onSelectTrade={focusTrade} />
       )}
 
       <Card>
@@ -176,14 +182,15 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
               variant="ghost"
               icon="download"
               className="ml-auto"
+              title={`Download all ${trades.length} trades as CSV (table filters don't apply)`}
               onClick={() => downloadTradesCsv(trades, `${name.trim().replace(/[^\w-]+/g, "-").toLowerCase() || "backtest"}-trades.csv`)}
             >
-              CSV
+              All trades CSV
             </Button>
           )}
         </div>
-        {open && <TradeTable trades={trades} intraday={intraday} onSelect={(trade) => setFocus({ trade, nonce: Date.now() })} />}
+        {open && <TradeTable trades={trades} intraday={intraday} onSelect={focusTrade} />}
       </Card>
     </div>
   );
-}
+});

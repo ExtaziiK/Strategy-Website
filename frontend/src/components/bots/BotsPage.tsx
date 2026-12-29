@@ -152,6 +152,17 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const handleMonitor = useCallback((botId: string, monitor: BotMonitorResponse | null) => {
     setMonitors((prev) => (prev[botId] === monitor ? prev : { ...prev, [botId]: monitor }));
   }, []);
+  // Stable handlers, so the memoised cards and panels skip the once-a-second live-price re-render.
+  const handleBotChanged = useCallback((updated: BotRecord) => {
+    setBots((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  }, []);
+  const handleBotDeleted = useCallback((id: string) => {
+    setBots((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+  const handleBotCreated = useCallback((created: BotRecord) => {
+    setBots((prev) => [created, ...prev]);
+    setOpenPanel(null);
+  }, []);
 
   const applySnapshot = useCallback(
     (snap: { probe: BotStatusProbe; stratList: Strategy[] | null; bots: BotRecord[]; wallets: WalletsResponse | null }) => {
@@ -709,7 +720,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
               token={token || null}
               wallets={wallets}
               canConfigureLive={canUseLive}
-              onUpdated={(w) => setWallets(w)}
+              onUpdated={setWallets}
             />
           )}
 
@@ -720,10 +731,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
               initialStrategyId={initialStrategyId}
               wallets={wallets}
               canUseLive={canUseLive}
-              onCreated={(created) => {
-                setBots((prev) => [created, ...prev]);
-                setOpenPanel(null);
-              }}
+              onCreated={handleBotCreated}
             />
           )}
 
@@ -762,10 +770,8 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                     livePrice={liveMids[coinOf(bot.config)] ?? null}
                     mainnetReady={mainnetReady}
                     testnetReady={testnetReady}
-                    onChanged={(updated) =>
-                      setBots((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
-                    }
-                    onDeleted={(id) => setBots((prev) => prev.filter((item) => item.id !== id))}
+                    onChanged={handleBotChanged}
+                    onDeleted={handleBotDeleted}
                     onMonitor={handleMonitor}
                   />
                 ))}

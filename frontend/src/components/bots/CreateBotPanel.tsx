@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, Select, TextInput } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icons";
@@ -143,7 +143,8 @@ function StrategyCard({
   );
 }
 
-export function CreateBotPanel({
+/** Memoised: the bots page re-renders every second for live prices; the deploy form does not depend on them. */
+export const CreateBotPanel = memo(function CreateBotPanel({
   token,
   strategies,
   initialStrategyId,
@@ -748,4 +749,4 @@ export function CreateBotPanel({
       </div>
     </Card>
   );
-}
+});

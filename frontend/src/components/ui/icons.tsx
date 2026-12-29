@@ -15,6 +15,7 @@ const PATHS = {
   maximize: "M8 3H3v5M21 8V3h-5M3 16v5h5M16 21h5v-5",
   minimize: "M3 8h5V3M16 3v5h5M21 16h-5v5M8 21v-5H3",
   download: "M12 3v12M7 10l5 5 5-5M5 21h14",
+  upload: "M12 16V4M7 9l5-5 5 5M5 21h14",
   alert: "M12 3.5L22 20H2zM12 10v4.5M12 17.5v.01",
   refresh: "M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7",
   panel: "M3 4h18v16H3zM15 4v16",

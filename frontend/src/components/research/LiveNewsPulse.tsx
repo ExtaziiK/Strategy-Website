@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, Card, Spinner } from "@/components/ui/misc";
@@ -63,7 +63,8 @@ function impactTone(impact: NewsEventRecord["impact"]): "down" | "warn" | "neutr
   return "neutral";
 }
 
-export function LiveNewsPulse({
+/** Memoised: it loads and refreshes its own headlines, so parent re-renders (live prices, builder keystrokes) never need to reach it. */
+export const LiveNewsPulse = memo(function LiveNewsPulse({
   initialCoin = "ALL",
   compact = false,
 }: {
@@ -295,4 +296,4 @@ export function LiveNewsPulse({
       )}
     </div>
   );
-}
+});

@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { EquityChart, UnderwaterChart } from "@/components/charts";
 import { Badge, Card, CardHeader } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
@@ -28,8 +28,10 @@ interface Props {
 /**
  * The equity curve, or the same run seen underwater: how far below its last high the account sat
  * at every candle, how long each slide lasted, and how long it took to climb back.
+ *
+ * Memoised: re-renders only for a new result, not for builder keystrokes or chart focus.
  */
-export function EquityCard({ data, initialBalance, intraday }: Props) {
+export const EquityCard = memo(function EquityCard({ data, initialBalance, intraday }: Props) {
   const [view, setView] = useState<View>("equity");
   const times = data.candles.time;
   const summary = useMemo(() => underwaterSummary(times, data.equity, initialBalance), [times, data.equity, initialBalance]);
@@ -59,7 +61,7 @@ export function EquityCard({ data, initialBalance, intraday }: Props) {
       )}
     </Card>
   );
-}
+});
 
 function UnderwaterStats({ summary, times }: { summary: UnderwaterSummary; times: number[] }) {
   const { deepest, longest } = summary;

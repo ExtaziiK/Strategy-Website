@@ -95,6 +95,7 @@ function AlertCard({ alert }: { alert: MonitorAlert }) {
 }
 
 export function ExecutionMonitorDrawer({
+  id,
   coin = "BTC",
   monitor,
   orders,
@@ -103,7 +104,12 @@ export function ExecutionMonitorDrawer({
   tab,
   onTabChange,
   onRefresh,
+  onClose,
 }: {
+  /** Lets the toggle that opens the drawer point at it with `aria-controls`. */
+  id?: string;
+  /** Escape inside the drawer collapses it; the caller returns focus to the toggle. */
+  onClose?: () => void;
   coin?: CoinSymbol;
   monitor: BotMonitorResponse | null;
   orders: BotOrder[];
@@ -130,7 +136,19 @@ export function ExecutionMonitorDrawer({
   const missedTrades = parity?.missed_trades ?? [];
 
   return (
-    <div className="mt-4 border-t border-line pt-3">
+    <div
+      id={id}
+      role="region"
+      aria-label="Execution monitor"
+      className="mt-4 border-t border-line pt-3"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && onClose) {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+    >
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
         <Segmented
           label="Execution monitor view"
