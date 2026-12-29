@@ -5,15 +5,18 @@ import {
   LineSeries,
   LineStyle,
   createChart,
+  createSeriesMarkers,
   type IChartApi,
   type ISeriesApi,
   type LineData,
   type MouseEventParams,
+  type SeriesMarker,
   type SeriesType,
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import { ToggleChip } from "@/components/ui/segmented";
+import type { DrawdownPeriod } from "@/lib/drawdown";
 import { formatDateUTC, formatPct, formatUsd } from "@/lib/format";
 import { drawdownPct } from "./data";
 import { CHART, MEDIUM, THIN, baseOptions } from "./theme";
@@ -186,6 +189,127 @@ export default function EquityChart({ times, equity, closes, initialBalance, int
             Buy &amp; hold
           </ToggleChip>
         </span>
+      </div>
+      <div ref={hostRef} className="h-[280px] sm:h-[340px]" />
+    </div>
+  );
+}
+
+// ── Underwater: drawdown from the running peak, full height ────────────────────
+
+interface UnderwaterProps {
+  times: number[];
+  /** Drawdown at each candle in % (<= 0), aligned with `times`. */
+  drawdown: number[];
+  /** Deepest periods, deepest first: their troughs are numbered on the chart to match the table. */
+  worst: DrawdownPeriod[];
+  intraday: boolean;
+}
+
+/** How many of the worst drawdowns get a numbered trough marker. */
+const UNDERWATER_MARKERS = 3;
+/** Troughs closer than this share of the window would print their labels over each other. */
+const MARKER_MIN_GAP = 0.03;
+
+/** The deepest troughs worth numbering, keeping each one's rank in `worst` (its table row). */
+function troughMarkers(worst: DrawdownPeriod[], n: number): { trough: number; rank: number }[] {
+  const kept: { trough: number; rank: number }[] = [];
+  worst.slice(0, UNDERWATER_MARKERS).forEach((period, rank) => {
+    if (kept.every((k) => Math.abs(k.trough - period.trough) > n * MARKER_MIN_GAP)) kept.push({ trough: period.trough, rank });
+  });
+  return kept;
+}
+
+export function UnderwaterChart({ times, drawdown, worst, intraday }: UnderwaterProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const legendRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const legend = legendRef.current;
+    if (!host || !legend || !times.length) return;
+    const chart = makeChart(host, intraday);
+    const n = times.length;
+
+    const series = chart.addSeries(BaselineSeries, {
+      baseValue: { type: "price", price: 0 },
+      topLineColor: "rgba(0,0,0,0)",
+      topFillColor1: "rgba(0,0,0,0)",
+      topFillColor2: "rgba(0,0,0,0)",
+      bottomLineColor: CHART.down,
+      bottomFillColor1: "rgba(239,68,68,0.04)",
+      bottomFillColor2: "rgba(239,68,68,0.28)",
+      lineWidth: MEDIUM,
+      priceFormat: pctFormat,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    series.setData(points(times, drawdown));
+    series.createPriceLine({ price: 0, color: CHART.level, lineWidth: THIN, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: "" });
+    const deepest = worst[0];
+    if (deepest) {
+      series.createPriceLine({
+        price: deepest.depth,
+        color: CHART.text,
+        lineWidth: THIN,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: "Max",
+      });
+    }
+    // The markers plugin binary-searches by time, so the ranked troughs go back into time order.
+    const markers: SeriesMarker<Time>[] = troughMarkers(worst, n)
+      .map(({ trough, rank }) => ({
+        time: times[trough] as UTCTimestamp,
+        position: "belowBar" as const,
+        shape: "arrowUp" as const,
+        color: CHART.text,
+        text: `#${rank + 1}`,
+      }))
+      .sort((a, b) => (a.time as number) - (b.time as number));
+    const markerApi = createSeriesMarkers(series, markers);
+
+    const set = legendFields(legend);
+    const paint = (i: number) => {
+      set("date", formatDateUTC(times[i] * 1000, intraday));
+      set("dd", formatPct(drawdown[i], { signed: false }));
+    };
+    let painted = -1;
+    const onMove = (param: MouseEventParams<Time>) => {
+      const i = param.logical == null ? n - 1 : Math.min(n - 1, Math.max(0, Math.round(param.logical)));
+      if (i !== painted) {
+        painted = i;
+        paint(i);
+      }
+    };
+    chart.subscribeCrosshairMove(onMove);
+    paint(n - 1);
+    chart.timeScale().fitContent();
+
+    return () => {
+      chart.unsubscribeCrosshairMove(onMove);
+      markerApi.detach();
+      chart.remove();
+    };
+  }, [times, drawdown, worst, intraday]);
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 pb-1 pt-3 text-xs tabular-nums" ref={legendRef}>
+        <span data-k="date" className="text-faint" />
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span className="h-2 w-3 rounded-sm bg-down/40" />
+          Drawdown <span data-k="dd" className="font-medium text-fg" />
+        </span>
+        {worst[0] && (
+          <span className="inline-flex items-center gap-1.5 text-muted">
+            <svg width="14" height="6" aria-hidden="true" className="shrink-0">
+              <line x1="1" x2="13" y1="3" y2="3" stroke={CHART.text} strokeWidth={1.5} strokeDasharray="3 2.5" />
+            </svg>
+            Max <span className="font-medium text-fg">{formatPct(worst[0].depth, { signed: false })}</span>
+          </span>
+        )}
+        {worst.length > 0 && <span className="text-faint">Numbered arrows mark the deepest troughs</span>}
       </div>
       <div ref={hostRef} className="h-[280px] sm:h-[340px]" />
     </div>

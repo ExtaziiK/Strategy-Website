@@ -41,13 +41,5 @@ export function tradeSpans(times: number[], trades: TradeRecord[]): TradeSpans {
   return { entry, exit, win, short, partial };
 }
 
-/** Drawdown from the running peak, in % (<= 0). */
-export function drawdownPct(equity: number[], initial: number): number[] {
-  const out = new Array<number>(equity.length);
-  let peak = initial;
-  for (let i = 0; i < equity.length; i++) {
-    if (equity[i] > peak) peak = equity[i];
-    out[i] = peak > 0 ? (equity[i] / peak - 1) * 100 : 0;
-  }
-  return out;
-}
+/** Drawdown from the running peak, in % (<= 0); lives in `lib/drawdown` with the rest of the underwater maths. */
+export { drawdownPct } from "@/lib/drawdown";

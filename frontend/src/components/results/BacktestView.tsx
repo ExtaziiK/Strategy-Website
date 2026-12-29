@@ -1,15 +1,17 @@
 "use client";
 import { useState } from "react";
-import { BacktestChart, EquityChart, type FocusRequest } from "@/components/charts";
+import { BacktestChart, type FocusRequest } from "@/components/charts";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
-import { Alert, Card, CardHeader } from "@/components/ui/misc";
+import { Alert, Card } from "@/components/ui/misc";
 import { cn, isIntraday } from "@/lib/format";
 import { activeRules } from "@/lib/rules";
 import type { BacktestResponse, StrategyConfig } from "@/lib/types";
+import { EquityCard } from "./EquityCard";
 import { MetricsPanel } from "./MetricsPanel";
 import { MonthlyReturnsHeatmap } from "./MonthlyReturnsHeatmap";
 import { NewsEventsPanel } from "./NewsEventsPanel";
+import { TradeDiagnostics } from "./TradeDiagnostics";
 import { TradeTable, downloadTradesCsv } from "./TradeTable";
 
 interface Props {
@@ -137,22 +139,17 @@ export function BacktestView({ data, config, name, storageKey, tradesOpen = true
 
       <BacktestChart data={data} config={config} focus={focus} storageKey={storageKey ?? name} />
 
-      <Card>
-        <CardHeader title="Equity" meta="Mark-to-market value at each candle close" />
-        <EquityChart
-          times={data.candles.time}
-          equity={data.equity}
-          closes={data.candles.close}
-          initialBalance={config.initial_balance}
-          intraday={intraday}
-        />
-      </Card>
+      <EquityCard data={data} initialBalance={config.initial_balance} intraday={intraday} />
 
       {(data.result.monthly_returns?.length ?? 0) >= 2 && (
         <MonthlyReturnsHeatmap returns={data.result.monthly_returns ?? []} />
       )}
 
       {(data.news_events?.length ?? 0) > 0 && <NewsEventsPanel events={data.news_events ?? []} />}
+
+      {trades.length >= 2 && (
+        <TradeDiagnostics trades={trades} intraday={intraday} onSelectTrade={(trade) => setFocus({ trade, nonce: Date.now() })} />
+      )}
 
       <Card>
         <div className={cn("flex min-h-11 items-center gap-3 px-4 py-2", open && trades.length > 0 && "border-b border-line")}>

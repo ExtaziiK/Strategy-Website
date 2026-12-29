@@ -289,3 +289,83 @@ export function formatScore(value: number | null | undefined, metric: ObjectiveM
   if (PERCENT_METRICS.has(metric)) return `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(2)}%`;
   return value.toFixed(2);
 }
+
+// ── Monte Carlo stress test ──────────────────────────────────────────────────
+
+/**
+ * How the backtest's realised trades are re-sequenced:
+ * - `shuffle`: a random permutation of the same trades. Every path ends at the real final balance,
+ *   so only the *path* (drawdown) varies.
+ * - `bootstrap`: sampling with replacement, so the final balance varies too.
+ */
+export type MonteCarloMethod = "shuffle" | "bootstrap";
+
+/** Server-side bounds of `MonteCarloRequest`, enforced in the UI so a doomed request is never sent. */
+export const MC_MIN_SIMULATIONS = 50;
+export const MC_MAX_SIMULATIONS = 2000;
+export const MC_MIN_RUIN_PCT = 5;
+export const MC_MAX_RUIN_PCT = 99;
+export const MC_MAX_SEED = 2_147_483_647;
+
+export interface MonteCarloRequest {
+  config: StrategyConfig;
+  /** 50–2000. */
+  simulations: number;
+  method: MonteCarloMethod;
+  /** A path counts towards the risk of ruin once its peak-to-trough drawdown reaches this. 5–99. */
+  ruin_drawdown_pct: number;
+  /** 0–2147483647. The same seed always draws the same paths. */
+  seed: number;
+}
+
+/** The distribution of account equity after `trade_index` trades (0 = the initial balance). */
+export interface MonteCarloPercentileBand {
+  trade_index: number;
+  p5: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p95: number;
+  /** The real, chronological backtest's equity at this trade index. */
+  actual: number;
+}
+
+export interface HistogramBin {
+  bin_min: number;
+  bin_max: number;
+  count: number;
+}
+
+export interface MonteCarloSummary {
+  simulations: number;
+  trade_count: number;
+  method: MonteCarloMethod;
+  initial_balance: number;
+  actual_final_balance: number;
+  actual_roi_pct: number;
+  /**
+   * Measured on the closed-trade equity path, like the simulated drawdowns, so it is <= the
+   * backtest's own candle-level `max_drawdown` (which also counts open-trade dips).
+   */
+  actual_max_drawdown_pct: number;
+  median_final_balance: number;
+  p5_final_balance: number;
+  p95_final_balance: number;
+  median_roi_pct: number;
+  p5_roi_pct: number;
+  p95_roi_pct: number;
+  median_max_drawdown_pct: number;
+  p95_max_drawdown_pct: number;
+  worst_max_drawdown_pct: number;
+  /** % of paths that end above `initial_balance`. */
+  prob_profit_pct: number;
+  /** % of paths whose max drawdown reaches `ruin_drawdown_pct`. */
+  prob_ruin_pct: number;
+  ruin_drawdown_pct: number;
+  /** Every trade index up to 250 trades, evenly thinned beyond that (always keeps 0 and N). */
+  bands: MonteCarloPercentileBand[];
+  /** Up to 15 simulated equity paths, on the same x-axis as `bands`. */
+  sample_paths: number[][];
+  final_roi_histogram: HistogramBin[];
+  elapsed_ms: number;
+}

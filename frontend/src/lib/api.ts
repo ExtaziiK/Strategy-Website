@@ -22,6 +22,8 @@ import type {
   WalletNonceResponse,
 } from "./auth-types";
 import type {
+  MonteCarloRequest,
+  MonteCarloSummary,
   OptimizeRequest,
   OptimizeResponse,
   PortfolioRequest,
@@ -168,6 +170,9 @@ export const api = {
   /** One backtest per coin, run in parallel on the server, combined into one portfolio curve. */
   portfolio: (payload: PortfolioRequest, signal?: AbortSignal) =>
     request<PortfolioResponse>("/backtest/portfolio", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
+  /** One backtest, then up to 2,000 re-sequencings of its trades in a single vectorised pass. */
+  monteCarlo: (payload: MonteCarloRequest, signal?: AbortSignal) =>
+    request<MonteCarloSummary>("/backtest/monte-carlo", { method: "POST", body: payload, signal, timeoutMs: 180_000 }),
   /** Live 24h crypto news sentiment pulse and scored breaking headlines. */
   getLiveNews: (coin?: string | null, limit = 25, signal?: AbortSignal) => {
     const params = new URLSearchParams();

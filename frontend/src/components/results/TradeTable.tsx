@@ -20,7 +20,8 @@ interface Row extends TradeRecord {
   duration: number;
 }
 
-const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" | "up" | "down" }> = {
+/** Exit reason labels, shared with the trade diagnostics tooltips. */
+export const REASONS: Record<string, { label: string; tone: "neutral" | "sell" | "warn" | "up" | "down" }> = {
   sell_rule: { label: "Exit rule", tone: "neutral" },
   cover_rule: { label: "Cover rule", tone: "neutral" },
   trailing_stop: { label: "Trailing stop", tone: "sell" },

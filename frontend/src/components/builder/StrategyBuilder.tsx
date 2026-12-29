@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { preloadCharts } from "@/components/charts";
 import { LiveNewsPulse } from "@/components/research/LiveNewsPulse";
+import { MonteCarloView } from "@/components/research/MonteCarloView";
 import { OptimizeView } from "@/components/research/OptimizeView";
 import { PortfolioView } from "@/components/research/PortfolioView";
 import { WalkForwardView } from "@/components/research/WalkForwardView";
@@ -29,10 +30,17 @@ const SLOTS: Slot[] = ["A", "B"];
 const SLOT_COLORS: Record<Slot, string> = { A: "#3b82f6", B: "#f59e0b" };
 
 /** What the results pane is showing. Only `compare` involves Draft B at all. */
-export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "portfolio" | "news";
+export type Workspace = "single" | "compare" | "optimize" | "walk_forward" | "monte_carlo" | "portfolio" | "news";
 
 export function parseWorkspace(raw: string | null | undefined): Workspace {
-  if (raw === "compare" || raw === "optimize" || raw === "walk_forward" || raw === "portfolio" || raw === "news") {
+  if (
+    raw === "compare" ||
+    raw === "optimize" ||
+    raw === "walk_forward" ||
+    raw === "monte_carlo" ||
+    raw === "portfolio" ||
+    raw === "news"
+  ) {
     return raw;
   }
   return "single";
@@ -43,6 +51,7 @@ const WORKSPACES: { value: Workspace; label: ReactNode }[] = [
   { value: "compare", label: <><Icon name="compare" size={13} />Compare</> },
   { value: "optimize", label: <><Icon name="sparkle" size={13} />Optimize</> },
   { value: "walk_forward", label: <><Icon name="shield" size={13} />Walk-Forward</> },
+  { value: "monte_carlo", label: <><Icon name="dice" size={13} />Monte Carlo</> },
   { value: "portfolio", label: <><Icon name="layers" size={13} />Multi-Coin</> },
   { value: "news", label: <><Icon name="news" size={13} />News</> },
 ];
@@ -401,6 +410,8 @@ export function StrategyBuilder({
             />
           ) : workspace === "walk_forward" ? (
             <WalkForwardView config={configA} name={drafts.A.name.trim() || "Strategy A"} />
+          ) : workspace === "monte_carlo" ? (
+            <MonteCarloView config={configA} name={drafts.A.name.trim() || "Strategy A"} />
           ) : workspace === "portfolio" ? (
             <PortfolioView
               config={configA}

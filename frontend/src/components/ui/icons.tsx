@@ -44,6 +44,8 @@ const PATHS = {
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4.2-4.2",
   rows: "M3 5h18v14H3zM3 10h18M3 14.5h18",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  // A die showing three: random re-sequencing (Monte Carlo).
+  dice: "M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM7.25 8a.75.75 0 1 0 1.5 0a.75.75 0 1 0-1.5 0M11.25 12a.75.75 0 1 0 1.5 0a.75.75 0 1 0-1.5 0M15.25 16a.75.75 0 1 0 1.5 0a.75.75 0 1 0-1.5 0",
 } as const;
 
 export type IconName = keyof typeof PATHS;
