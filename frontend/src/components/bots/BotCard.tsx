@@ -7,6 +7,7 @@ import { Alert, Badge, CoinBadge, Spinner } from "@/components/ui/misc";
 import { botApi } from "@/lib/api";
 import { candlesLeft, sizingBadge, sizingDetail } from "@/lib/bot-engine";
 import type {
+  AccountSnapshot,
   BotEvent,
   BotMode,
   BotMonitorResponse,
@@ -150,6 +151,7 @@ export const BotCard = memo(function BotCard({
   livePrice,
   mainnetReady,
   testnetReady,
+  venueAccount = null,
   onChanged,
   onDeleted,
   onMonitor,
@@ -162,6 +164,8 @@ export const BotCard = memo(function BotCard({
   livePrice?: number | null;
   mainnetReady: boolean;
   testnetReady: boolean;
+  /** Live Hyperliquid account on this bot's network (shared by every bot there); null for paper. */
+  venueAccount?: AccountSnapshot | null;
   onChanged: (updated: BotRecord) => void;
   onDeleted: (id: string) => void;
   onMonitor?: (botId: string, monitor: BotMonitorResponse | null) => void;
@@ -360,6 +364,18 @@ export const BotCard = memo(function BotCard({
   const side = progress?.position_side ?? bot.position_side;
   const liveLiq = protection?.liquidation_price ?? bot.liquidation_price;
   const rules = progress?.rules ?? [];
+
+  const venue = bot.mode === "paper" ? null : venueAccount;
+  // A flat bot's next entry commits up to its capital as margin, and the runner clamps live margin
+  // to the withdrawable balance rather than let Hyperliquid reject the order.
+  const marginShort = Boolean(venue && !side && venue.withdrawable_usd < bot.capital_usd);
+  const venueTitle = venue
+    ? `Hyperliquid ${bot.mode} equity: ${formatUsd(venue.account_value_usd)} · ` +
+      `Withdrawable: ${formatUsd(venue.withdrawable_usd)}` +
+      (marginShort
+        ? ` — below this bot's ${formatUsd(bot.capital_usd, 0)} capital, so live orders may clamp to the available margin`
+        : "")
+    : undefined;
 
   const targetMode: BotMode = bot.mode === "mainnet" ? "testnet" : "mainnet";
   const switchReady = targetMode === "mainnet" ? mainnetReady : testnetReady;
@@ -566,6 +582,13 @@ export const BotCard = memo(function BotCard({
         <KpiCell label={bot.mode === "paper" ? "Paper equity / cash" : "Equity / capital"}>
           {formatUsd(equity)}
           <span className="text-muted"> / {formatUsd(bot.capital_usd, 0)}</span>
+          {venue && (
+            <span title={venueTitle} className="mt-0.5 block text-[11px] font-normal leading-4 text-muted">
+              <span className="font-sans text-faint">HL wallet</span> {formatUsd(venue.account_value_usd)}
+              {/* Own line: it wraps in a narrow cell anyway, and a dangling separator reads worse. */}
+              {marginShort && <span className="block text-warn">{formatUsd(venue.withdrawable_usd)} free</span>}
+            </span>
+          )}
         </KpiCell>
 
         <KpiCell label="Win rate · heartbeat">

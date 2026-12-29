@@ -7,7 +7,14 @@ import { Alert, Card, Spinner } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
 import { ApiError, api, botApi } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import type { BotMonitorResponse, BotRecord, BotStatusProbe, WalletsResponse } from "@/lib/bot-types";
+import type {
+  AccountSnapshot,
+  BotMonitorResponse,
+  BotRecord,
+  BotStatusProbe,
+  HyperliquidNetwork,
+  WalletsResponse,
+} from "@/lib/bot-types";
 import { COINS, coinOf, type CoinSymbol } from "@/lib/coins";
 import { cn, errorMessage, formatPct, formatPrice, formatSignedUsd, formatUsd } from "@/lib/format";
 import { useLiveMids } from "@/lib/hyperliquid-ws";
@@ -25,6 +32,10 @@ const REFRESH_MS = 15_000;
 type NetworkFilter = "all" | "mainnet" | "testnet" | "paper";
 type CoinFilter = "ALL" | CoinSymbol;
 type PanelKey = "deploy" | "wallets" | "news";
+type VenueAccounts = Partial<Record<HyperliquidNetwork, AccountSnapshot>>;
+
+const LIVE_NETWORKS: readonly HyperliquidNetwork[] = ["mainnet", "testnet"];
+const VENUE_LABEL: Record<HyperliquidNetwork, string> = { mainnet: "HL Mainnet", testnet: "Testnet" };
 
 const NETWORK_OPTIONS: { value: NetworkFilter; label: string }[] = [
   { value: "all", label: "All" },
@@ -133,6 +144,8 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const [rememberDevice, setRememberDevice] = useState(true);
   const [status, setStatus] = useState<BotStatusProbe | null>(null);
   const [wallets, setWallets] = useState<WalletsResponse | null>(null);
+  // Live Hyperliquid account per connected network, re-read on every poll wave.
+  const [venueAccounts, setVenueAccounts] = useState<VenueAccounts>({});
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [strategies, setStrategies] = useState<Strategy[]>(() => cachedStrategies() ?? []);
   const [loading, setLoading] = useState(true);
@@ -260,6 +273,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
     setBots([]);
     setWallets(null);
     setMonitors({});
+    setVenueAccounts({});
   };
 
   const handleKillAll = async () => {
@@ -287,6 +301,49 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
   const serverUnconfigured = Boolean(status && !status.auth_configured && !status.insecure_local_allowed);
   // Single shared Hyperliquid WebSocket feeding real-time marks for all 6 coins into every card.
   const { mids: liveMids, status: wsStatus } = useLiveMids(unlocked, 1_000);
+
+  // The wallet endpoints refuse a caller without a verified secret/admin session (503), so only an
+  // operator who can trade live polls them.
+  const venueEnabled = unlocked && canUseLive;
+  const mainnetConfigured = Boolean(wallets?.mainnet.configured);
+  const testnetConfigured = Boolean(wallets?.testnet.configured);
+
+  // Initial load, then once per poll wave (`refreshNonce`): one read-only snapshot per connected
+  // wallet. A failed read keeps the last good figure, so a transient Hyperliquid error neither
+  // breaks the page nor blanks the balance.
+  useEffect(() => {
+    if (!venueEnabled) return;
+    const networks = LIVE_NETWORKS.filter((net) => (net === "mainnet" ? mainnetConfigured : testnetConfigured));
+    if (networks.length === 0) return;
+    let cancelled = false;
+    void Promise.allSettled(networks.map((net) => botApi.testWallet(token || null, net))).then((results) => {
+      if (cancelled) return;
+      // Rebuilt from the wallets still connected, so a removed wallet's balance is dropped too.
+      setVenueAccounts((prev) => {
+        const next: VenueAccounts = {};
+        networks.forEach((net, i) => {
+          const result = results[i];
+          const snap = result.status === "fulfilled" ? result.value : prev[net];
+          if (snap) next[net] = snap;
+        });
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [venueEnabled, token, mainnetConfigured, testnetConfigured, refreshNonce]);
+
+  // Reads are gated on the current wallet list too, so a just-removed wallet never lingers. The
+  // stored objects pass through untouched: the memoised cards only re-render when a fetch lands.
+  const mainnetVenue = venueEnabled && mainnetConfigured ? venueAccounts.mainnet ?? null : null;
+  const testnetVenue = venueEnabled && testnetConfigured ? venueAccounts.testnet ?? null : null;
+  const venueLines = (
+    [
+      ["mainnet", mainnetVenue],
+      ["testnet", testnetVenue],
+    ] as const
+  ).filter((entry): entry is readonly [HyperliquidNetwork, AccountSnapshot] => entry[1] !== null);
 
   const counts = useMemo(
     () => ({
@@ -628,6 +685,19 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                     Live
                   </span>
                 )}
+                {venueLines.length > 0 && (
+                  <span className="flex basis-full flex-wrap items-baseline gap-x-3 gap-y-0.5 font-mono">
+                    {venueLines.map(([net, snap]) => (
+                      <span
+                        key={net}
+                        title={`Hyperliquid ${net} account equity: ${formatUsd(snap.account_value_usd)} · Withdrawable: ${formatUsd(snap.withdrawable_usd)}`}
+                      >
+                        <span className="font-sans text-faint">{VENUE_LABEL[net]}</span>{" "}
+                        <span className="text-fg">{formatUsd(snap.account_value_usd)}</span>
+                      </span>
+                    ))}
+                  </span>
+                )}
               </SummaryCell>
 
               <SummaryCell
@@ -770,6 +840,7 @@ export function BotsPage({ initialStrategyId }: { initialStrategyId: string | nu
                     livePrice={liveMids[coinOf(bot.config)] ?? null}
                     mainnetReady={mainnetReady}
                     testnetReady={testnetReady}
+                    venueAccount={bot.mode === "mainnet" ? mainnetVenue : bot.mode === "testnet" ? testnetVenue : null}
                     onChanged={handleBotChanged}
                     onDeleted={handleBotDeleted}
                     onMonitor={handleMonitor}
