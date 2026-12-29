@@ -21,6 +21,13 @@ A tick, in order:
 6. **Back off** — after ``MAX_CONSECUTIVE_ERRORS`` failures in a row the bot goes to ``error`` and
    stops being polled, instead of retrying an order forever.
 
+Engine v7 runs inside the same steps, its runtime state kept in the bot's ``engine_state`` (see
+:class:`EngineState`): an entry commits ``decision.effective_size_pct`` of ``capital_usd`` as margin;
+a ``scale_out_*`` decision closes a reduce-only slice, marks ``partial_tp_taken``, books the slice
+and re-sizes the native SL/TP to the runner (moving the SL to breakeven when configured); and
+every position close — rule, protective, circuit breaker or an exchange-side stop found by the
+reconcile — feeds the loss streak that arms the consecutive-loss pause.
+
 The per-tick work is blocking (HTTP to the venue, pandas, SQLite), so it runs in a worker thread via
 ``asyncio.to_thread`` and the whole tick body is a plain synchronous function — which is also what
 the tests drive directly.
@@ -57,12 +64,17 @@ from app.services.hyperliquid_client import (
     PositionSnapshot,
     capped_leverage,
     liquidation_price,
+    plan_partial_close,
     signed_pnl,
+    target_notional,
 )
 from app.services.live_signals import (
     LiveSignalDecision,
     candle_open_ms,
     evaluate_live_signal,
+    loss_pause_remaining,
+    partial_tp_fraction,
+    partial_tp_moves_stop,
     required_warmup_candles,
     stop_loss_price,
     take_profit_price,
@@ -80,8 +92,15 @@ SL_SYNC_EPSILON_USD = 0.5
 # Live margin is clamped to this fraction of the withdrawable balance, so a few cents of fees can
 # never turn a valid signal into a rejected order.
 WITHDRAWABLE_MARGIN_FRACTION = 0.995
-# Events scanned when reconstructing position history from the audit trail.
+# Events scanned when reconstructing position history from the audit trail. Every scan filters on
+# the kinds it reads (``BotStore.list_events(kinds=...)``), so the per-candle ``tick`` rows of a long
+# flat stretch can never push the one event that matters out of the window.
 EVENT_SCAN_LIMIT = 50
+_EXIT_SCAN_KINDS = ("position_closed", "position_reconciled", "mode_switched")
+_ENTRY_SCAN_KINDS = ("position_opened", "position_reconciled", "position_closed", "mode_switched")
+_SL_SCAN_KINDS = ("native_sl_synced", "position_opened", "position_closed", "mode_switched")
+_RESET_SCAN_KINDS = ("launch_armed", "signal_reset", "position_opened", "position_reconciled",
+                     "mode_switched")
 
 
 class BotNotFound(LookupError):
@@ -218,6 +237,143 @@ def _utc_date(now_ms: int | None = None) -> str:
     return when.date().isoformat()
 
 
+# ── Engine v7 runtime state ──────────────────────────────────────────────────
+
+def _as_float(value, default: float | None = 0.0) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _as_candle_ms(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return int(value)
+    return None
+
+
+@dataclass
+class EngineState:
+    """Per-bot Engine v7 runtime state, persisted as the bot's ``engine_state`` JSON.
+
+    Position-scoped fields describe the position held right now and are cleared whenever it
+    closes: ``partial_tp_taken`` (the partial already fired, so it never fires twice and its
+    breakeven stop stays armed), ``position_realized_pnl_usd`` (net, fee-inclusive P&L the partial
+    exits banked — the backtester's ``partial_pnl``) and ``entry_size_pct``. Bot-scoped fields
+    survive closes: the loss streak and the pause it armed. Every field is optional on read, so a
+    bot stored before engine v7 simply starts from the defaults.
+    """
+
+    partial_tp_taken: bool = False
+    position_realized_pnl_usd: float = 0.0
+    entry_size_pct: float | None = None
+    position_side: str | None = None
+    position_entry_price: float | None = None
+    # A partial take profit whose native SL/TP re-size the venue refused: retried every tick.
+    native_resize_pending: bool = False
+    consecutive_losses: int = 0
+    loss_pause_until_candle_ms: int | None = None
+    loss_pause_started_candle_ms: int | None = None
+    loss_pauses: int = 0
+
+    @classmethod
+    def from_bot(cls, bot: dict) -> "EngineState":
+        raw = bot.get("engine_state")
+        raw = raw if isinstance(raw, dict) else {}
+        side = raw.get("position_side")
+        state = cls(
+            partial_tp_taken=bool(raw.get("partial_tp_taken", False)),
+            position_realized_pnl_usd=_as_float(raw.get("position_realized_pnl_usd"), 0.0),
+            entry_size_pct=_as_float(raw.get("entry_size_pct"), None),
+            position_side=side if side in ("long", "short") else None,
+            position_entry_price=_as_float(raw.get("position_entry_price"), None),
+            native_resize_pending=bool(raw.get("native_resize_pending", False)),
+            consecutive_losses=max(int(_as_float(raw.get("consecutive_losses"), 0.0)), 0),
+            loss_pause_until_candle_ms=_as_candle_ms(raw.get("loss_pause_until_candle_ms")),
+            loss_pause_started_candle_ms=_as_candle_ms(raw.get("loss_pause_started_candle_ms")),
+            loss_pauses=max(int(_as_float(raw.get("loss_pauses"), 0.0)), 0),
+        )
+        state.scope_to(bot)
+        return state
+
+    def describes(self, bot: dict) -> bool:
+        """Whether the position-scoped fields belong to the position the bot holds right now."""
+        side = bot.get("position_side")
+        entry = _as_float(bot.get("entry_price"), None)
+        if side not in ("long", "short") or self.position_side != side:
+            return False
+        if entry is None or self.position_entry_price is None:
+            return False
+        return math.isclose(entry, self.position_entry_price, rel_tol=1e-5, abs_tol=1e-12)
+
+    def scope_to(self, bot: dict) -> None:
+        """Forget position-scoped fields that describe a position the bot no longer holds.
+
+        Every close the runner performs clears them itself; this catches whatever bypassed it —
+        a position adopted from the venue, or a row edited by hand.
+        """
+        if not self.describes(bot):
+            self.reset_position()
+
+    def reset_position(self) -> None:
+        self.partial_tp_taken = False
+        self.position_realized_pnl_usd = 0.0
+        self.entry_size_pct = None
+        self.position_side = None
+        self.position_entry_price = None
+        self.native_resize_pending = False
+
+    def start_position(self, side: str, entry_price: float, size_pct: float | None) -> None:
+        self.reset_position()
+        self.position_side = side
+        self.position_entry_price = float(entry_price)
+        self.entry_size_pct = size_pct
+
+    def bind_to(self, bot: dict) -> None:
+        """Claim the position-scoped fields for the position the bot holds right now.
+
+        A position this runner did not open itself (one held since before engine v7, or adopted
+        from the venue) has no owner in the state yet; without this, the next tick's
+        :meth:`scope_to` would forget a partial take profit it just took and fire it again.
+        """
+        if self.describes(bot):
+            return
+        self.reset_position()
+        self.position_side = bot.get("position_side")
+        self.position_entry_price = _as_float(bot.get("entry_price"), None)
+
+    def to_dict(self) -> dict:
+        return {
+            "partial_tp_taken": self.partial_tp_taken,
+            "position_realized_pnl_usd": round(self.position_realized_pnl_usd, 4),
+            "entry_size_pct": self.entry_size_pct,
+            "position_side": self.position_side,
+            "position_entry_price": self.position_entry_price,
+            "native_resize_pending": self.native_resize_pending,
+            "consecutive_losses": self.consecutive_losses,
+            "loss_pause_until_candle_ms": self.loss_pause_until_candle_ms,
+            "loss_pause_started_candle_ms": self.loss_pause_started_candle_ms,
+            "loss_pauses": self.loss_pauses,
+        }
+
+
+def engine_state_of(bot: dict) -> EngineState:
+    """The Engine v7 runtime state of a stored bot (defaults for a pre-v7 record)."""
+    return EngineState.from_bot(bot)
+
+
+def _entry_fee_excluded(bot: dict) -> bool:
+    """Live brokers book realised P&L net of the exit fee only; the paper ledger nets both fees.
+
+    The loss streak judges positions the way the backtester does — net of *both* fees — so on a
+    live bot the entry fee still has to come off what the venue reported.
+    """
+    return (bot.get("mode") or "paper") in LIVE_MODES
+
+
 # ── Cooldown bookkeeping ─────────────────────────────────────────────────────
 #
 # The backtester's ``cooldown_candles`` counts *candles* since the exit, so a live bot has to know
@@ -257,7 +413,7 @@ def _last_exit_candle_ms(store: BotStore, bot_id: str, timeframe: str) -> int | 
     flattening close that a switch performs on the *old* network must not hold the new one in
     cooldown for its first ``cooldown_candles``.
     """
-    for event in store.list_events(bot_id, limit=30):
+    for event in store.list_events(bot_id, limit=30, kinds=_EXIT_SCAN_KINDS):
         kind = event.get("kind")
         data = event.get("data") or {}
         if kind == "mode_switched":
@@ -284,7 +440,7 @@ def _last_entry_time_ms(store: BotStore, bot_id: str) -> int | None:
     belongs to a trade that is already finished. A ``mode_switched`` event ends it too: entries
     older than it were opened on another network.
     """
-    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT, kinds=_ENTRY_SCAN_KINDS):
         kind = event.get("kind")
         data = event.get("data") or {}
         if kind == "position_opened" or (kind == "position_reconciled" and data.get("venue_side")):
@@ -306,7 +462,7 @@ def _last_synced_sl_price(store: BotStore, bot_id: str,
     Scanning newest-first stops at a close or a network switch: nothing placed before either is
     still resting for the position held now.
     """
-    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT, kinds=_SL_SCAN_KINDS):
         kind = event.get("kind")
         if kind in ("position_closed", "mode_switched"):
             return None
@@ -330,7 +486,7 @@ def _awaiting_reset_sides(store: BotStore, bot_id: str) -> frozenset[str]:
     Read back from ``launch_armed`` / ``signal_reset`` events so a bot launched mid-trend never
     jumps into an ongoing signal even across process restarts, with no extra DB column.
     """
-    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT):
+    for event in store.list_events(bot_id, limit=EVENT_SCAN_LIMIT, kinds=_RESET_SCAN_KINDS):
         kind = event.get("kind")
         data = event.get("data") or {}
         if kind in ("launch_armed", "signal_reset"):
@@ -405,13 +561,76 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
     broker = build_broker(bot, store)
     # One clock for the whole tick, so every candle the tick stamps agrees with every other.
     eval_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    tf_ms = timeframe_ms(config.timeframe)
     patch: dict = {"last_heartbeat_at": now_iso()}
     orders: list[dict] = []
     events: list[dict] = []
+    live = bot.get("mode") in LIVE_MODES
+    # Engine v7 runtime state: loaded once, mutated in place, written back only when it changed
+    # (on Supabase without migration 004 every write is an event, so a quiet tick writes none).
+    state = engine_state_of(bot)
+    saved_state = state.to_dict()
 
     def apply(**changes) -> None:
         patch.update(changes)
         bot.update(changes)
+
+    def save_state() -> None:
+        nonlocal saved_state
+        current = state.to_dict()
+        if current != saved_state:
+            apply(engine_state=current)
+            saved_state = current
+
+    def book_position_close(close_pnl_usd: float, exit_candle_ms: int | None,
+                            reason: str) -> dict:
+        """Feed one finished position into the loss streak; may arm the loss-streak pause.
+
+        ``close_pnl_usd`` is the realised P&L as the broker booked it; the verdict is on the whole
+        position, net of both fees, partial exits included — a runner stopped at breakeven after a
+        partial take profit banked its gain is a winner, as in the backtester.
+        """
+        net = float(close_pnl_usd or 0.0) + state.position_realized_pnl_usd
+        if _entry_fee_excluded(bot):
+            net -= float(bot.get("position_entry_fee_usd") or 0.0)
+        pause_after = max(int(getattr(config, "max_consecutive_losses_pause", 0) or 0), 0)
+        pause_candles = max(int(getattr(config, "loss_pause_candles", 0) or 0), 0)
+        losing = round(net, 2) < 0
+        state.consecutive_losses = state.consecutive_losses + 1 if losing else 0
+        verdict = {"position_net_pnl_usd": round(net, 2), "losing": losing,
+                   "consecutive_losses": state.consecutive_losses, "loss_pause_triggered": False}
+        if losing and pause_after > 0 and pause_candles > 0 \
+                and state.consecutive_losses >= pause_after:
+            exit_ms = exit_candle_ms if exit_candle_ms is not None \
+                else _candle_open_ms(eval_now_ms, config.timeframe)
+            until = int(exit_ms) + pause_candles * tf_ms
+            streak = state.consecutive_losses
+            state.loss_pause_started_candle_ms = int(exit_ms)
+            state.loss_pause_until_candle_ms = until
+            state.loss_pauses += 1
+            state.consecutive_losses = 0  # the pause serves the streak; trading resumes fresh
+            verdict.update(loss_pause_triggered=True, consecutive_losses=0)
+            pending_pause_events.append((
+                f"Loss-streak pause: {streak} losing position{'s' if streak != 1 else ''} in a row "
+                f"(last: {reason}, ${net:,.2f}); no new entries for {pause_candles} "
+                f"{config.timeframe} candle{'s' if pause_candles != 1 else ''}. Exits and "
+                f"protective stops keep running.",
+                {"losing_streak": streak, "limit": pause_after,
+                 "pause_candles": pause_candles, "exit_candle_ms": int(exit_ms),
+                 "loss_pause_until_candle_ms": until, "last_reason": reason,
+                 "position_net_pnl_usd": round(net, 2), "loss_pauses": state.loss_pauses},
+            ))
+        state.reset_position()
+        save_state()
+        return verdict
+
+    pending_pause_events: list[tuple[str, dict]] = []
+
+    def announce_loss_pause() -> None:
+        """Log a pause the last close armed, *after* the close event that caused it."""
+        while pending_pause_events:
+            message, data = pending_pause_events.pop(0)
+            record_event("loss_pause", message, level="warning", data=data)
 
     def record_event(kind: str, message: str, level: str = "info", data: dict | None = None) -> None:
         events.append(store.add_event(bot_id, kind, message, level, data))
@@ -440,14 +659,28 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         for warning in result.warnings:
             record_event("order_warning", warning, level="warning")
 
-    def close_now(reason: str, exit_candle_ms: int | None = None) -> OrderExecutionResult | None:
+    def close_now(reason: str, exit_candle_ms: int | None = None,
+                  note: str | None = None) -> OrderExecutionResult | None:
         """Close the open position and fold the realised P&L into the bot's running totals."""
         position = bot_position(bot)
         if position is None:
             return None
         result = broker.close_position(float(bot.get("slippage_pct") or 0.5), position)
+        if note:
+            result.warnings.insert(0, note)
         record_order(result, reason)
         realized = result.realized_pnl_usd
+        partial_banked = round(state.position_realized_pnl_usd, 2)
+        partial_taken = state.partial_tp_taken
+        if result.status == "no_position":
+            # The venue was already flat, so this close says nothing about how the position did:
+            # it must not move the loss streak either way.
+            verdict: dict = {}
+            state.reset_position()
+            save_state()
+        else:
+            # Judged before the flat patch clears the entry fee the live verdict still needs.
+            verdict = book_position_close(realized, exit_candle_ms, reason)
         apply(
             realized_pnl_usd=round(float(bot.get("realized_pnl_usd") or 0.0) + realized, 2),
             daily_pnl_usd=round(float(bot.get("daily_pnl_usd") or 0.0) + realized, 2),
@@ -460,13 +693,24 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             f"Closed {position.side} {position.size_btc:g} {coin} at {format_price_usd(result.avg_price)} "
             f"({reason}); realised ${realized:,.2f}",
             data={"reason": reason, "realized_pnl_usd": realized,
-                  "exit_candle_ms": exit_candle_ms, "coin": coin},
+                  "exit_candle_ms": exit_candle_ms, "coin": coin,
+                  "partial_tp_taken": partial_taken, "partial_realized_pnl_usd": partial_banked,
+                  **verdict},
         )
+        announce_loss_pause()
         return result
 
-    def open_now(side: str, decision: LiveSignalDecision) -> OrderExecutionResult:
+    def open_now(side: str, decision: LiveSignalDecision) -> OrderExecutionResult | None:
         leverage = capped_leverage(bot.get("leverage") or 1.0)
-        margin_usd = float(bot.get("capital_usd") or 0.0)
+        capital = float(bot.get("capital_usd") or 0.0)
+        # Engine v7 sizing: the share of the bot's capital (its margin budget) this entry commits,
+        # computed by the signal exactly as the backtester's ``allocation_frac`` would. Pre-v7
+        # strategies (fixed_pct at the default 100%) commit the whole capital, as before.
+        size_pct = decision.effective_size_pct
+        if size_pct is None:
+            size_pct = float(config.position_size_pct or 100.0)
+        size_pct = min(max(float(size_pct), 0.0), 100.0)
+        margin_usd = capital if size_pct >= 100.0 else capital * size_pct / 100.0
         # On a reversal the snapshot predates the close leg, so it still counts the old position's
         # collateral as committed: clamping from it would shrink the new leg for no reason.
         if bot.get("mode") in LIVE_MODES and not decision.closes_position:
@@ -488,6 +732,24 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                               "withdrawable_usd": round(withdrawable, 2)},
                     )
                     margin_usd = clamped
+        max_position_usd = float(bot.get("max_position_usd") or 0.0)
+        if size_pct < 100.0 and target_notional(margin_usd, leverage, max_position_usd) \
+                < MIN_NOTIONAL_USD <= target_notional(capital, leverage, max_position_usd):
+            # The bot could trade, but this entry's own allocation is too small for the venue. A
+            # skipped trade is honest; an error would park a healthy bot after three such signals,
+            # and inflating the size would risk more than the strategy asked for.
+            sized = target_notional(margin_usd, leverage, max_position_usd)
+            record_event(
+                "entry_skipped",
+                f"Skipped the {side} entry ({decision.reason}): the {config.sizing_mode} allocation "
+                f"of {size_pct:.2f}% (${sized:,.2f} notional) is below Hyperliquid's "
+                f"${MIN_NOTIONAL_USD:,.0f} minimum",
+                level="warning",
+                data={"side": side, "reason": decision.reason, "effective_size_pct": size_pct,
+                      "sizing_mode": config.sizing_mode, "margin_usd": round(margin_usd, 2),
+                      "notional_usd": round(sized, 2), "min_notional_usd": MIN_NOTIONAL_USD},
+            )
+            return None
         # If an ATR stop/target is active, derive its effective percentage offset from the decision
         # price so HyperliquidBroker re-anchors the tighter level to the real average fill.
         atr_now = (decision.indicators_snapshot or {}).get(f"atr_{config.trailing_stop_atr_period}")
@@ -501,7 +763,7 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             side,
             margin_usd=margin_usd,
             leverage=leverage,
-            max_position_usd=float(bot.get("max_position_usd") or 0.0),
+            max_position_usd=max_position_usd,
             slippage_pct=float(bot.get("slippage_pct") or 0.5),
             sl_price=decision.stop_loss_price,
             tp_price=decision.take_profit_price,
@@ -524,6 +786,8 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         )
         if result.cash_usd is not None:
             apply(paper_equity_usd=result.cash_usd)
+        state.start_position(side, result.avg_price, round(size_pct, 4))
+        save_state()
         record_order(result, decision.reason)
         # Log the levels that are actually armed on the venue: they hang off the fill, not off the
         # mid price the decision was priced from.
@@ -535,9 +799,106 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
             data={"reason": decision.reason, "notional_usd": result.notional_usd,
                   "stop_loss_price": filled_sl,
                   "take_profit_price": filled_tp,
-                  "coin": coin},
+                  "coin": coin,
+                  "effective_size_pct": round(size_pct, 4),
+                  "sizing_mode": config.sizing_mode,
+                  "margin_usd": round(margin_usd, 2)},
         )
         return result
+
+    def scale_out_now(decision: LiveSignalDecision) -> None:
+        """Engine v7 partial take profit: close a slice, keep the runner, never fire twice.
+
+        The slice is lot-rounded and both legs must clear the venue minimum (see
+        :func:`~app.services.hyperliquid_client.plan_partial_close`); a runner too small to keep
+        is closed in full instead. A partial is a protective exit, so it belongs to the candle that
+        is forming right now; it never touches the cooldown, which only counts full exits.
+        """
+        position = bot_position(bot)
+        if position is None or state.partial_tp_taken:
+            return
+        exit_candle_ms = _candle_open_ms(eval_now_ms, config.timeframe)
+        fraction = partial_tp_fraction(config)
+        price = float(snapshot.btc_mid_price or decision.reference_price or 0.0)
+        plan = plan_partial_close(position.size_btc, fraction, price, broker.get_sz_decimals())
+        if plan.full_close:
+            record_event(
+                "partial_tp",
+                f"Partial take profit reached at {format_price_usd(price)}, but {plan.note}",
+                level="warning",
+                data={"full_close": True, "note": plan.note, "price": price,
+                      "partial_tp_price": decision.partial_tp_price, "coin": coin,
+                      "size_btc": position.size_btc},
+            )
+            close_now("partial_tp", exit_candle_ms=exit_candle_ms, note=plan.note)
+            return
+
+        result = broker.reduce_position(plan.size_btc, float(bot.get("slippage_pct") or 0.5),
+                                        position)
+        if result.status == "no_position" or not result.size_btc > 0:
+            # The venue no longer holds the position: the next reconcile books whatever closed it.
+            record_event("order_warning",
+                         f"Partial take profit skipped: the exchange reports no {coin} position",
+                         level="warning", data={"partial_tp_price": decision.partial_tp_price})
+            return
+        if plan.note:
+            result.warnings.insert(0, plan.note)
+        record_order(result, "partial_tp")
+
+        sz_decimals = broker.get_sz_decimals()
+        closed = min(result.size_btc, position.size_btc)
+        share = closed / position.size_btc
+        runner = broker.position  # paper brokers know the runner exactly; live ones do not
+        if runner is not None:
+            runner_size, runner_margin, runner_fee = (
+                round(runner.size_btc, sz_decimals), runner.margin_usd, runner.entry_fee_usd)
+        else:
+            runner_size = round(position.size_btc - closed, sz_decimals)
+            runner_margin = position.margin_usd * (1.0 - share)
+            runner_fee = position.entry_fee_usd * (1.0 - share)
+        fee_share = position.entry_fee_usd - runner_fee
+        realized = result.realized_pnl_usd
+        # Net of both fees, like ``backtester.partial_close``'s P&L: a live fill reports its
+        # P&L net of the exit fee only, so the slice's share of the entry fee comes off here.
+        net = realized - fee_share if _entry_fee_excluded(bot) else realized
+        apply(
+            realized_pnl_usd=round(float(bot.get("realized_pnl_usd") or 0.0) + realized, 2),
+            daily_pnl_usd=round(float(bot.get("daily_pnl_usd") or 0.0) + realized, 2),
+            position_size_btc=runner_size,
+            position_margin_usd=round(runner_margin, 2),
+            position_entry_fee_usd=round(runner_fee, 4),
+        )
+        if result.cash_usd is not None:
+            apply(paper_equity_usd=result.cash_usd)
+        state.bind_to(bot)
+        state.partial_tp_taken = True
+        state.position_realized_pnl_usd += net
+        moved = partial_tp_moves_stop(config)
+        state.native_resize_pending = bool(live and bot.get("sync_native_sl_tp", True))
+        save_state()
+        pct = float(config.partial_tp_pct or 0.0)
+        record_event(
+            "partial_tp",
+            f"Partial take profit: closed {closed:g} of {position.size_btc:g} {coin} "
+            f"({share * 100:.0f}%) at {format_price_usd(result.avg_price)} "
+            f"(+{pct:g}% target); realised ${realized:,.2f}; runner {runner_size:g} {coin}"
+            + ("; runner stop moved to breakeven" if moved else ""),
+            data={"reason": "partial_tp", "realized_pnl_usd": realized,
+                  "position_net_pnl_usd": round(net, 2), "size_btc": closed,
+                  "runner_size_btc": runner_size, "price": result.avg_price,
+                  "partial_tp_price": decision.partial_tp_price,
+                  "partial_tp_size_pct": round(fraction * 100.0, 4),
+                  "moved_stop_to_breakeven": moved,
+                  "breakeven_stop_price": decision.breakeven_stop_price if moved else None,
+                  "exit_candle_ms": exit_candle_ms, "note": plan.note, "coin": coin},
+        )
+        # The slice is on the books before anything else touches the venue: a failure re-sizing
+        # the triggers below must never let the partial fire a second time.
+        store.update_bot(bot_id, patch)
+        if state.native_resize_pending:
+            _resize_native_protection(bot, broker, config, decision, store, record_event,
+                                      entry_time_ms, state)
+            save_state()
 
     snapshot: AccountSnapshot = broker.get_account_snapshot()
 
@@ -548,10 +909,14 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         apply(daily_pnl_usd=0.0, daily_pnl_date=today)
 
     # 2. Reconcile the venue's truth into local state before deciding anything.
-    if (bot.get("mode") in LIVE_MODES):
+    if live:
         _reconcile(bot, snapshot, apply, record_event,
                    exit_candle_ms=_candle_open_ms(eval_now_ms, config.timeframe),
-                   broker=broker, record_order_row=record_order_row)
+                   broker=broker, record_order_row=record_order_row,
+                   book_close=book_position_close, after_close=announce_loss_pause)
+        # An adopted venue position is not the one the v7 state was describing.
+        state.scope_to(bot)
+        save_state()
 
     # 3. Daily loss circuit breaker.
     breached, loss_pct = _daily_loss_breached(bot, snapshot)
@@ -606,6 +971,9 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         entry_time_ms=entry_time_ms,
         wait_for_fresh_signal=was_fresh_launch,
         awaiting_reset_sides=awaiting_reset,
+        partial_tp_taken=state.partial_tp_taken,
+        loss_pause_until_candle_ms=state.loss_pause_until_candle_ms,
+        consecutive_losses=state.consecutive_losses,
     )
     apply(last_signal_summary=f"{decision.action}: {decision.reason}")
     if decision.updated_watermark is not None and bot.get("position_side"):
@@ -629,7 +997,15 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
         apply(last_candle_ms=max(int(bot.get("last_candle_ms") or 0), decision.closed_candle_ms))
 
     # 5. Execute.
-    if decision.action == "hold":
+    if decision.scales_out:
+        scale_out_now(decision)
+    elif decision.action == "hold":
+        if state.native_resize_pending and bot.get("position_side"):
+            # A partial take profit whose native SL/TP re-size the venue refused: try again, so
+            # the resting triggers never stay sized for a position that no longer exists.
+            _resize_native_protection(bot, broker, config, decision, store, record_event,
+                                      entry_time_ms, state)
+            save_state()
         _sync_native_stop(bot, broker, decision, entry_time_ms, store, record_event)
         # One event per *candle*, not per poll: at a 15 s interval an hourly bot would otherwise
         # write 240 identical "nothing happened" rows per candle.
@@ -685,10 +1061,23 @@ def _tick(store: BotStore, bot: dict, now_ms: int | None) -> TickOutcome:
                 # Flush the close before submitting the reversal leg so a failure on the open
                 # never leaves the DB claiming the closed position is still open.
                 store.update_bot(bot_id, patch)
-        if decision.opens_position:
-            open_now("long" if decision.action in ("open_long", "flip_short_to_long") else "short",
-                     decision)
+        new_side = "long" if decision.action in ("open_long", "flip_short_to_long") else "short"
+        if decision.opens_position and decision.closes_position and loss_pause_remaining(
+                state.loss_pause_until_candle_ms, decision.closed_candle_ms, tf_ms) > 0:
+            # The close leg of this reversal was the loss that armed the pause, and the backtester
+            # checks ``can_open`` right after that very close: the reversal never happens.
+            record_event(
+                "entry_skipped",
+                f"Skipped the reversal into {new_side}: the loss-streak pause it just armed blocks "
+                f"new entries",
+                level="warning",
+                data={"side": new_side, "reason": decision.reason, "blocked_by": "loss_pause",
+                      "loss_pause_until_candle_ms": state.loss_pause_until_candle_ms},
+            )
+        elif decision.opens_position:
+            open_now(new_side, decision)
 
+    save_state()
     apply(consecutive_errors=0, last_error=None)
     return TickOutcome(bot=store.update_bot(bot_id, patch) or bot, decision=decision,
                        orders=orders, events=events)
@@ -747,13 +1136,68 @@ def _sync_native_stop(bot: dict, broker: ExecutionBroker, decision: LiveSignalDe
     )
 
 
+def _resize_native_protection(bot: dict, broker: ExecutionBroker, config: StrategyConfigInput,
+                              decision: LiveSignalDecision, store: BotStore, record_event,
+                              entry_time_ms: int | None, state: EngineState) -> None:
+    """Re-place the native reduce-only SL/TP at the runner's size after a partial take profit.
+
+    The resting triggers were sized for the whole position. The stop is re-placed at the tightest
+    of what already guarded the position (the last synced level, else the fixed stop) and the
+    breakeven / profit-lock level when it is armed — which ``partial_tp_move_sl_to_be`` forces.
+    A rejected placement leaves ``state.native_resize_pending`` set, so the next tick retries.
+    """
+    side = bot.get("position_side")
+    size_btc = float(bot.get("position_size_btc") or 0.0)
+    entry = float(bot.get("entry_price") or 0.0)
+    if not (bot.get("mode") in LIVE_MODES and bot.get("sync_native_sl_tp", True)
+            and side in ("long", "short") and size_btc > 0 and entry > 0):
+        state.native_resize_pending = False
+        return
+    atr_now = (decision.indicators_snapshot or {}).get(f"atr_{config.trailing_stop_atr_period}")
+    resting = _last_synced_sl_price(store, bot["id"], entry_time_ms)
+    candidates = [
+        resting if resting is not None else stop_loss_price(config, side, entry, atr_now=atr_now),
+        decision.breakeven_stop_price if decision.breakeven_armed else None,
+    ]
+    levels = [float(level) for level in candidates if level is not None and float(level) > 0]
+    sl_px = (max(levels) if side == "long" else min(levels)) if levels else None
+    tp_px = decision.take_profit_price
+    warnings = broker.sync_stop_loss(side, size_btc, sl_px, tp_price=tp_px) or []
+    placement_failed = [w for w in warnings if "Native SL" in w or "Native TP" in w]
+    if placement_failed:
+        state.native_resize_pending = True
+        record_event(
+            "order_warning",
+            f"Could not re-size the native SL/TP to the {size_btc:g} runner after the partial take "
+            f"profit; retrying on the next tick",
+            level="warning",
+            data={"stop_loss_price": sl_px, "take_profit_price": tp_px, "size_btc": size_btc,
+                  "warnings": warnings},
+        )
+        return
+    state.native_resize_pending = False
+    sl_label = format_price_usd(sl_px) if sl_px else "none"
+    record_event(
+        "native_sl_synced",
+        f"Native stop re-sized to the {size_btc:g} runner after the partial take profit "
+        f"(SL {sl_label}, TP {format_price_usd(tp_px) if tp_px else 'none'})",
+        level="warning" if warnings else "info",
+        data={"stop_loss_price": sl_px, "take_profit_price": tp_px, "size_btc": size_btc,
+              "reason": "partial_tp", "warnings": warnings},
+    )
+
+
 def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
                exit_candle_ms: int | None = None,
-               broker: ExecutionBroker | None = None, record_order_row=None) -> None:
+               broker: ExecutionBroker | None = None, record_order_row=None,
+               book_close=None, after_close=None) -> None:
     """Adopt the venue's position into local state (it is always the authority).
 
     ``exit_candle_ms`` stamps the candle an externally closed position (a native Hyperliquid stop,
     a manual close) left on, so the strategy's cooldown counts from it just like a local exit.
+    ``book_close(pnl, exit_candle_ms, reason)`` feeds that close into the Engine v7 loss streak
+    (a native stop loss filling is the strategy's own stop, so it counts), and ``after_close()``
+    logs any pause it armed once the reconcile event is on the record.
     """
     stored_side = bot.get("position_side")
     stored_size = float(bot.get("position_size_btc") or 0.0)
@@ -783,6 +1227,8 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
                     signed_pnl(stored_side, entry_price, exit_price, stored_size)
                     - stored_size * exit_price * TAKER_FEE_RATE, 2,
                 )
+            verdict = (book_close(estimated, exit_candle_ms, "exchange_stop_or_manual")
+                       if book_close is not None else {})
             apply(**_flat_position_patch())
             if estimated:
                 apply(
@@ -811,8 +1257,10 @@ def _reconcile(bot: dict, snapshot: AccountSnapshot, apply, record_event,
                 level="warning",
                 data={"was_side": stored_side, "was_size_btc": stored_size,
                       "exit_candle_ms": exit_candle_ms, "estimated_pnl_usd": estimated,
-                      "warnings": warnings, "coin": coin},
+                      "warnings": warnings, "coin": coin, **verdict},
             )
+            if after_close is not None:
+                after_close()
         return
     if stored_side != venue.side or abs(stored_size - venue.size_btc) > SIZE_EPSILON:
         apply(
@@ -971,6 +1419,9 @@ def switch_bot_mode_sync(bot_id: str, target_mode: str, close_position: bool = T
         last_error=None,
         last_candle_ms=None,
         last_signal_summary=f"switched to {target_mode}",
+        # Each network keeps its own trade history, exactly like the cooldown: the old network's
+        # loss streak (or a pause it armed) must not hold the new one back.
+        engine_state=EngineState().to_dict(),
     )
     if target_mode == "paper":
         patch["paper_equity_usd"] = float(bot.get("capital_usd") or 0.0)
@@ -1033,6 +1484,11 @@ def flatten_bot_sync(bot_id: str, store: BotStore | None = None) -> TickOutcome:
                 )
                 if result.cash_usd is not None:
                     patch["paper_equity_usd"] = result.cash_usd
+                # The position is gone, so is its partial-take-profit state. An operator's
+                # emergency flatten is not a strategy outcome: the loss streak is left as it was.
+                state = engine_state_of(bot)
+                state.reset_position()
+                patch["engine_state"] = state.to_dict()
             elif is_live and hasattr(broker, "cancel_btc_triggers"):
                 problems.extend(broker.cancel_btc_triggers())
         except Exception as exc:  # noqa: BLE001 - stopping the bot matters more than the reason

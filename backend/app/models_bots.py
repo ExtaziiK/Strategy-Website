@@ -253,6 +253,14 @@ class SignalResponse(BaseModel):
     breakeven_armed: bool = False
     effective_stop_price: Optional[float] = None
     indicators_snapshot: dict[str, float] = {}
+    # Engine v7 (see ``LiveSignalDecision``): entry allocation, pending partial take profit and
+    # the loss-streak pause, as the tick judged them.
+    effective_size_pct: Optional[float] = None
+    partial_tp_price: Optional[float] = None
+    partial_tp_taken: bool = False
+    consecutive_losses: int = 0
+    loss_pause_active: bool = False
+    loss_pause_remaining_candles: int = 0
 
 
 class BotTickResponse(BaseModel):
@@ -371,6 +379,33 @@ class ProtectionLevels(BaseModel):
     breakeven_progress_pct: Optional[float] = None
     effective_stop_price: Optional[float] = None
     native_sl_synced_price: Optional[float] = None
+    # Engine v7: the pending scale-out level (None once taken, when off, or beyond the full TP).
+    partial_tp_price: Optional[float] = None
+
+
+class EngineV7State(BaseModel):
+    """Engine v7 live state of one bot: sizing, partial take profit and the loss-streak pause.
+
+    ``effective_size_pct`` is the allocation the open position was entered with, or — while flat —
+    the one the next entry would commit if it fired on the latest closed candle.
+    """
+
+    sizing_mode: str = "fixed_pct"
+    effective_size_pct: Optional[float] = None
+    partial_tp_enabled: bool = False
+    partial_tp_pct: Optional[float] = None
+    partial_tp_size_pct: Optional[float] = None
+    partial_tp_move_sl_to_be: bool = False
+    partial_tp_price: Optional[float] = None
+    partial_tp_taken: bool = False
+    position_realized_pnl_usd: float = 0.0
+    consecutive_losses: int = 0
+    max_consecutive_losses_pause: int = 0
+    loss_pause_candles: int = 0
+    loss_pause_active: bool = False
+    loss_pause_remaining_candles: int = 0
+    loss_pause_until_candle_ms: Optional[int] = None
+    loss_pauses: int = 0
 
 
 class StrategyProgress(BaseModel):
@@ -423,6 +458,7 @@ class BotMonitorResponse(BaseModel):
     parity: StrategyParity = StrategyParity()
     progress: StrategyProgress = StrategyProgress()
     performance: BotPerformance = BotPerformance()
+    engine: EngineV7State = EngineV7State()
 
 
 class BotChartOrderMarker(BaseModel):

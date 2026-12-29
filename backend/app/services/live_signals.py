@@ -24,6 +24,19 @@ Three rules keep live trading honest:
 Granularity: stops are evaluated at the poll interval (15 s by default), not tick by tick, and the
 watermark only ever advances with a price this process actually observed — never with a historical
 candle wick, which would fabricate a trailing-stop trigger the bot could not have acted on.
+
+Engine v7 parity (every setting off is exactly the v6 behaviour):
+
+- **Sizing** — an entry decision carries ``effective_size_pct``, the share of the bot's capital to
+  commit as margin, computed by :func:`effective_size_pct` exactly like the backtester's
+  ``allocation_frac`` for a candle-close fill (realised volatility / initial stop distance known at
+  the signal candle's close).
+- **Partial take profit** — like a protective stop it is checked against the live price on every
+  tick. Reaching it yields ``scale_out_long`` / ``scale_out_short`` (reason ``partial_tp``) while
+  the position stays open; any full exit on the same tick wins. Once taken, and with
+  ``partial_tp_move_sl_to_be``, the breakeven stop is armed on the runner whatever the trigger.
+- **Loss-streak pause** — while ``loss_pause_until_candle_ms`` covers the latest closed candle, new
+  entries (and reversals) are blocked like a cooldown; exits and protective stops are untouched.
 """
 from __future__ import annotations
 
@@ -48,6 +61,7 @@ from app.services.backtester import (
     _leverage,
     _liquidation_price,
     _logic,
+    _periods_per_year,
     _Signals,
     _trailing_level,
 )
@@ -60,6 +74,8 @@ LiveAction = Literal[
     "open_long", "open_short",
     "close_long", "close_short",
     "flip_long_to_short", "flip_short_to_long",
+    # Engine v7 partial take profit: close a slice of the open position and keep the runner.
+    "scale_out_long", "scale_out_short",
 ]
 
 # Warm-up: enough closed candles for the slowest indicator plus a buffer, so a live EMA 200 or
@@ -101,6 +117,15 @@ class LiveSignalDecision:
     # still waiting to reset to False before they may trigger a fresh entry.
     active_entry_sides: tuple[str, ...] = ()
     remaining_reset_sides: tuple[str, ...] = ()
+    # Engine v7 telemetry. ``effective_size_pct`` is the % of the bot's capital an entry commits as
+    # margin (None on anything but an entry). ``partial_tp_price`` is the pending scale-out level of
+    # the open position (None once taken, when off, or when the full take profit sits inside it).
+    effective_size_pct: float | None = None
+    partial_tp_price: float | None = None
+    partial_tp_taken: bool = False
+    consecutive_losses: int = 0
+    loss_pause_active: bool = False
+    loss_pause_remaining_candles: int = 0
 
     @property
     def opens_position(self) -> bool:
@@ -110,6 +135,11 @@ class LiveSignalDecision:
     def closes_position(self) -> bool:
         return self.action in ("close_long", "close_short",
                                "flip_long_to_short", "flip_short_to_long")
+
+    @property
+    def scales_out(self) -> bool:
+        """A partial take profit: part of the position closes, the runner stays open."""
+        return self.action in ("scale_out_long", "scale_out_short")
 
 
 # ── Candle windowing ─────────────────────────────────────────────────────────
@@ -142,8 +172,13 @@ def required_warmup_candles(config: StrategyConfig) -> int:
 
     ``WARMUP_MULTIPLIER`` periods, not one: a recursive indicator (EMA, RSI, ATR) converges on its
     true value instead of reaching it, and only ~3x its period drives the seeding error below 0.3%.
+    Volatility-target sizing needs ``vol_lookback_bars`` closes plus the one before them; that is a
+    plain rolling window, exact as soon as it is full, so it needs no multiplier.
     """
-    return max(MIN_WARMUP_CANDLES, max_indicator_period(config) * WARMUP_MULTIPLIER + WARMUP_BUFFER)
+    candles = max(MIN_WARMUP_CANDLES, max_indicator_period(config) * WARMUP_MULTIPLIER + WARMUP_BUFFER)
+    if _sizing_mode(config) == "volatility_target":
+        candles = max(candles, _vol_lookback(config) + 1 + WARMUP_BUFFER)
+    return candles
 
 
 def candle_open_ms(ts_ms: int, timeframe: str) -> int:
@@ -165,6 +200,151 @@ def closed_candles(df: pd.DataFrame, timeframe: str, now_ms: int) -> tuple[pd.Da
     if kept >= len(df):
         return df.reset_index(drop=True), times_ms
     return df.iloc[:kept].reset_index(drop=True), times_ms[:kept]
+
+
+# ── Engine v7: sizing, partial take profit, loss-streak pause ────────────────
+
+def _sizing_mode(config: StrategyConfig) -> str:
+    mode = str(getattr(config, "sizing_mode", "fixed_pct") or "fixed_pct").strip().lower()
+    return mode if mode in ("volatility_target", "risk_per_trade") else "fixed_pct"
+
+
+def _vol_lookback(config: StrategyConfig) -> int:
+    return max(2, int(getattr(config, "vol_lookback_bars", 20) or 20))
+
+
+def _position_size_pct(config: StrategyConfig) -> float:
+    """``position_size_pct`` exactly as the backtester reads it (``or 100``)."""
+    return float(getattr(config, "position_size_pct", None) or 100.0)
+
+
+def realized_volatility_pct(closed_df: pd.DataFrame, lookback: int) -> float | None:
+    """Annualised realised volatility (%) at the last closed candle, or None while warming up.
+
+    The backtester's ``ann_vol[j]`` for the last candle: the sample standard deviation of the last
+    ``lookback`` log close-to-close returns, annualised at the frame's own candle spacing. A
+    non-positive close (no return) inside the window leaves it undefined, as a NaN does there.
+    """
+    if closed_df is None or len(closed_df) < lookback + 1:
+        return None
+    closes = closed_df["close"].to_numpy(dtype=float)[-(lookback + 1):]
+    prev, cur = closes[:-1], closes[1:]
+    if not (np.all(prev > 0) and np.all(cur > 0)):
+        return None
+    log_ret = np.log(cur / prev)
+    per_year = _periods_per_year(_epoch_ms(closed_df["timestamp"]))
+    if not per_year > 0:
+        return None
+    vol = float(np.std(log_ret, ddof=1)) * math.sqrt(per_year) * 100.0
+    return vol if math.isfinite(vol) else None
+
+
+def initial_stop_distance_pct(config: StrategyConfig, side: str, price: float,
+                              atr_now: float | None = None) -> float | None:
+    """Distance (%) from an entry fill to the tightest stop that will guard the new position.
+
+    The backtester's ``initial_stop_distance_pct``: fixed % / ATR stop loss and the % / ATR
+    trailing stop as it stands at entry, anchored at the fill slipped by the strategy's simulated
+    ``slippage_pct``. None when no stop is configured (there is no risk to size against).
+    """
+    slip = max(0.0, float(getattr(config, "slippage_pct", 0.0) or 0.0)) / 100.0
+    # Opening a long buys (pays up); opening a short sells (gets hit down).
+    fill = price * (1.0 + slip) if side == "long" else price * (1.0 - slip)
+    if not fill > 0:
+        return None
+    entry_atr = atr_now if atr_now is not None and math.isfinite(atr_now) and atr_now > 0 else None
+    levels = (
+        _fixed_sl_level(fill, side, config.stop_loss_pct or 0.0,
+                        getattr(config, "stop_loss_atr", None) or 0.0, entry_atr),
+        _trailing_level(fill, entry_atr, config.trailing_stop_atr or 0.0,
+                        config.trailing_stop_pct or 0.0, side),
+    )
+    dists = [abs(fill - level) / fill * 100.0 for level in levels if level is not None]
+    dists = [d for d in dists if math.isfinite(d) and d > 0]
+    return min(dists) if dists else None
+
+
+def effective_size_pct(config: StrategyConfig, side: str, price: float,
+                       closed_df: pd.DataFrame | None = None,
+                       atr_now: float | None = None) -> float:
+    """Share of the bot's capital (%) a new ``side`` position commits as margin (engine v7).
+
+    The backtester's ``allocation_frac`` for a candle-close fill, in percent: ``fixed_pct`` is
+    ``position_size_pct``; ``volatility_target`` scales it by ``target_vol_pct`` over the realised
+    volatility at the signal candle's close; ``risk_per_trade`` sizes the notional so the tightest
+    initial stop loses ``risk_per_trade_pct`` of capital. Both dynamic modes are divided by
+    leverage, clamped to ``[1, position_size_pct]`` and fall back to ``position_size_pct`` when they
+    have nothing to size on (warm-up, a flat window, no stop configured).
+    """
+    size_pct = _position_size_pct(config)
+    mode = _sizing_mode(config)
+    if mode == "fixed_pct":
+        return size_pct
+    leverage = _leverage(config.leverage)
+    if mode == "volatility_target":
+        target = float(getattr(config, "target_vol_pct", None) or 0.0)
+        if not target > 0:
+            return size_pct
+        vol = realized_volatility_pct(closed_df, _vol_lookback(config))
+        if vol is None or not vol > 0:
+            return size_pct
+        pct = target / vol * 100.0 / leverage
+    else:  # risk_per_trade
+        risk = float(getattr(config, "risk_per_trade_pct", None) or 0.0)
+        if not risk > 0:
+            return size_pct
+        dist = initial_stop_distance_pct(config, side, price, atr_now)
+        if dist is None:
+            return size_pct
+        pct = risk / dist * 100.0 / leverage
+    return min(max(pct, 1.0), size_pct)
+
+
+def partial_tp_fraction(config: StrategyConfig) -> float:
+    """Fraction of the position a partial take profit closes, clamped like the backtester's."""
+    try:
+        size_pct = float(getattr(config, "partial_tp_size_pct", 50.0))
+    except (TypeError, ValueError):
+        size_pct = 50.0
+    size_pct = size_pct if math.isfinite(size_pct) else 50.0
+    return min(max(size_pct, 5.0), 95.0) / 100.0
+
+
+def partial_tp_moves_stop(config: StrategyConfig) -> bool:
+    """Whether a filled partial arms the breakeven stop on the runner (``ptp_move_be``)."""
+    ptp_pct = float(getattr(config, "partial_tp_pct", None) or 0.0)
+    return (bool(getattr(config, "partial_tp_move_sl_to_be", False)) and ptp_pct > 0
+            and float(config.breakeven_offset_pct or 0.0) < ptp_pct)
+
+
+def partial_tp_price(config: StrategyConfig, side: str, entry_price: float,
+                     atr_now: float | None = None) -> float | None:
+    """Pending partial take profit level of an open ``side`` position, or None.
+
+    ``entry * (1 ± partial_tp_pct / 100)``, and only while it sits strictly before the full take
+    profit: a partial at or beyond the full target can never fire in the backtester either.
+    """
+    ptp_pct = float(getattr(config, "partial_tp_pct", None) or 0.0)
+    if not (math.isfinite(ptp_pct) and ptp_pct > 0 and entry_price and entry_price > 0):
+        return None
+    long_side = side == "long"
+    level = entry_price * ((1.0 + ptp_pct / 100.0) if long_side else (1.0 - ptp_pct / 100.0))
+    tp_level = take_profit_price(config, side, entry_price, atr_now=atr_now)
+    if tp_level is not None and not ((level < tp_level) if long_side else (level > tp_level)):
+        return None
+    return level
+
+
+def loss_pause_remaining(until_candle_ms: int | None, latest_closed_ms: int, tf_ms: int) -> int:
+    """Closed candles a loss-streak pause still blocks entries for (0 once it has expired).
+
+    ``until_candle_ms`` is the last candle the pause covers (exit candle + ``loss_pause_candles``
+    candles), so an entry on a candle closing at or before it is blocked — the backtester's
+    ``i - pause_index <= pause_candles``.
+    """
+    if until_candle_ms is None or latest_closed_ms > int(until_candle_ms):
+        return 0
+    return int((int(until_candle_ms) - int(latest_closed_ms)) // tf_ms) + 1
 
 
 # ── Protective exits ─────────────────────────────────────────────────────────
@@ -208,6 +388,7 @@ def _adverse_level(
     watermark: float,
     atr_now: float | None,
     leverage: float,
+    be_forced: bool = False,
 ) -> tuple[float | None, str]:
     """Nearest adverse exit level and its reason.
 
@@ -218,6 +399,9 @@ def _adverse_level(
     The drawdown cap has no equity curve to watch live, so it is expressed as the price at which
     the open position's unrealised loss reaches ``max_drawdown_pct`` of its own isolated margin —
     the live analogue of the backtester's portfolio circuit breaker.
+
+    ``be_forced`` is the breakeven stop a filled partial take profit armed on the runner
+    (``partial_tp_move_sl_to_be``): armed at ``breakeven_offset_pct`` whatever the trigger.
     """
     long_side = side == "long"
     sign = 1.0 if long_side else -1.0
@@ -228,7 +412,7 @@ def _adverse_level(
         # as the backtester's in-memory one does.
         "breakeven_stop": _breakeven_level(
             entry_price, watermark, config.breakeven_trigger_pct or 0.0,
-            float(config.breakeven_offset_pct or 0.0), side,
+            float(config.breakeven_offset_pct or 0.0), side, force_armed=be_forced,
         ),
         "trailing_stop": _trailing_level(
             watermark, atr_now, config.trailing_stop_atr or 0.0,
@@ -257,6 +441,7 @@ def protective_exit_reason(
     watermark: float,
     price: float,
     atr_now: float | None = None,
+    be_forced: bool = False,
 ) -> str | None:
     """Protective exit triggered by ``price``, or None.
 
@@ -268,7 +453,8 @@ def protective_exit_reason(
         return None
     long_side = side == "long"
     leverage = _leverage(config.leverage)
-    level, reason = _adverse_level(config, side, entry_price, watermark, atr_now, leverage)
+    level, reason = _adverse_level(config, side, entry_price, watermark, atr_now, leverage,
+                                   be_forced=be_forced)
     if level is not None and ((price <= level) if long_side else (price >= level)):
         return reason
     tp_level = take_profit_price(config, side, entry_price, atr_now=atr_now)
@@ -377,6 +563,9 @@ def evaluate_live_signal(
     entry_time_ms: int | None = None,
     wait_for_fresh_signal: bool = False,
     awaiting_reset_sides: set[str] | frozenset[str] | None = None,
+    partial_tp_taken: bool = False,
+    loss_pause_until_candle_ms: int | None = None,
+    consecutive_losses: int = 0,
 ) -> LiveSignalDecision:
     """Decide what an open bot should do, from raw OHLCV candles.
 
@@ -392,6 +581,11 @@ def evaluate_live_signal(
     closed candles that printed *strictly after* the entry candle, so a poll the process missed
     (a VPS reboot during a spike) can never lose an armed profit-lock stop. The entry candle's own
     wick is never used: half of it printed before the fill, so it would be lookahead.
+
+    Engine v7 runtime state comes from the bot: ``partial_tp_taken`` (the open position already
+    scaled out, so the partial never fires twice and its breakeven stop stays armed),
+    ``loss_pause_until_candle_ms`` (the last candle a loss-streak pause blocks entries on) and
+    ``consecutive_losses`` (reported back as telemetry only).
     """
     if len(df) == 0:
         raise ValueError("No candles to evaluate")
@@ -462,6 +656,16 @@ def evaluate_live_signal(
         watermark = max(watermark, reference_price) if current_side == "long" \
             else min(watermark, reference_price)
 
+    # Engine v7 state of the open position and of the loss-streak pause.
+    moves_stop = partial_tp_moves_stop(config)
+    ptp_taken = bool(partial_tp_taken) and current_side is not None
+    be_forced = ptp_taken and moves_stop
+    ptp_level = (
+        partial_tp_price(config, current_side, entry_price, atr_now=atr_now)
+        if current_side is not None and entry_price and not ptp_taken else None
+    )
+    pause_left = loss_pause_remaining(loss_pause_until_candle_ms, last_closed_ms, tf_ms)
+
     def decide(
         action: LiveAction,
         reason: str,
@@ -479,19 +683,25 @@ def evaluate_live_signal(
             "open_long", "open_short", "flip_long_to_short", "flip_short_to_long",
         ) else entry_price
         # Profit-lock telemetry only describes a position that stays open on this tick: a close or
-        # a flip has no level left to protect, and an entry has not filled yet.
+        # a flip has no level left to protect, and an entry has not filled yet. A scale-out keeps
+        # the runner open, so it reports the stop that guards the runner *after* the partial.
+        stays_open = action in ("hold", "scale_out_long", "scale_out_short")
+        forced = be_forced or (moves_stop and action in ("scale_out_long", "scale_out_short"))
         be_px = adv_px = None
-        if action == "hold" and current_side is not None and entry_price:
+        if stays_open and current_side is not None and entry_price:
             be_px = _breakeven_level(
                 entry_price, watermark or entry_price, config.breakeven_trigger_pct or 0.0,
-                float(config.breakeven_offset_pct or 0.0), current_side,
+                float(config.breakeven_offset_pct or 0.0), current_side, force_armed=forced,
             )
             adv_px, _reason = _adverse_level(
                 config, current_side, entry_price, watermark or entry_price, atr_now,
-                _leverage(config.leverage),
+                _leverage(config.leverage), be_forced=forced,
             )
         coin = getattr(config, "coin", "BTC")
         ref_px = round_price(reference_price, coin)
+        size_pct = None
+        if action in ("open_long", "open_short", "flip_long_to_short", "flip_short_to_long"):
+            size_pct = round(effective_size_pct(config, side, reference_price, closed_df, atr_now), 4)
         return LiveSignalDecision(
             action=action,
             reason=reason,
@@ -506,6 +716,13 @@ def evaluate_live_signal(
             indicators_snapshot=_snapshot(closed_df, last, coin=coin),
             active_entry_sides=active_entry_sides,
             remaining_reset_sides=remaining_reset_sides,
+            effective_size_pct=size_pct,
+            partial_tp_price=(round_price(ptp_level, coin) if ptp_level is not None
+                              and stays_open else None),
+            partial_tp_taken=ptp_taken,
+            consecutive_losses=max(int(consecutive_losses or 0), 0),
+            loss_pause_active=pause_left > 0,
+            loss_pause_remaining_candles=pause_left,
         )
 
     # Protective exits (and emergency news-shock exits) run on every tick, idempotent or not.
@@ -513,6 +730,7 @@ def evaluate_live_signal(
     if current_side is not None and entry_price:
         protective = protective_exit_reason(
             config, current_side, entry_price, watermark or entry_price, reference_price, atr_now,
+            be_forced=be_forced,
         )
         if protective is None and news_exit_score > 0.0:
             c_sent = float(closed_df["news_sentiment"].iloc[last]) if "news_sentiment" in closed_df.columns else 0.0
@@ -528,10 +746,19 @@ def evaluate_live_signal(
             elif current_side == "short" and max(c_sent, c_shock, l_sent, l_shock) >= news_exit_score:
                 protective = "news_shock"
 
+    # Partial take profit (engine v7): judged on the live price on every tick, exactly like a stop,
+    # but only while nothing closes the whole position on this tick — a full exit takes it all.
+    partial_hit = protective is None and ptp_level is not None and (
+        reference_price >= ptp_level if current_side == "long" else reference_price <= ptp_level
+    )
+    scale_out: LiveAction = "scale_out_long" if current_side == "long" else "scale_out_short"
+
     already_evaluated = last_candle_ms is not None and last_closed_ms <= int(last_candle_ms)
     if already_evaluated:
         if protective:
             return decide("close_long" if current_side == "long" else "close_short", protective)
+        if partial_hit:
+            return decide(scale_out, "partial_tp")
         return decide("hold", "already_evaluated")
 
     verdict = _run_state_machine(closed_df, config, current_side)
@@ -573,6 +800,14 @@ def evaluate_live_signal(
             side for side in ("long", "short")
             if side in awaiting and (long_raw if side == "long" else short_raw)
         )
+        if pause_left > 0:
+            # Engine v7 loss-streak pause, checked before the cooldown as ``can_open`` does.
+            return decide(
+                "hold",
+                f"loss_pause ({pause_left} candle{'s' if pause_left != 1 else ''} left)",
+                active_entry_sides=active_sides,
+                remaining_reset_sides=remaining_reset,
+            )
         if cooldown > 0 and last_exit_candle_ms is not None:
             # ``backtester.can_open``: ``i - last_exit_index > cooldown``, so the exit candle
             # itself counts as elapsed 0 and the gate opens on elapsed == cooldown + 1.
@@ -634,7 +869,10 @@ def evaluate_live_signal(
     # is ``i - i > cooldown`` — false for any cooldown at all. A reversal therefore only exists
     # when the strategy has no cooldown; otherwise the position merely closes and the flat branch
     # above serves out the wait. At ``cooldown == 0`` this is the previous behaviour exactly.
-    can_flip = flip_fired and cooldown == 0
+    # A loss-streak pause already running (a venue position adopted mid-pause) gates it the same
+    # way; a pause the close leg itself triggers is caught by the runner, which knows the P&L.
+    reverse_ok = cooldown == 0 and pause_left == 0
+    can_flip = flip_fired and reverse_ok
     if verdict.exit[current_side]:
         return decide(flip_action if can_flip else close_action, exit_reason)
     # Time stop: exit at candle close once the position has been held for ``time_stop_candles`` bars.
@@ -647,5 +885,7 @@ def evaluate_live_signal(
     if flip_fired and not verdict.has_exit_rules[current_side]:
         # With no exit rules of its own, the opposite entry signal *is* this side's exit — the
         # cooldown gates the reversal into the opposite side, never the exit.
-        return decide(flip_action if cooldown == 0 else close_action, entry_reason)
+        return decide(flip_action if reverse_ok else close_action, entry_reason)
+    if partial_hit:
+        return decide(scale_out, "partial_tp")
     return decide("hold", "no_signal")

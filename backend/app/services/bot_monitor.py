@@ -35,6 +35,7 @@ from app.models_bots import (
     BotChartResponse,
     BotMonitorResponse,
     BotPerformance,
+    EngineV7State,
     ExecutionHealth,
     MissedTradeRecord,
     MonitorAlert,
@@ -58,6 +59,7 @@ from app.services.backtester import (
 )
 from app.services.bot_runner import (
     LIVE_MODES,
+    EngineState,
     _awaiting_reset_sides,
     _last_entry_time_ms,
     _last_exit_candle_ms,
@@ -65,6 +67,7 @@ from app.services.bot_runner import (
     _parse_iso_ms,
     bot_coin,
     bot_config,
+    engine_state_of,
     get_runner,
     lookback_days,
 )
@@ -87,6 +90,11 @@ from app.services.live_signals import (
     _adverse_level,
     candle_open_ms,
     closed_candles,
+    effective_size_pct,
+    loss_pause_remaining,
+    partial_tp_fraction,
+    partial_tp_moves_stop,
+    partial_tp_price,
     stop_loss_price,
     take_profit_price,
 )
@@ -326,8 +334,11 @@ def _shadow_parity(bot: dict, config, closed_df, closed_times, window_start_ms: 
 
     expected: list[tuple[str, str, int | None, float, str | None]] = []
     for trade in trades:
-        expected.append(("open", trade.side, _parse_iso_ms(trade.entry_date),
-                         trade.entry_price, trade.entry_reason))
+        # An Engine v7 partial take profit is a trade record of its own, but only its *exit* is
+        # an order: its entry is the very entry its runner's record already expects.
+        if trade.exit_reason != "partial_tp":
+            expected.append(("open", trade.side, _parse_iso_ms(trade.entry_date),
+                             trade.entry_price, trade.entry_reason))
         if trade.exit_reason != "end_of_data":
             expected.append(("close", trade.side, _parse_iso_ms(trade.exit_date),
                              trade.exit_price, trade.exit_reason))
@@ -631,10 +642,21 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
             for rule in getattr(config, attribute) or []:
                 rules.append(_rule_progress(section, rule, closed_df, last_index, current_price))
 
+    engine_state = engine_state_of(bot)
     protection = _protection_levels(
         config, bot, position_side, entry_price, watermark, current_price, closed_df, last_index,
-        leverage, native_sl_price, coin=coin,
+        leverage, native_sl_price, coin=coin, engine=engine_state,
     )
+    engine = _engine_snapshot(config, bot, engine_state, position_side, current_price, closed_df,
+                              last_index, latest_closed_candle_ms, tf_ms, coin)
+    if engine.loss_pause_active and position_side is None:
+        alerts.append(MonitorAlert(
+            severity="info", code="loss_pause",
+            title=f"Loss-streak pause: {engine.loss_pause_remaining_candles} candle(s) left",
+            detail=(f"{engine.max_consecutive_losses_pause} losing positions in a row paused new "
+                    f"entries for {engine.loss_pause_candles} {config.timeframe} candles; exits "
+                    f"and protective stops keep running."),
+        ))
     progress = StrategyProgress(
         coin=coin,
         btc_price=round_price(current_price, coin) if current_price else None,
@@ -668,14 +690,20 @@ def build_bot_monitor(bot: dict, store: BotStore, now_ms: int | None = None,
         parity=parity,
         progress=progress,
         performance=performance,
+        engine=engine,
     )
 
 
 def _protection_levels(config, bot: dict, side: str | None, entry_price: float | None,
                        watermark: float | None, current_price: float | None,
                        closed_df, last_index: int, leverage: float,
-                       native_sl_price: float | None, coin: str = "BTC") -> ProtectionLevels:
-    """Every level that can close the open position, priced off the live market."""
+                       native_sl_price: float | None, coin: str = "BTC",
+                       engine: EngineState | None = None) -> ProtectionLevels:
+    """Every level that can close the open position, priced off the live market.
+
+    ``engine`` carries the Engine v7 state: a partial take profit already taken with
+    ``partial_tp_move_sl_to_be`` keeps the runner's breakeven stop armed whatever the trigger.
+    """
     levels = ProtectionLevels(
         entry_price=entry_price,
         current_price=round_price(current_price, coin) if current_price else None,
@@ -705,10 +733,17 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
     sign = 1.0 if side == "long" else -1.0
     trigger_pct = float(config.breakeven_trigger_pct or 0.0)
     offset_pct = float(config.breakeven_offset_pct or 0.0)
-    armed_level = _breakeven_level(entry_price, mark, trigger_pct, offset_pct, side)
-    effective, _reason = _adverse_level(config, side, entry_price, mark, atr_now, leverage)
+    taken = bool(engine is not None and engine.partial_tp_taken)
+    be_forced = taken and partial_tp_moves_stop(config)
+    armed_level = _breakeven_level(entry_price, mark, trigger_pct, offset_pct, side,
+                                   force_armed=be_forced)
+    effective, _reason = _adverse_level(config, side, entry_price, mark, atr_now, leverage,
+                                        be_forced=be_forced)
 
     levels.watermark = _round(mark, coin)
+    if not taken:
+        levels.partial_tp_price = _round(
+            partial_tp_price(config, side, entry_price, atr_now=atr_now), coin)
     levels.stop_loss_price = _round(stop_loss_price(config, side, entry_price, atr_now=atr_now), coin)
     levels.take_profit_price = _round(take_profit_price(config, side, entry_price, atr_now=atr_now), coin)
     levels.trailing_stop_price = _round(_trailing_level(
@@ -724,7 +759,56 @@ def _protection_levels(config, bot: dict, side: str | None, entry_price: float |
         moved_pct = (mark / entry_price - 1.0) * 100.0 * sign
         levels.breakeven_progress_pct = round(
             min(100.0, max(0.0, moved_pct / trigger_pct * 100.0)), 2)
+    if be_forced:
+        # Armed by the partial take profit itself, not by the trigger.
+        levels.breakeven_lock_price = _round(entry_price * (1.0 + sign * offset_pct / 100.0), coin)
+        levels.breakeven_armed = True
+        levels.breakeven_progress_pct = 100.0
     return levels
+
+
+def _engine_snapshot(config, bot: dict, engine: EngineState, side: str | None,
+                     current_price: float | None, closed_df, last_index: int,
+                     latest_closed_candle_ms: int, tf_ms: int, coin: str) -> EngineV7State:
+    """Engine v7 sizing / partial take profit / loss-pause state, for the dashboard."""
+    ptp_pct = float(getattr(config, "partial_tp_pct", None) or 0.0)
+    atr_now = None
+    column = f"atr_{config.trailing_stop_atr_period}"
+    if closed_df is not None and last_index >= 0 and column in closed_df.columns:
+        atr_now = _finite(closed_df[column].iloc[last_index])
+    size_pct = engine.entry_size_pct if side else None
+    if side is None and current_price:
+        # Flat: what the next entry would commit if it fired on the latest closed candle.
+        next_side = "short" if config.direction == "short" else "long"
+        try:
+            size_pct = round(effective_size_pct(config, next_side, float(current_price),
+                                                closed_df, atr_now), 4)
+        except Exception as exc:  # noqa: BLE001 - a preview must never break the monitor
+            log.debug("Monitor sizing preview unavailable: %s", exc)
+    level = None
+    entry = _finite(bot.get("entry_price"))
+    if side and entry and not engine.partial_tp_taken:
+        level = _round(partial_tp_price(config, side, entry, atr_now=atr_now), coin)
+    remaining = loss_pause_remaining(engine.loss_pause_until_candle_ms, latest_closed_candle_ms,
+                                     tf_ms)
+    return EngineV7State(
+        sizing_mode=str(getattr(config, "sizing_mode", "fixed_pct") or "fixed_pct"),
+        effective_size_pct=size_pct,
+        partial_tp_enabled=ptp_pct > 0,
+        partial_tp_pct=ptp_pct or None,
+        partial_tp_size_pct=round(partial_tp_fraction(config) * 100.0, 4) if ptp_pct > 0 else None,
+        partial_tp_move_sl_to_be=partial_tp_moves_stop(config),
+        partial_tp_price=level,
+        partial_tp_taken=bool(side and engine.partial_tp_taken),
+        position_realized_pnl_usd=round(engine.position_realized_pnl_usd, 2) if side else 0.0,
+        consecutive_losses=engine.consecutive_losses,
+        max_consecutive_losses_pause=max(int(config.max_consecutive_losses_pause or 0), 0),
+        loss_pause_candles=max(int(config.loss_pause_candles or 0), 0),
+        loss_pause_active=remaining > 0,
+        loss_pause_remaining_candles=remaining,
+        loss_pause_until_candle_ms=engine.loss_pause_until_candle_ms,
+        loss_pauses=engine.loss_pauses,
+    )
 
 
 def _round(value: float | None, coin: str | None = None) -> float | None:
@@ -807,7 +891,7 @@ def build_bot_chart(bot: dict, store: BotStore, bars: int = 180,
     levels = _protection_levels(
         config, bot, position_side, entry_price, watermark, current_price,
         full_df if on_strategy_tf else None, len(full_df) - 1 if on_strategy_tf else -1,
-        _leverage(config.leverage), native_sl_price, coin=coin,
+        _leverage(config.leverage), native_sl_price, coin=coin, engine=engine_state_of(bot),
     )
 
     # Recent executed orders for this mode that fall inside the visible candle range.

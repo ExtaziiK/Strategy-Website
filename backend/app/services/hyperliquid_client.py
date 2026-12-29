@@ -16,6 +16,7 @@ message leaving this module goes through :meth:`HyperliquidBroker._safe` first.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
@@ -266,6 +267,51 @@ def order_size_btc(notional_usd: float, price: float, sz_decimals: int) -> float
     return size
 
 
+@dataclass
+class PartialClosePlan:
+    """How a partial take profit can actually be executed on a venue with a lot size and minimum.
+
+    ``size_btc`` is the lot-rounded slice to close (the whole position when ``full_close``);
+    ``note`` explains any departure from the configured fraction, for the order row and the event.
+    """
+
+    size_btc: float
+    full_close: bool
+    note: str | None = None
+
+
+def plan_partial_close(position_size: float, fraction: float, price: float,
+                       sz_decimals: int) -> PartialClosePlan:
+    """Lot-rounded slice for scaling ``fraction`` of a position out at ``price``.
+
+    Both legs have to clear Hyperliquid's ``MIN_NOTIONAL_USD``. A slice that rounds below the
+    minimum is raised to the smallest legal slice (closing more than configured only ever
+    *reduces* risk). When the runner that would remain cannot clear the minimum, the position is
+    closed in full instead of leaving an unmanageable sliver.
+    """
+    size = float(position_size)
+    step = 10.0 ** -int(sz_decimals)
+    if not (size > 0 and price > 0):
+        return PartialClosePlan(size_btc=size, full_close=True,
+                                note="no live price to size the partial take profit")
+    slice_size = round(size * min(max(float(fraction), 0.0), 1.0), sz_decimals)
+    note = None
+    if slice_size * price < MIN_NOTIONAL_USD:
+        # The smallest lot-rounded size worth at least the venue minimum.
+        min_slice = round(math.ceil(MIN_NOTIONAL_USD / price / step - 1e-9) * step, sz_decimals)
+        if min_slice > slice_size:
+            note = (f"the {fraction * 100:g}% slice (${slice_size * price:,.2f}) is below "
+                    f"Hyperliquid's ${MIN_NOTIONAL_USD:,.0f} minimum; closing the minimum "
+                    f"legal size instead")
+            slice_size = min_slice
+    remaining = round(size - slice_size, sz_decimals)
+    if remaining <= 0 or remaining * price < MIN_NOTIONAL_USD:
+        reason = (f"the runner left after the partial (${max(remaining, 0.0) * price:,.2f}) would "
+                  f"be below Hyperliquid's ${MIN_NOTIONAL_USD:,.0f} minimum; closing 100% instead")
+        return PartialClosePlan(size_btc=size, full_close=True, note=reason)
+    return PartialClosePlan(size_btc=slice_size, full_close=False, note=note)
+
+
 def liquidation_price(side: str, entry_price: float, leverage: float) -> float | None:
     """Isolated liquidation level, or None at 1x. Delegates to the backtester's formula."""
     if not entry_price > 0:
@@ -326,8 +372,20 @@ class ExecutionBroker:
     ) -> OrderExecutionResult:
         raise NotImplementedError
 
+    def reduce_position(
+        self, size_btc: float, slippage_pct: float, position: PositionSnapshot | None = None,
+    ) -> OrderExecutionResult:
+        """Reduce-only market close of ``size_btc`` of the open position (a partial take profit).
+
+        ``size_btc`` must already be lot-rounded and leave a runner (see
+        :func:`plan_partial_close`). The result is an ``action="close"`` of that slice; the
+        position keeps its entry price, leverage and liquidation level.
+        """
+        raise NotImplementedError
+
     def sync_stop_loss(
-        self, side: Side, size_btc: float, trigger_px: float, tp_price: float | None = None,
+        self, side: Side, size_btc: float, trigger_px: float | None,
+        tp_price: float | None = None,
     ) -> list[str]:
         """Move the venue-side stop loss of an open position to ``trigger_px``.
 
@@ -483,6 +541,53 @@ class PaperBroker(ExecutionBroker):
             notional_usd=round(pos.size_btc * price, 2),
             fee_usd=round(exit_fee, 4),
             realized_pnl_usd=round(proceeds - pos.margin_usd, 2),
+            cash_usd=round(self.cash_usd, 2),
+        )
+
+    def reduce_position(
+        self, size_btc: float, slippage_pct: float, position: PositionSnapshot | None = None,
+    ) -> OrderExecutionResult:
+        """Close ``size_btc`` of the position at the mid, mirroring ``backtester.partial_close``.
+
+        The slice takes its pro-rata share of the margin and of the entry fee already paid and pays
+        its own exit fee; the runner keeps the rest of both, plus the entry price, the leverage and
+        the liquidation level. The realised P&L is therefore fee-inclusive, like a full close.
+        """
+        pos = self.position or position
+        if pos is None:
+            return OrderExecutionResult(
+                action="close", side="long", size_btc=0.0, avg_price=0.0,
+                notional_usd=0.0, fee_usd=0.0, status="no_position",
+                cash_usd=round(self.cash_usd, 2),
+            )
+        size = min(max(float(size_btc), 0.0), pos.size_btc)
+        if not 0 < size < pos.size_btc:
+            raise BrokerOrderError("A partial close must leave part of the paper position open")
+        price = self.btc_mid_price()
+        frac = size / pos.size_btc
+        margin = pos.margin_usd * frac
+        entry_fee = pos.entry_fee_usd * frac
+        exit_fee = size * price * self.fee_rate
+        proceeds = max(0.0, margin - entry_fee + signed_pnl(pos.side, pos.entry_price, price, size)
+                       - exit_fee)
+        self.cash_usd += proceeds
+        self.position = PositionSnapshot(
+            side=pos.side,
+            size_btc=pos.size_btc - size,
+            entry_price=pos.entry_price,
+            leverage=pos.leverage,
+            liquidation_price=pos.liquidation_price,
+            margin_usd=pos.margin_usd - margin,
+            entry_fee_usd=pos.entry_fee_usd - entry_fee,
+        )
+        return OrderExecutionResult(
+            action="close",
+            side=pos.side,
+            size_btc=size,
+            avg_price=price,
+            notional_usd=round(size * price, 2),
+            fee_usd=round(exit_fee, 4),
+            realized_pnl_usd=round(proceeds - margin, 2),
             cash_usd=round(self.cash_usd, 2),
         )
 
@@ -745,13 +850,16 @@ class HyperliquidBroker(ExecutionBroker):
         return self.cancel_triggers()
 
     def sync_stop_loss(
-        self, side: Side, size_btc: float, trigger_px: float, tp_price: float | None = None,
+        self, side: Side, size_btc: float, trigger_px: float | None,
+        tp_price: float | None = None,
     ) -> list[str]:
         """Ratchet the native reduce-only stop loss of an open position to ``trigger_px``.
 
         Hyperliquid has no "amend trigger" call, so the resting triggers for this coin are
         cancelled and re-placed. ``tp_price`` is re-placed alongside it, because cancelling clears
         the take profit too and a tightened stop must never cost the position its native TP.
+        Both are sized ``size_btc``, which is also how a partial take profit re-sizes them to the
+        runner. A ``None`` level is simply not re-placed.
         """
         warnings = self.cancel_triggers()
         for level, kind in ((trigger_px, "sl"), (tp_price, "tp")):
@@ -861,6 +969,44 @@ class HyperliquidBroker(ExecutionBroker):
             realized_pnl_usd=round(realized, 2),
             order_ref=str(oid) if oid is not None else None,
             warnings=warnings,
+        )
+
+    def reduce_position(
+        self, size_btc: float, slippage_pct: float, position: PositionSnapshot | None = None,
+    ) -> OrderExecutionResult:
+        """Reduce-only IOC market close of ``size_btc`` (a partial take profit).
+
+        The resting native SL/TP triggers are left alone: they are still sized for the whole
+        position, and the runner re-sizes them to what remains right after this fills (cancelling
+        first would leave the position unprotected if the slice were then rejected). Never
+        retried automatically, like every other order.
+        """
+        size = round(float(size_btc), self.get_sz_decimals())
+        if not size > 0:
+            raise BrokerOrderError("Nothing to close: the partial size rounds to zero")
+        response = self._call("Scaling out of the position", self.exchange().market_close,
+                              self.coin, sz=size, px=None, slippage=slippage_pct / 100.0)
+        if response is None:
+            # market_close returns None when the venue reports no position for this coin at all.
+            return OrderExecutionResult(
+                action="close", side=(position.side if position else "long"), size_btc=0.0,
+                avg_price=0.0, notional_usd=0.0, fee_usd=0.0, status="no_position",
+            )
+        filled_size, avg_price, oid = self._parse_fill("Scaling out of the position", response)
+        filled_size = filled_size or size
+        fee = filled_size * avg_price * TAKER_FEE_RATE
+        realized = 0.0
+        if position is not None and position.entry_price > 0:
+            realized = signed_pnl(position.side, position.entry_price, avg_price, filled_size) - fee
+        return OrderExecutionResult(
+            action="close",
+            side=(position.side if position else "long"),
+            size_btc=filled_size,
+            avg_price=avg_price,
+            notional_usd=round(filled_size * avg_price, 2),
+            fee_usd=round(fee, 4),
+            realized_pnl_usd=round(realized, 2),
+            order_ref=str(oid) if oid is not None else None,
         )
 
 

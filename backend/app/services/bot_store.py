@@ -9,6 +9,19 @@ backend is reported as ``storage_backend`` by ``GET /bots/status``.
 
 Both backends return identical row dicts — JSON columns are parsed and booleans normalised — so
 nothing above this module needs to know which one is live.
+
+Engine v7 runtime state (partial take profit, loss streak, loss pause) lives in one JSON column,
+``trading_bots.engine_state``, so it is written in the very same row update as the position it
+describes. Adding it never needs downtime:
+
+- **SQLite** gains the column automatically (an additive ``ALTER TABLE`` on first connect), so an
+  existing ``bots.db`` keeps working untouched.
+- **Supabase** gains it with the optional ``deploy/supabase/004_engine_v7_bot_state.sql``. Until
+  that runs, the store notices the missing column on the first write, keeps every other column on
+  the row as usual and checkpoints the state into ``bot_events`` (kind ``engine_state``) instead;
+  :meth:`BotStore.get_bot` reads it back from there. Once the migration is applied the column takes
+  over, and a row whose column is still ``NULL`` keeps reading the last checkpoint, so no state is
+  lost across the upgrade either.
 """
 from __future__ import annotations
 
@@ -17,7 +30,7 @@ import logging
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.config import settings
@@ -35,6 +48,14 @@ HISTORY_LIMIT = 200  # orders / events returned per bot, newest first
 # PostgREST / Postgres signatures for "the migration has not been run yet".
 _MISSING_TABLE_MARKERS = ("pgrst205", "pgrst202", "42p01", "could not find the table",
                           "does not exist", "undefined_table")
+# ...and for "this column has not been added yet" (PostgREST's schema cache / Postgres itself).
+_MISSING_COLUMN_MARKERS = ("pgrst204", "42703", "could not find", "does not exist",
+                           "schema cache", "undefined_column")
+
+# Engine v7 runtime state of a bot (see the module docstring). Without its migration on Supabase
+# the state is checkpointed as a ``bot_events`` row of this kind instead.
+ENGINE_STATE_FIELD = "engine_state"
+ENGINE_STATE_EVENT = "engine_state"
 
 BOT_FIELDS = (
     "id", "name", "strategy_id", "mode", "status", "config",
@@ -44,7 +65,7 @@ BOT_FIELDS = (
     "position_margin_usd", "position_entry_fee_usd", "liquidation_price",
     "last_candle_ms", "realized_pnl_usd", "daily_pnl_usd", "daily_pnl_date",
     "paper_equity_usd", "consecutive_errors", "last_error", "last_signal_summary",
-    "last_heartbeat_at", "created_at", "updated_at",
+    "last_heartbeat_at", "created_at", "updated_at", ENGINE_STATE_FIELD,
 )
 ORDER_FIELDS = (
     "id", "bot_id", "created_at", "mode", "action", "side", "size_btc", "price",
@@ -84,7 +105,7 @@ _ORDER_DEFAULTS = {
     "status": "filled",
 }
 
-_JSON_FIELDS = {BOTS_TABLE: ("config",), EVENTS_TABLE: ("data",)}
+_JSON_FIELDS = {BOTS_TABLE: ("config", ENGINE_STATE_FIELD), EVENTS_TABLE: ("data",)}
 _BOOL_FIELDS = {BOTS_TABLE: ("sync_native_sl_tp",)}
 _FIELDS = {
     BOTS_TABLE: BOT_FIELDS,
@@ -126,7 +147,8 @@ CREATE TABLE IF NOT EXISTS {BOTS_TABLE} (
     last_signal_summary   TEXT,
     last_heartbeat_at     TEXT,
     created_at            TEXT NOT NULL,
-    updated_at            TEXT NOT NULL
+    updated_at            TEXT NOT NULL,
+    engine_state          TEXT
 );
 CREATE TABLE IF NOT EXISTS {ORDERS_TABLE} (
     seq              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,14 +190,36 @@ CREATE TABLE IF NOT EXISTS {WALLETS_TABLE} (
 );
 """
 
+# Columns added after a table first shipped. ``CREATE TABLE IF NOT EXISTS`` never touches a file
+# that already exists, so each one is added in place on first connect (additive, nullable only).
+_SQLITE_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    BOTS_TABLE: ((ENGINE_STATE_FIELD, "TEXT"),),
+}
+
 
 class BotStoreError(RuntimeError):
     """The bot state could not be read or written."""
 
 
+_clock_lock = threading.Lock()
+_last_now: datetime | None = None
+
+
 def now_iso() -> str:
-    """UTC timestamp with microseconds, so it sorts lexicographically."""
-    return datetime.now(timezone.utc).isoformat()
+    """UTC timestamp with microseconds, so it sorts lexicographically.
+
+    Strictly increasing within the process: some clocks (Windows) only tick every few
+    milliseconds, and rows written in one tick must keep their order on Supabase, which sorts
+    events by ``created_at`` alone (SQLite also has its ``seq`` tiebreaker). Always printed with
+    all six fractional digits, so the text sort agrees with the time sort.
+    """
+    global _last_now
+    with _clock_lock:
+        now = datetime.now(timezone.utc)
+        if _last_now is not None and now <= _last_now:
+            now = _last_now + timedelta(microseconds=1)
+        _last_now = now
+    return now.isoformat(timespec="microseconds")
 
 
 def new_id() -> str:
@@ -185,6 +229,12 @@ def new_id() -> str:
 def _is_missing_table(exc: BaseException) -> bool:
     text = str(exc).lower()
     return any(marker in text for marker in _MISSING_TABLE_MARKERS)
+
+
+def _is_missing_engine_state_column(exc: BaseException) -> bool:
+    """True when a write failed only because ``trading_bots.engine_state`` does not exist yet."""
+    text = str(exc).lower()
+    return ENGINE_STATE_FIELD in text and any(marker in text for marker in _MISSING_COLUMN_MARKERS)
 
 
 def _normalize(table: str, row: dict) -> dict:
@@ -201,6 +251,16 @@ def _normalize(table: str, row: dict) -> dict:
         if out.get(key) is not None:
             out[key] = bool(out[key])
     return out
+
+
+def _add_missing_sqlite_columns(conn: sqlite3.Connection) -> None:
+    """Additive in-place migration of a SQLite file created by an older version of this module."""
+    for table, columns in _SQLITE_ADDED_COLUMNS.items():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, declaration in columns:
+            if name not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+                log.info("Trading bots: added column %s.%s to the SQLite store", table, name)
 
 
 def _encode(table: str, payload: dict) -> dict:
@@ -223,6 +283,9 @@ class BotStore:
         self._db_path = Path(db_path) if db_path else None
         self._backend: str | None = None
         self._sqlite_ready = False
+        # Whether Supabase's ``trading_bots`` has the ``engine_state`` column: None until a write
+        # finds out, False once one was rejected for lacking it (then the event trail is used).
+        self._engine_state_column: bool | None = None
 
     # -- backend selection ------------------------------------------------
     @property
@@ -274,6 +337,7 @@ class BotStore:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with sqlite3.connect(path) as setup:
                     setup.executescript(_SCHEMA)
+                    _add_missing_sqlite_columns(setup)
                 self._sqlite_ready = True
         conn = sqlite3.connect(path, timeout=15.0)
         conn.row_factory = sqlite3.Row
@@ -312,8 +376,34 @@ class BotStore:
     def _fail(self, what: str, exc: BaseException) -> BotStoreError:
         return BotStoreError(f"{what}: {exc}")
 
+    # -- engine state (Supabase without migration 004) ----------------------
+    def _note_missing_engine_state_column(self) -> None:
+        if self._engine_state_column is not False:
+            log.warning(
+                "Trading bots: trading_bots.engine_state is missing on Supabase; Engine v7 state is "
+                "checkpointed in bot_events until deploy/supabase/004_engine_v7_bot_state.sql runs",
+            )
+        self._engine_state_column = False
+
+    def _checkpoint_engine_state(self, bot_id: str, state: dict | None) -> None:
+        """Record the state in the event trail, for a Supabase project without the column."""
+        self.add_event(bot_id, ENGINE_STATE_EVENT, "Engine v7 runtime state checkpoint",
+                       data={ENGINE_STATE_FIELD: dict(state or {})})
+
+    def _checkpointed_engine_state(self, bot_id: str) -> dict | None:
+        """The newest checkpointed state of one bot, or None when it never wrote one."""
+        rows = self.list_events(bot_id, limit=1, kinds=(ENGINE_STATE_EVENT,))
+        state = ((rows[0].get("data") or {}) if rows else {}).get(ENGINE_STATE_FIELD)
+        return dict(state) if isinstance(state, dict) else None
+
     # -- bots ---------------------------------------------------------------
     def list_bots(self) -> list[dict]:
+        """Every bot, newest first.
+
+        ``engine_state`` is reported as stored on the row only; on a Supabase project still waiting
+        for migration 004 it is None here. Only :meth:`get_bot` resolves the authoritative state,
+        which is what everything that trades on it (the runner, the monitor) reads.
+        """
         backend, client = self._resolve()
         if backend == "supabase":
             try:
@@ -330,7 +420,15 @@ class BotStore:
                 rows = client.table(BOTS_TABLE).select("*").eq("id", bot_id).limit(1).execute().data or []
             except Exception as exc:
                 raise self._fail("Failed to load the bot", exc) from exc
-            return _normalize(BOTS_TABLE, rows[0]) if rows else None
+            if not rows:
+                return None
+            bot = _normalize(BOTS_TABLE, rows[0])
+            if bot.get(ENGINE_STATE_FIELD) is None:
+                # No column yet (or one added after this bot last checkpointed): the event trail
+                # holds the state. A read failure propagates, so a tick never trades on a state
+                # it could not load.
+                bot[ENGINE_STATE_FIELD] = self._checkpointed_engine_state(bot_id)
+            return bot
         rows = self._sqlite_select(BOTS_TABLE, where="id = ?", params=(bot_id,), limit=1)
         return rows[0] if rows else None
 
@@ -339,15 +437,30 @@ class BotStore:
         for key, default in _BOT_DEFAULTS.items():
             if row.get(key) is None:
                 row[key] = default
+        row[ENGINE_STATE_FIELD] = dict(record.get(ENGINE_STATE_FIELD) or {})
         row["id"] = row.get("id") or new_id()
         row["created_at"] = row.get("created_at") or now_iso()
         row["updated_at"] = row["created_at"]
         backend, client = self._resolve()
         if backend == "supabase":
+            payload = dict(row)
+            if self._engine_state_column is False:
+                payload.pop(ENGINE_STATE_FIELD)
             try:
-                client.table(BOTS_TABLE).insert(row).execute()
+                client.table(BOTS_TABLE).insert(payload).execute()
             except Exception as exc:
-                raise self._fail("Failed to create the bot", exc) from exc
+                if ENGINE_STATE_FIELD not in payload or not _is_missing_engine_state_column(exc):
+                    raise self._fail("Failed to create the bot", exc) from exc
+                # Nothing was inserted: the row was rejected as a whole for naming the column.
+                self._note_missing_engine_state_column()
+                payload.pop(ENGINE_STATE_FIELD)
+                try:
+                    client.table(BOTS_TABLE).insert(payload).execute()
+                except Exception as retry_exc:
+                    raise self._fail("Failed to create the bot", retry_exc) from retry_exc
+            if ENGINE_STATE_FIELD not in payload and row[ENGINE_STATE_FIELD]:
+                # A bot created with state of its own (a copy, an import) keeps it in the trail.
+                self._checkpoint_engine_state(row["id"], row[ENGINE_STATE_FIELD])
         else:
             encoded = _encode(BOTS_TABLE, row)
             columns = list(encoded)
@@ -359,15 +472,37 @@ class BotStore:
         return _normalize(BOTS_TABLE, row)
 
     def update_bot(self, bot_id: str, patch: dict) -> dict | None:
-        """Apply a partial update and return the stored bot."""
+        """Apply a partial update and return the stored bot.
+
+        An ``engine_state`` in the patch lands in the same row update as everything else. On a
+        Supabase project without that column the rest of the row is still updated, and the state
+        is checkpointed in the event trail right after it.
+        """
         payload = {key: value for key, value in patch.items() if key in BOT_FIELDS and key != "id"}
         payload["updated_at"] = now_iso()
         backend, client = self._resolve()
         if backend == "supabase":
+            has_state = ENGINE_STATE_FIELD in payload
+            state = payload.pop(ENGINE_STATE_FIELD) if has_state else None
+            if has_state and self._engine_state_column is not False:
+                payload[ENGINE_STATE_FIELD] = dict(state or {})
             try:
                 client.table(BOTS_TABLE).update(payload).eq("id", bot_id).execute()
             except Exception as exc:
-                raise self._fail("Failed to update the bot", exc) from exc
+                if ENGINE_STATE_FIELD not in payload or not _is_missing_engine_state_column(exc):
+                    raise self._fail("Failed to update the bot", exc) from exc
+                # The statement is rejected as a whole, so nothing was written: retry without it.
+                self._note_missing_engine_state_column()
+                payload.pop(ENGINE_STATE_FIELD)
+                try:
+                    client.table(BOTS_TABLE).update(payload).eq("id", bot_id).execute()
+                except Exception as retry_exc:
+                    raise self._fail("Failed to update the bot", retry_exc) from retry_exc
+            else:
+                if ENGINE_STATE_FIELD in payload:
+                    self._engine_state_column = True
+            if has_state and ENGINE_STATE_FIELD not in payload:
+                self._checkpoint_engine_state(bot_id, state)
         else:
             encoded = _encode(BOTS_TABLE, payload)
             assignments = ", ".join(f"{c} = ?" for c in encoded)
@@ -451,18 +586,30 @@ class BotStore:
             )
         return _normalize(EVENTS_TABLE, row)
 
-    def list_events(self, bot_id: str, limit: int = HISTORY_LIMIT) -> list[dict]:
+    def list_events(self, bot_id: str, limit: int = HISTORY_LIMIT,
+                    kinds: tuple[str, ...] | list[str] | None = None) -> list[dict]:
+        """Newest-first events of one bot, optionally only those of the given ``kinds``.
+
+        ``kinds`` lets state that is written rarely (a position close, a network switch) be read
+        back reliably: an unfiltered window of the latest N events is mostly per-candle ``tick``
+        rows, which would push it out after a long enough flat stretch.
+        """
+        kind_list = list(dict.fromkeys(kinds)) if kinds else []
         backend, client = self._resolve()
         if backend == "supabase":
             try:
-                rows = (
-                    client.table(EVENTS_TABLE).select("*").eq("bot_id", bot_id)
-                    .order("created_at", desc=True).limit(limit).execute().data or []
-                )
+                query = client.table(EVENTS_TABLE).select("*").eq("bot_id", bot_id)
+                if kind_list:
+                    query = query.in_("kind", kind_list)
+                rows = query.order("created_at", desc=True).limit(limit).execute().data or []
             except Exception as exc:
                 raise self._fail("Failed to list events", exc) from exc
             return [_normalize(EVENTS_TABLE, row) for row in rows]
-        return self._sqlite_select(EVENTS_TABLE, where="bot_id = ?", params=(bot_id,),
+        where, params = "bot_id = ?", (bot_id,)
+        if kind_list:
+            where += f" AND kind IN ({', '.join('?' * len(kind_list))})"
+            params = (bot_id, *kind_list)
+        return self._sqlite_select(EVENTS_TABLE, where=where, params=params,
                                    order="created_at DESC, seq DESC", limit=limit)
 
     # -- wallets ------------------------------------------------------------

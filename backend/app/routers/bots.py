@@ -49,6 +49,7 @@ from app.services.bot_runner import (
     BotConfigError,
     BotConflictError,
     BotNotFound,
+    EngineState,
     TickOutcome,
     bot_coin,
     credentials_for,
@@ -117,6 +118,12 @@ def _outcome_response(outcome: TickOutcome) -> BotTickResponse:
             breakeven_armed=outcome.decision.breakeven_armed,
             effective_stop_price=outcome.decision.effective_stop_price,
             indicators_snapshot=outcome.decision.indicators_snapshot,
+            effective_size_pct=outcome.decision.effective_size_pct,
+            partial_tp_price=outcome.decision.partial_tp_price,
+            partial_tp_taken=outcome.decision.partial_tp_taken,
+            consecutive_losses=outcome.decision.consecutive_losses,
+            loss_pause_active=outcome.decision.loss_pause_active,
+            loss_pause_remaining_candles=outcome.decision.loss_pause_remaining_candles,
         )
     event = outcome.latest_event
     if event is None:
@@ -382,7 +389,11 @@ def update_bot(bot_id: str, payload: BotUpdate, auth: BotAuthDep) -> BotResponse
         if patch.get("mode") == "paper" and bot.get("mode") != "paper":
             # A bot moving to simulation needs a simulated balance to trade with.
             patch["paper_equity_usd"] = patch.get("capital_usd", bot.get("capital_usd") or 0.0)
-        updated = store.update_bot(bot_id, patch) or bot
+        store_patch = dict(patch)
+        if patch.get("mode") and patch["mode"] != bot.get("mode"):
+            # A new network starts a fresh Engine v7 loss streak, as the one-click switch does.
+            store_patch["engine_state"] = EngineState().to_dict()
+        updated = store.update_bot(bot_id, store_patch) or bot
         store.add_event(bot_id, "updated", f"Settings updated: {', '.join(sorted(patch))}",
                         data=patch)
     return _response(updated)

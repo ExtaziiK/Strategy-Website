@@ -1049,7 +1049,8 @@ def test_live_signals_evaluate_v7_rules(side):
     entry = float(df["close"].iloc[-10]) if side else None
     decision = evaluate_live_signal(df, V7_LIVE_CONFIG, side, entry, entry, None, now_ms=now_ms)
     assert decision.action in ("hold", "open_long", "open_short", "close_long", "close_short",
-                               "flip_long_to_short", "flip_short_to_long")
+                               "flip_long_to_short", "flip_short_to_long",
+                               "scale_out_long", "scale_out_short")
     for col in ("hma_55", "ema_slope_20", "keltner_width_20", "bb_width_20", "obv", "obv_ema_20"):
         assert col in decision.indicators_snapshot, col
     # The snapshot is computed on exactly the candles a backtest ending there would see.
