@@ -22,7 +22,7 @@ import { Icon } from "@/components/ui/icons";
 import { Spinner } from "@/components/ui/misc";
 import { ToggleChip } from "@/components/ui/segmented";
 import { botApi } from "@/lib/api";
-import type { BotChartResponse } from "@/lib/bot-types";
+import type { BotChartResponse, ProtectionLevels } from "@/lib/bot-types";
 import { coinMeta, priceMinMove } from "@/lib/coins";
 import { cn, errorMessage, formatDateUTC, formatPct, formatPrice, timeframeLabel } from "@/lib/format";
 import {
@@ -73,6 +73,40 @@ function nearestBarTime(times: number[], target: number): number | null {
   if (idx === 0) return times[0];
   if (idx >= times.length) return times[times.length - 1];
   return Math.abs(times[idx] - target) < Math.abs(times[idx - 1] - target) ? times[idx] : times[idx - 1];
+}
+
+/**
+ * The open position's protection levels as horizontal lines on the candle series. `refPrice` is
+ * the latest close, used to leave out a liquidation level too far away to be worth the scale.
+ */
+function drawProtectionLines(
+  candles: ISeriesApi<"Candlestick">,
+  lv: ProtectionLevels,
+  side: "long" | "short",
+  refPrice: number,
+): IPriceLine[] {
+  const lines: IPriceLine[] = [];
+  const addLine = (price: number | null | undefined, color: string, title: string, lineStyle: LineStyle) => {
+    if (!price || !Number.isFinite(price) || price <= 0) return;
+    lines.push(candles.createPriceLine({ price, color, lineWidth: THIN, lineStyle, axisLabelVisible: true, title }));
+  };
+  addLine(lv.entry_price, side === "long" ? CHART.buy : CHART.short, `${side.toUpperCase()} Entry`, LineStyle.Solid);
+  if (lv.breakeven_armed && lv.breakeven_lock_price) {
+    addLine(lv.breakeven_lock_price, CHART.breakevenStop, "Profit Lock", LineStyle.Dashed);
+  } else if (lv.breakeven_trigger_price) {
+    addLine(lv.breakeven_trigger_price, CHART.breakevenStop, "Lock Arms", LineStyle.Dotted);
+  }
+  if (lv.effective_stop_price && lv.effective_stop_price !== lv.breakeven_lock_price) {
+    addLine(lv.effective_stop_price, CHART.stopLoss, "Stop", LineStyle.Dashed);
+  }
+  // Engine v7 scale-out: the backend sends it only while still pending (null once taken), drawn
+  // softer than the full target so the two never read as one.
+  addLine(lv.partial_tp_price, CHART.partialTp, "Partial TP", LineStyle.LargeDashed);
+  if (lv.take_profit_price) addLine(lv.take_profit_price, CHART.takeProfit, "TP", LineStyle.Dashed);
+  if (lv.liquidation_price && Math.abs(lv.liquidation_price - refPrice) / refPrice < 0.28) {
+    addLine(lv.liquidation_price, CHART.down, "Liq", LineStyle.SparseDotted);
+  }
+  return lines;
 }
 
 export default function BotLiveChart({ botId, token, strategyTimeframe, refreshNonce }: Props) {
@@ -267,40 +301,8 @@ export default function BotLiveChart({ botId, token, strategyTimeframe, refreshN
     markersApiRef.current = markersApi;
 
     // Active position protection horizontal lines
-    const lines: IPriceLine[] = [];
-    const lv = data.levels;
-    const side = data.position_side;
-    const addLine = (price: number | null | undefined, color: string, title: string, lineStyle: LineStyle) => {
-      if (!price || !Number.isFinite(price) || price <= 0) return;
-      lines.push(
-        candles.createPriceLine({
-          price,
-          color,
-          lineWidth: THIN,
-          lineStyle,
-          axisLabelVisible: true,
-          title,
-        }),
-      );
-    };
-    if (showLevels && side) {
-      addLine(lv.entry_price, side === "long" ? CHART.buy : CHART.short, `${side.toUpperCase()} Entry`, LineStyle.Solid);
-      if (lv.breakeven_armed && lv.breakeven_lock_price) {
-        addLine(lv.breakeven_lock_price, CHART.breakevenStop, "Profit Lock", LineStyle.Dashed);
-      } else if (lv.breakeven_trigger_price) {
-        addLine(lv.breakeven_trigger_price, CHART.breakevenStop, "Lock Arms", LineStyle.Dotted);
-      }
-      if (lv.effective_stop_price && lv.effective_stop_price !== lv.breakeven_lock_price) {
-        addLine(lv.effective_stop_price, CHART.stopLoss, "Stop", LineStyle.Dashed);
-      }
-      if (lv.take_profit_price) {
-        addLine(lv.take_profit_price, CHART.takeProfit, "TP", LineStyle.Dashed);
-      }
-      if (lv.liquidation_price && Math.abs(lv.liquidation_price - samplePrice) / samplePrice < 0.28) {
-        addLine(lv.liquidation_price, CHART.down, "Liq", LineStyle.SparseDotted);
-      }
-    }
-    priceLinesRef.current = lines;
+    priceLinesRef.current =
+      showLevels && data.position_side ? drawProtectionLines(candles, data.levels, data.position_side, samplePrice) : [];
 
     // Initialize lastBarRef + readout
     const tail = {
@@ -395,28 +397,8 @@ export default function BotLiveChart({ botId, token, strategyTimeframe, refreshN
     priceLinesRef.current = [];
     if (!showLevels || !data.position_side) return;
 
-    const lv = data.levels;
-    const side = data.position_side;
     const lastClose = lastBarRef.current?.close ?? data.candles.close[data.candles.close.length - 1] ?? 1;
-    const addLine = (price: number | null | undefined, color: string, title: string, lineStyle: LineStyle) => {
-      if (!price || !Number.isFinite(price) || price <= 0) return;
-      priceLinesRef.current.push(
-        candles.createPriceLine({ price, color, lineWidth: THIN, lineStyle, axisLabelVisible: true, title }),
-      );
-    };
-    addLine(lv.entry_price, side === "long" ? CHART.buy : CHART.short, `${side.toUpperCase()} Entry`, LineStyle.Solid);
-    if (lv.breakeven_armed && lv.breakeven_lock_price) {
-      addLine(lv.breakeven_lock_price, CHART.breakevenStop, "Profit Lock", LineStyle.Dashed);
-    } else if (lv.breakeven_trigger_price) {
-      addLine(lv.breakeven_trigger_price, CHART.breakevenStop, "Lock Arms", LineStyle.Dotted);
-    }
-    if (lv.effective_stop_price && lv.effective_stop_price !== lv.breakeven_lock_price) {
-      addLine(lv.effective_stop_price, CHART.stopLoss, "Stop", LineStyle.Dashed);
-    }
-    if (lv.take_profit_price) addLine(lv.take_profit_price, CHART.takeProfit, "TP", LineStyle.Dashed);
-    if (lv.liquidation_price && Math.abs(lv.liquidation_price - lastClose) / lastClose < 0.28) {
-      addLine(lv.liquidation_price, CHART.down, "Liq", LineStyle.SparseDotted);
-    }
+    priceLinesRef.current = drawProtectionLines(candles, data.levels, data.position_side, lastClose);
   }, [showLevels, data]);
 
   // Live Hyperliquid WebSocket feed -> imperative throttled `series.update(...)`.

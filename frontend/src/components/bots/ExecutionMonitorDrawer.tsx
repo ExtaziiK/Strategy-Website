@@ -4,15 +4,20 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Badge, Spinner } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
+import { candlesLeft, formatSizePct, sizingDetail } from "@/lib/bot-engine";
+import { botOrdersCsv, botOrdersCsvFilename } from "@/lib/bot-orders-csv";
 import type {
   AlertSeverity,
   BotEvent,
   BotMonitorResponse,
   BotOrder,
+  EngineV7State,
   MonitorAlert,
 } from "@/lib/bot-types";
 import type { CoinSymbol } from "@/lib/coins";
+import { downloadCsv } from "@/lib/csv";
 import { cn, formatDateUTC, formatPrice, formatSignedUsd, formatUsd, timeAgo } from "@/lib/format";
+import type { StrategyConfig } from "@/lib/types";
 
 export type DrawerTab = "monitor" | "orders" | "events";
 
@@ -39,6 +44,7 @@ const ALERT_KINDS = new Set([
   "margin_clamped",
   "order_warning",
   "circuit_breaker",
+  "loss_pause",
 ]);
 const TRADE_KINDS = new Set([
   "position_opened",
@@ -49,6 +55,7 @@ const TRADE_KINDS = new Set([
   "stopped",
   "emergency_flatten",
   "created",
+  "partial_tp",
 ]);
 
 function StatCard({
@@ -94,8 +101,122 @@ function AlertCard({ alert }: { alert: MonitorAlert }) {
   );
 }
 
+/** `3` → "3%", `2.5` → "2.5%". */
+const pctText = (value: number) => `${Number(value.toFixed(2))}%`;
+
+/**
+ * Engine v7 runtime of the bot: the allocation its position commits, the partial take profit and
+ * the loss-streak pause. A feature the strategy does not use reads "Off" so the row never reflows.
+ */
+function EngineRuntime({
+  engine,
+  config,
+  inPosition,
+}: {
+  engine: EngineV7State;
+  config: StrategyConfig;
+  inPosition: boolean;
+}) {
+  const size = engine.effective_size_pct;
+  const pauseConfigured = engine.max_consecutive_losses_pause > 0 && engine.loss_pause_candles > 0;
+  const banked = engine.position_realized_pnl_usd;
+
+  let partialHeadline: React.ReactNode = "Off";
+  let partialTone: "up" | "neutral" = "neutral";
+  let partialState: React.ReactNode = <p>Not configured on this strategy</p>;
+  if (engine.partial_tp_enabled) {
+    if (inPosition && engine.partial_tp_taken) {
+      partialHeadline = "Taken · runner live";
+      partialTone = "up";
+      partialState = (
+        <p>
+          Banked{" "}
+          <span className={banked > 0 ? "text-up" : banked < 0 ? "text-down" : "text-fg"}>
+            {formatSignedUsd(banked)}
+          </span>{" "}
+          on this position
+        </p>
+      );
+    } else if (inPosition && engine.partial_tp_price !== null) {
+      partialHeadline = `$${formatPrice(engine.partial_tp_price)}`;
+      partialState = <p>Pending on the open position</p>;
+    } else if (inPosition) {
+      partialHeadline = "Inactive";
+      partialState = <p>Sits at or beyond the full take profit</p>;
+    } else {
+      partialHeadline = "Armed for next entry";
+      partialState = null;
+    }
+  }
+
+  return (
+    <section aria-label="Engine v7 runtime">
+      <h5 className="mb-1.5 text-xs font-medium text-muted">Engine v7 runtime</h5>
+      <div className="grid gap-2 sm:grid-cols-3">
+        <StatCard
+          title="Allocation"
+          tone="neutral"
+          headline={size !== null ? `${formatSizePct(size)} of capital` : "No preview"}
+        >
+          <p>
+            {inPosition
+              ? "Open position entered at this size"
+              : size !== null
+                ? "Next entry, sized on the last closed candle"
+                : "Needs a live price to size the next entry"}
+          </p>
+          <p>
+            Sizing: <span className="text-fg">{sizingDetail(engine.sizing_mode, config)}</span>
+          </p>
+        </StatCard>
+
+        <StatCard title="Partial take profit" tone={partialTone} headline={partialHeadline}>
+          {partialState}
+          {engine.partial_tp_enabled && engine.partial_tp_pct !== null && (
+            <p>
+              Scales out <span className="text-fg">{pctText(engine.partial_tp_size_pct ?? 50)}</span> at{" "}
+              <span className="text-fg">{pctText(engine.partial_tp_pct)}</span> in favour
+              {engine.partial_tp_move_sl_to_be && " · stop to breakeven"}
+            </p>
+          )}
+        </StatCard>
+
+        <StatCard
+          title="Loss-streak pause"
+          tone={engine.loss_pause_active ? "warn" : "neutral"}
+          headline={
+            engine.loss_pause_active
+              ? `Paused · ${candlesLeft(engine.loss_pause_remaining_candles)}`
+              : pauseConfigured
+                ? `Streak ${engine.consecutive_losses}/${engine.max_consecutive_losses_pause}`
+                : "Off"
+          }
+        >
+          {engine.loss_pause_active ? (
+            <p>New entries blocked; exits and stops keep running</p>
+          ) : pauseConfigured ? (
+            <p>
+              Pauses <span className="text-fg">{engine.loss_pause_candles}</span> candles after{" "}
+              <span className="text-fg">{engine.max_consecutive_losses_pause}</span> losses in a row
+            </p>
+          ) : (
+            <p>Not configured on this strategy</p>
+          )}
+          {pauseConfigured && (
+            <p>
+              Pauses served: <span className="text-fg">{engine.loss_pauses}</span>
+            </p>
+          )}
+        </StatCard>
+      </div>
+    </section>
+  );
+}
+
 export function ExecutionMonitorDrawer({
   id,
+  botName,
+  config,
   coin = "BTC",
   monitor,
   orders,
@@ -110,6 +231,10 @@ export function ExecutionMonitorDrawer({
   id?: string;
   /** Escape inside the drawer collapses it; the caller returns focus to the toggle. */
   onClose?: () => void;
+  /** Names the order-history CSV download. */
+  botName: string;
+  /** The bot's strategy, for the Engine v7 sizing details. */
+  config: StrategyConfig;
   coin?: CoinSymbol;
   monitor: BotMonitorResponse | null;
   orders: BotOrder[];
@@ -134,6 +259,7 @@ export function ExecutionMonitorDrawer({
   const performance = monitor?.performance;
   const alertCount = monitor?.alerts.length ?? 0;
   const missedTrades = parity?.missed_trades ?? [];
+  const engine = monitor?.engine;
 
   return (
     <div
@@ -186,9 +312,27 @@ export function ExecutionMonitorDrawer({
             },
           ]}
         />
-        <Button size="xs" variant="ghost" icon="refresh" className="ml-auto" onClick={onRefresh} disabled={loading}>
-          Refresh
-        </Button>
+        <div className="ml-auto flex flex-wrap items-center gap-1">
+          {tab === "orders" && (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="download"
+              disabled={loading || orders.length === 0}
+              title={
+                orders.length === 0
+                  ? "No orders to export yet"
+                  : `Download these ${orders.length} orders as CSV (newest first, UTC timestamps)`
+              }
+              onClick={() => downloadCsv(botOrdersCsv(orders, coin), botOrdersCsvFilename(botName))}
+            >
+              Export orders CSV
+            </Button>
+          )}
+          <Button size="xs" variant="ghost" icon="refresh" onClick={onRefresh} disabled={loading}>
+            Refresh
+          </Button>
+        </div>
       </div>
 
       {loading ? (
@@ -297,6 +441,10 @@ export function ExecutionMonitorDrawer({
                 </p>
               </StatCard>
             </div>
+
+            {engine && (
+              <EngineRuntime engine={engine} config={config} inPosition={Boolean(monitor.progress.position_side)} />
+            )}
 
             {alertCount === 0 ? (
               <div className="flex items-start gap-2 rounded-md border border-up/25 bg-up/[0.05] px-2.5 py-2">

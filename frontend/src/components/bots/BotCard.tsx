@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icons";
 import { Alert, Badge, CoinBadge, Spinner } from "@/components/ui/misc";
 import { botApi } from "@/lib/api";
+import { candlesLeft, sizingBadge, sizingDetail } from "@/lib/bot-engine";
 import type {
   BotEvent,
   BotMode,
@@ -403,13 +404,52 @@ export const BotCard = memo(function BotCard({
   const armingProgress = Math.min(100, Math.max(0, protection?.breakeven_progress_pct ?? 0));
   const exitTrigger = side ? exitTriggerLabel(rules, side) : null;
 
-  const riskFacts: { key: string; label?: string; text: string; tone: string }[] = [];
+  // Engine v7 (absent from a pre-v7 backend): dynamic sizing, partial take profit, loss-streak pause.
+  const engine = monitor?.engine ?? null;
+  const sizing = sizingBadge(engine, bot.config);
+  const sizingTitle =
+    sizing && engine?.effective_size_pct != null
+      ? `${sizingDetail(engine.sizing_mode, bot.config)}. ${
+          side
+            ? `The open position committed ${engine.effective_size_pct.toFixed(1)}% of capital as margin.`
+            : `The next entry would commit ${engine.effective_size_pct.toFixed(1)}% of capital as margin, sized on the last closed candle.`
+        }`
+      : undefined;
+  const partialTaken = Boolean(side && engine?.partial_tp_taken);
+  const partialPrice = partialTaken ? null : (protection?.partial_tp_price ?? engine?.partial_tp_price ?? null);
+  const partialSlice =
+    engine?.partial_tp_size_pct != null
+      ? `${Number(engine.partial_tp_size_pct.toFixed(2))}% of the position`
+      : "A slice of the position";
+  const lossPause =
+    engine?.loss_pause_active ? (
+      <span
+        title={`${engine.max_consecutive_losses_pause} losing positions in a row paused new entries for ${engine.loss_pause_candles} candles. Exits and protective stops keep running.`}
+        className="inline-flex h-5 items-center gap-1 rounded border border-warn/30 bg-warn/10 px-1.5 text-xs font-medium tabular-nums text-warn"
+      >
+        <Icon name="shield" size={10} />
+        Loss pause · {candlesLeft(engine.loss_pause_remaining_candles)}
+      </span>
+    ) : null;
+
+  const riskFacts: { key: string; label?: string; text: string; tone: string; title?: string }[] = [];
   if (protection?.effective_stop_price != null) {
     riskFacts.push({
       key: "sl",
       label: "SL",
       text: `$${formatPrice(protection.effective_stop_price)}`,
       tone: "text-down",
+    });
+  }
+  if (partialPrice) {
+    riskFacts.push({
+      key: "ptp",
+      label: "Partial TP",
+      text: `$${formatPrice(partialPrice)}`,
+      tone: "text-up",
+      title: `${partialSlice} closes here, once; the rest keeps running${
+        engine?.partial_tp_move_sl_to_be ? " with its stop moved to breakeven" : ""
+      }`,
     });
   }
   if (liveLiq) {
@@ -466,7 +506,14 @@ export const BotCard = memo(function BotCard({
               </button>
             )}
           </div>
-          <p className="mt-1 text-xs tabular-nums text-muted">{metaLine}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <p className="text-xs tabular-nums text-muted">{metaLine}</p>
+            {sizing && (
+              <Badge tone="neutral" title={sizingTitle} className="tabular-nums">
+                {sizing}
+              </Badge>
+            )}
+          </div>
         </div>
 
         <div className="text-right font-mono tabular-nums">
@@ -589,7 +636,7 @@ export const BotCard = memo(function BotCard({
             </>
           ) : null}
 
-          {riskFacts.length > 0 && (
+          {(riskFacts.length > 0 || partialTaken || lossPause) && (
             <p
               className={cn(
                 "flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-muted",
@@ -597,18 +644,33 @@ export const BotCard = memo(function BotCard({
               )}
             >
               {riskFacts.map((fact, i) => (
-                <span key={fact.key}>
+                <span key={fact.key} title={fact.title}>
                   {i > 0 && <span className="mr-2 text-faint">·</span>}
                   {fact.label ? `${fact.label} ` : null}
                   <span className={cn("font-medium", fact.tone)}>{fact.text}</span>
                 </span>
               ))}
+              {partialTaken && (
+                <span
+                  title={`${partialSlice} was closed at the partial take profit${
+                    engine && engine.position_realized_pnl_usd !== 0
+                      ? ` (banked ${formatSignedUsd(engine.position_realized_pnl_usd)})`
+                      : ""
+                  }; the runner stays open`}
+                  className="inline-flex h-5 items-center gap-1 rounded border border-line bg-raised px-1.5 text-[11px] font-medium text-muted"
+                >
+                  <Icon name="check" size={10} />
+                  Partial TP taken
+                </span>
+              )}
+              {lossPause}
             </p>
           )}
         </div>
       ) : monitor ? (
         <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-line bg-canvas/60 px-3 py-2">
           <span className="text-xs font-medium text-muted">Entry readiness</span>
+          {lossPause}
           {[longEntry, shortEntry].map(
             (entry) =>
               entry && (
@@ -940,6 +1002,8 @@ export const BotCard = memo(function BotCard({
       {openSection === "monitor" && (
         <ExecutionMonitorDrawer
           id={monitorId}
+          botName={bot.name}
+          config={bot.config}
           onClose={() => {
             setOpenSection(null);
             monitorPill.current?.focus();

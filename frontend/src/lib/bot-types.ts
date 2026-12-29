@@ -136,6 +136,15 @@ export interface SignalSummary {
   breakeven_armed?: boolean;
   effective_stop_price?: number | null;
   indicators_snapshot: Record<string, number>;
+  // Engine v7, as the tick judged it (absent from a pre-v7 backend).
+  /** % of `capital_usd` an entry on this tick commits as margin. */
+  effective_size_pct?: number | null;
+  /** Pending partial take profit of the open position; `null` once taken, when off, or past the full TP. */
+  partial_tp_price?: number | null;
+  partial_tp_taken?: boolean;
+  consecutive_losses?: number;
+  loss_pause_active?: boolean;
+  loss_pause_remaining_candles?: number;
 }
 
 export interface BotSwitchModePayload {
@@ -237,6 +246,35 @@ export interface ProtectionLevels {
   breakeven_progress_pct: number | null;
   effective_stop_price: number | null;
   native_sl_synced_price: number | null;
+  /** Engine v7: the pending scale-out level; `null` once taken, when off, or at/beyond the full TP. */
+  partial_tp_price?: number | null;
+}
+
+/**
+ * Engine v7 live state of one bot (backend `EngineV7State`): sizing, partial take profit and the
+ * loss-streak pause. `effective_size_pct` is the allocation the open position was entered with,
+ * or — while flat — the one the next entry would commit on the latest closed candle.
+ */
+export interface EngineV7State {
+  /** "fixed_pct" | "volatility_target" | "risk_per_trade" (backend types it as a plain string). */
+  sizing_mode: string;
+  effective_size_pct: number | null;
+  partial_tp_enabled: boolean;
+  partial_tp_pct: number | null;
+  partial_tp_size_pct: number | null;
+  partial_tp_move_sl_to_be: boolean;
+  partial_tp_price: number | null;
+  partial_tp_taken: boolean;
+  /** Net, fee-inclusive P&L the partial exits of the open position banked (0 while flat). */
+  position_realized_pnl_usd: number;
+  consecutive_losses: number;
+  max_consecutive_losses_pause: number;
+  loss_pause_candles: number;
+  loss_pause_active: boolean;
+  loss_pause_remaining_candles: number;
+  loss_pause_until_candle_ms: number | null;
+  /** Pauses this bot has served so far. */
+  loss_pauses: number;
 }
 
 export interface StrategyProgress {
@@ -289,6 +327,8 @@ export interface BotMonitorResponse {
   parity: StrategyParity;
   progress: StrategyProgress;
   performance: BotPerformance;
+  /** Absent from a pre-v7 backend. */
+  engine?: EngineV7State;
 }
 
 export interface BotChartOrderMarker {

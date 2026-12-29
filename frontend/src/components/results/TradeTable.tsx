@@ -5,6 +5,7 @@ import { Icon } from "@/components/ui/icons";
 import { Select } from "@/components/ui/field";
 import { Badge } from "@/components/ui/misc";
 import { Segmented } from "@/components/ui/segmented";
+import { downloadCsv, toCsv } from "@/lib/csv";
 import { cn, formatDateUTC, formatDuration, formatPct, formatPrice, formatSignedUsd } from "@/lib/format";
 import type { TradeRecord } from "@/lib/types";
 
@@ -70,11 +71,6 @@ export const REASONS: Record<string, { label: string; tone: "neutral" | "sell" |
 
 const PARTIAL_TITLE = "Partial take profit: a slice of this position was closed here and the rest stayed open as the next trade";
 
-function csvCell(value: unknown): string {
-  const s = String(value ?? "").replace(/\r?\n/g, " | ");
-  return /[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
 export function downloadTradesCsv(trades: TradeRecord[], filename: string): void {
   const header = [
     "trade",
@@ -93,36 +89,24 @@ export function downloadTradesCsv(trades: TradeRecord[], filename: string): void
     "entry_detail",
     "exit_detail",
   ];
-  const lines = trades.map((t, i) =>
-    [
-      i + 1,
-      t.side ?? "long",
-      t.entry_date,
-      t.exit_date,
-      t.entry_price,
-      t.exit_price,
-      t.pnl,
-      t.pnl_pct,
-      t.funding_pnl ?? 0,
-      t.mae_pct ?? "",
-      t.mfe_pct ?? "",
-      t.duration_hours ?? "",
-      t.exit_reason ?? "",
-      t.entry_detail ?? "",
-      t.exit_detail ?? "",
-    ]
-      .map(csvCell)
-      .join(","),
-  );
-  const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const rows = trades.map((t, i) => [
+    i + 1,
+    t.side ?? "long",
+    t.entry_date,
+    t.exit_date,
+    t.entry_price,
+    t.exit_price,
+    t.pnl,
+    t.pnl_pct,
+    t.funding_pnl ?? 0,
+    t.mae_pct ?? "",
+    t.mfe_pct ?? "",
+    t.duration_hours ?? "",
+    t.exit_reason ?? "",
+    t.entry_detail ?? "",
+    t.exit_detail ?? "",
+  ]);
+  downloadCsv(toCsv(header, rows), filename);
 }
 
 /**
