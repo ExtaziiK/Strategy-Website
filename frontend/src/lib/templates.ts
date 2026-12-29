@@ -564,6 +564,36 @@ export const TEMPLATES: Template[] = [
       position_size_pct: 100, // the cap (2× notional) risk-per-trade sizing scales down from
     },
   },
+  {
+    key: "ema-8h-symmetric-flip-rpt-ls",
+    name: "8H EMA 105 Symmetric Flip · Risk-per-Trade 8% (L+S, ≤2×) · v7",
+    description:
+      "Symmetric 8H reversal using only EMA 105 (±1%): immediately flips short on long exit (price < EMA 105 -1%) and flips long on cover (price > EMA 105 +1%) with 0 cooldown, +5% → +2% profit-lock, 22% emergency stop, and 8% risk-per-trade sizing against a 3× ATR(14) stop (≤2× cap). BTC 2018–2026 with 0.05% slippage + funding: 90.6% CAGR, 54.6% max drawdown, 1.38 Sharpe, 61.1% positive months, 9/9 positive years — also generalizes to ETH (74.6% CAGR) and SOL (73.7% CAGR).",
+    config: {
+      ...base,
+      timeframe: "8h",
+      lookback_days: 3650,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 2,
+      buy_rules: [rule("price", ">", "ema_105", undefined, 1)],
+      sell_rules: [rule("price", "<", "ema_105", undefined, 1)],
+      filters: [],
+      short_rules: [rule("price", "<", "ema_105", undefined, 1)],
+      cover_rules: [rule("price", ">", "ema_105", undefined, 1)],
+      short_filters: [],
+      stop_loss_pct: 22,
+      breakeven_trigger_pct: 5,
+      breakeven_offset_pct: 2,
+      cooldown_candles: 0,
+      // The 3× ATR stop is the tightest initial stop, so it is what risk-per-trade sizes against.
+      stop_loss_atr: 3,
+      trailing_stop_atr_period: 14,
+      sizing_mode: "risk_per_trade",
+      risk_per_trade_pct: 8,
+      position_size_pct: 100, // the cap (2× notional) risk-per-trade sizing scales down from
+    },
+  },
 ];
 
 export function findTemplate(key: string | null | undefined): Template | undefined {
