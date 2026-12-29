@@ -155,7 +155,9 @@ def _run_coin(config: StrategyConfigInput, symbol: str, req_start_ms: int) -> _C
             symbol, int(times_ms[0]), int(times_ms[-1]) + tf_ms, exchange=coin_config.exchange,
         )
 
-    output = run_backtest(df, coin_config, intrabar=intrabar, funding_rates=funding_rates)
+    # Lightweight: a coin's row is its summary metrics and its curve, never its trade list.
+    output = run_backtest(df, coin_config, intrabar=intrabar, funding_rates=funding_rates,
+                          lightweight=True)
     result = output.result
     row = CoinBacktestRow(
         coin=symbol,

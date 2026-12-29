@@ -2728,3 +2728,52 @@ def test_time_stop_candles_exits_at_close_after_n_bars(no_fees):
     assert trade.exit_price == pytest.approx(103.0)
     assert trade.exit_reason == "time_stop"
     assert "3 candles" in (trade.exit_detail or "")
+
+
+# ── Missing prices (Milestone 4A) ────────────────────────────────────────────
+
+NAN = float("nan")
+
+
+def test_a_missing_close_is_not_a_phantom_drawdown(no_fees):
+    """Regression: a NaN close marked the open position at zero (``_mtm_value`` floors at 0), so
+    the equity curve showed a total loss for that candle and tripped the drawdown halt, which then
+    settled the position at NaN for nothing."""
+    df = frame([(100, 100, 100, 100), (101, 102, 100, 101), (NAN, NAN, NAN, NAN),
+                (102, 103, 101, 102), (103, 104, 102, 103)],
+               rsi_14=[20, 50, 50, 50, 50])
+    config = StrategyConfig(buy_rules=[rule("rsi", "<", 30, period=14)], sell_rules=[],
+                            max_drawdown_pct=15.0, exchange=no_fees)
+    out = run_backtest(df, config)
+    assert out.result.halted_by_drawdown is False
+    assert out.equity[2] == out.equity[1]            # no new print: marked at the last close
+    (trade,) = out.result.trades
+    assert (trade.exit_reason, trade.exit_price) == ("end_of_data", 103.0)
+    assert out.result.final_balance == 10300.0
+
+
+def test_a_missing_last_close_settles_at_the_last_print(no_fees):
+    """Regression: the end-of-data close used ``C[n-1]`` even when it was NaN, booking NaN fees
+    and zero proceeds (the whole margin vanished)."""
+    df = frame([(100, 100, 100, 100), (110, 110, 110, 110), (NAN, NAN, NAN, NAN)],
+               rsi_14=[20, 50, 50])
+    config = StrategyConfig(buy_rules=[rule("rsi", "<", 30, period=14)], sell_rules=[],
+                            exchange="binance")
+    result = run_backtest(df, config).result
+    (trade,) = result.trades
+    assert trade.exit_reason == "end_of_data" and trade.exit_price == 110.0
+    assert trade.pnl > 0 and np.isfinite(result.total_fees) and np.isfinite(result.total_slippage)
+    assert result.final_balance > 10_000
+
+
+@pytest.mark.parametrize("closes, expected", [
+    ([NAN, 100, 110, 120], 20.0),     # leading gap: from the first print
+    ([100, 110, 120, NAN], 20.0),     # trailing gap: to the last print
+    ([0.0, 100, 110, 125], 25.0),     # a zero first close used to raise ZeroDivisionError
+    ([NAN, NAN, NAN, NAN], 0.0),      # nothing printed at all: no buy & hold to report
+])
+def test_buy_and_hold_uses_the_first_and_last_print(closes, expected):
+    df = frame([(c, c, c, c) for c in closes], rsi_14=[50] * len(closes))
+    config = StrategyConfig(buy_rules=[rule("rsi", "<", 30, period=14)], sell_rules=[])
+    result = run_backtest(df, config).result
+    assert result.buy_hold_roi_pct == expected

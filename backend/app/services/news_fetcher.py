@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Iterable
@@ -47,6 +48,8 @@ VOLUME_BASELINE_MS = 7 * DAY_MS        # 7d rolling baseline for news_volume spi
 LIVE_CACHE_TTL_SEC = 180.0             # 3 minutes for live breaking headlines
 HIST_CACHE_TTL_SEC = 3600.0            # 1 hour for historical Google News RSS slices
 MAX_HIST_SLICES = 8                    # cap parallel historical RSS queries per backtest
+MAX_LIVE_CACHE_ENTRIES = 32            # one per coin (+ "ALL"); bounded anyway, capped for safety
+MAX_HIST_CACHE_ENTRIES = 256           # (coin, start, end) slices: ~30 distinct backtests' worth
 MAX_BACKTEST_EVENTS = 60               # max events attached to backtest JSON payload
 
 LIVE_RSS_FEEDS: tuple[tuple[str, str], ...] = (
@@ -104,15 +107,57 @@ def close() -> None:
 
 # ── In-process TTL caches ────────────────────────────────────────────────────
 
-_cache_lock = threading.Lock()
-_live_cache: dict[str, tuple[float, list[NewsItem]]] = {}
-_hist_cache: dict[tuple[str, str, str], tuple[float, list[NewsItem]]] = {}
+class _TTLCache:
+    """Thread-safe map whose entries expire after ``ttl_s`` and that never holds more than
+    ``max_entries`` (least recently used dropped first).
+
+    Historical slices are keyed by their date window, so a long-running server sees an endless
+    stream of new keys (every day shifts a live bot's window): without the purge and the cap the
+    cache would grow for as long as the process lives.
+    """
+
+    def __init__(self, ttl_s: float, max_entries: int):
+        self.ttl_s = ttl_s
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._data: OrderedDict = OrderedDict()
+
+    def get(self, key, now: float):
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is None:
+                return None
+            if now - hit[0] >= self.ttl_s:
+                del self._data[key]
+                return None
+            self._data.move_to_end(key)
+            return hit[1]
+
+    def put(self, key, value, now: float) -> None:
+        with self._lock:
+            self._data[key] = (now, value)
+            self._data.move_to_end(key)
+            for stale in [k for k, (at, _v) in self._data.items() if now - at >= self.ttl_s]:
+                del self._data[stale]
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+_live_cache = _TTLCache(LIVE_CACHE_TTL_SEC, MAX_LIVE_CACHE_ENTRIES)
+_hist_cache = _TTLCache(HIST_CACHE_TTL_SEC, MAX_HIST_CACHE_ENTRIES)
 
 
 def clear_cache() -> None:
-    with _cache_lock:
-        _live_cache.clear()
-        _hist_cache.clear()
+    _live_cache.clear()
+    _hist_cache.clear()
 
 
 # ── RSS / Atom XML parsing ───────────────────────────────────────────────────
@@ -279,10 +324,9 @@ def fetch_live_headlines(coin: str | None = None) -> list[NewsItem]:
     """Fetch and cache recent live headlines from verified RSS feeds (+ optional CryptoPanic)."""
     cache_key = normalize_coin(coin) if coin else "ALL"
     now = time.monotonic()
-    with _cache_lock:
-        cached = _live_cache.get(cache_key)
-        if cached and now - cached[0] < LIVE_CACHE_TTL_SEC:
-            return cached[1]
+    cached = _live_cache.get(cache_key, now)
+    if cached is not None:
+        return cached
 
     tasks: list[tuple[str, str, tuple[str, ...]]] = [
         (url, source, ()) for source, url in LIVE_RSS_FEEDS
@@ -310,8 +354,7 @@ def fetch_live_headlines(coin: str | None = None) -> list[NewsItem]:
                 pass
 
     items = _deduplicate(collected)
-    with _cache_lock:
-        _live_cache[cache_key] = (now, items)
+    _live_cache.put(cache_key, items, now)
     return items
 
 
@@ -322,16 +365,14 @@ def _iso_date(ms: int) -> str:
 def _fetch_historical_slice(coin: str, start_date: str, end_date: str) -> list[NewsItem]:
     key = (coin, start_date, end_date)
     now = time.monotonic()
-    with _cache_lock:
-        cached = _hist_cache.get(key)
-        if cached and now - cached[0] < HIST_CACHE_TTL_SEC:
-            return cached[1]
+    cached = _hist_cache.get(key, now)
+    if cached is not None:
+        return cached
 
     base_q = COIN_NEWS_QUERIES.get(coin, f"{coin} crypto")
     query = f"({base_q}) after:{start_date} before:{end_date}"
     items = _fetch_rss_url(_google_news_url(query), "Google News", hint_coins=(coin,))
-    with _cache_lock:
-        _hist_cache[key] = (now, items)
+    _hist_cache.put(key, items, now)
     return items
 
 

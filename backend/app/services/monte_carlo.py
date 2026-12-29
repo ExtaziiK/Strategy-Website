@@ -261,8 +261,10 @@ def run_monte_carlo(req: MonteCarloRequest) -> MonteCarloSummary:
     if len(market.df) == 0:
         raise ValueError("No candles for this period")
     ensure_missing_indicators(market, req.config)
+    # Lightweight: only each trade's P&L feeds the simulation, never its description.
     result = run_backtest(
         market.df, req.config, intrabar=market.intrabar, funding_rates=market.funding_rates,
+        lightweight=True,
     ).result
 
     summary = monte_carlo_from_trades(

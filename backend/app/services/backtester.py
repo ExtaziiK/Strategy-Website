@@ -122,7 +122,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import numpy as np
@@ -356,6 +356,52 @@ class BacktestOutput:
     partial_tp_level: np.ndarray | None = None
 
 
+class PreparedIntrabar:
+    """Sub-candles converted once into the plain lists :func:`run_backtest`'s loop reads.
+
+    Converting ~100k sub-candles costs ~10 ms, which a single backtest pays once and a parameter
+    sweep would otherwise pay on every cell over the very same frame. Build one with
+    :func:`prepare_intrabar` and pass it as ``intrabar``; the result is identical to passing the
+    DataFrame itself. Treat it as read-only.
+    """
+
+    __slots__ = ("times", "ms", "o", "h", "l", "c", "has_nan", "_spans")
+
+    def __init__(self, intrabar: pd.DataFrame):
+        self.times = _epoch_ms(intrabar["timestamp"])
+        self.ms = self.times.tolist()
+        cols = [intrabar[c].to_numpy(dtype=np.float64) for c in ("open", "high", "low", "close")]
+        self.o, self.h, self.l, self.c = (col.tolist() for col in cols)
+        self.has_nan = any(bool(np.isnan(col).any()) for col in cols)
+        self._spans: tuple | None = None
+
+    def __len__(self) -> int:
+        return len(self.ms)
+
+    def spans(self, open_ms: np.ndarray, close_ms: list) -> tuple[list, list]:
+        """``(lo, hi)``: sub-candles ``[lo[i], hi[i])`` fall inside candle ``i``.
+
+        Memoised on the exact candle times it was asked for, so a sweep over one frame resolves
+        them once and any other frame simply recomputes.
+        """
+        memo = self._spans
+        if memo is not None and np.array_equal(memo[0], open_ms) and memo[1] == close_ms:
+            return memo[2], memo[3]
+        lo = np.searchsorted(self.times, open_ms, side="left").tolist()
+        hi = np.searchsorted(self.times, np.asarray(close_ms, dtype=np.int64), side="left").tolist()
+        self._spans = (np.array(open_ms, copy=True), list(close_ms), lo, hi)
+        return lo, hi
+
+
+def prepare_intrabar(intrabar: pd.DataFrame | PreparedIntrabar | None) -> PreparedIntrabar | None:
+    """``intrabar`` ready for repeated :func:`run_backtest` calls; None when there are no sub-bars."""
+    if intrabar is None or isinstance(intrabar, PreparedIntrabar):
+        return intrabar if intrabar is None or len(intrabar) > 0 else None
+    if len(intrabar) == 0:
+        return None
+    return PreparedIntrabar(intrabar)
+
+
 @dataclass(slots=True)
 class _Rule:
     kind: int
@@ -415,23 +461,57 @@ class _Position:
 
 @dataclass(slots=True)
 class _Signals:
-    """One compiled rule set plus the crossing state it carries between candles."""
+    """One compiled rule set plus the crossing state it carries between candles.
+
+    ``evaluate`` / ``sync`` run once per rule set per candle, so the two shapes that need no
+    crossing state at all are resolved once here instead of on every call: a set of level rules
+    only (``_level_ok``) is judged straight off the precomputed verdicts, and ``sync`` only ever
+    touches the crossing rules (``_cross``). Both produce exactly what :func:`_evaluate` /
+    :func:`_sync_states` would.
+    """
 
     rules: list[_Rule]
     logic: str = "and"
     states: list = None  # type: ignore[assignment]
+    _cross: tuple = field(default=(), init=False, repr=False)
+    _level_ok: tuple | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.states = [None] * len(self.rules)
+        self._cross = tuple(
+            (j, r.valid, r.close_above) for j, r in enumerate(self.rules) if r.kind != _LEVEL
+        )
+        if self.rules and not self._cross:
+            self._level_ok = tuple(r.ok for r in self.rules)
 
     def evaluate(self, i: int) -> tuple[bool, list[int]]:
         """Judge candle ``i`` and advance the crossing state."""
+        if not self.rules:
+            return False, []
+        level_ok = self._level_ok
+        if level_ok is not None:
+            # No crossing rule, so no state to carry: the verdict is the precomputed one.
+            if self.logic == "or":
+                fired = [j for j, ok in enumerate(level_ok) if ok[i]]
+                return bool(fired), fired
+            for ok in level_ok:
+                if not ok[i]:
+                    return False, []
+            return True, list(range(len(level_ok)))
         triggered, self.states, fired = _evaluate(self.rules, self.states, i, self.logic)
         return triggered, fired
 
     def sync(self, i: int) -> None:
         """Drop any armed crossing and settle on candle ``i``'s end-of-candle side."""
-        self.states = _sync_states(self.rules, self.states, i)
+        cross = self._cross
+        if not cross:
+            return  # level rules carry no state between candles
+        # In place: nothing else holds this list (``_evaluate`` / ``_states_at_price`` always
+        # hand back a fresh one, which simply replaces it).
+        states = self.states
+        for j, valid, above in cross:
+            if valid[i]:
+                states[j] = above[i]
 
 
 def _signed_pnl(pos: _Position, price: float) -> float:
@@ -752,9 +832,12 @@ def _monthly_returns(
     """
     if len(equity) == 0:
         return []
-    stamps = pd.to_datetime(np.asarray(times_ms, dtype=np.int64), unit="ms", utc=True)
-    years = np.asarray(stamps.year, dtype=np.int64)
-    months = np.asarray(stamps.month, dtype=np.int64)
+    # Calendar months since 1970-01 (UTC), straight from numpy: a tenth of the cost of building a
+    # DatetimeIndex just to read its year and month back.
+    month_index = (np.asarray(times_ms, dtype=np.int64).astype("datetime64[ms]")
+                   .astype("datetime64[M]").astype(np.int64))
+    years = month_index // 12 + 1970
+    months = month_index % 12 + 1
     # Candles are chronological, so the last index of each (year, month) run closes that month.
     keys = years * 12 + months
     ends = np.append(np.flatnonzero(np.diff(keys) != 0), len(keys) - 1)
@@ -1158,19 +1241,27 @@ def _leverage(value) -> float:
 def run_backtest(
     df: pd.DataFrame,
     config: StrategyConfig,
-    intrabar: pd.DataFrame | None = None,
+    intrabar: pd.DataFrame | PreparedIntrabar | None = None,
     funding_rates: tuple[np.ndarray, np.ndarray] | None = None,
+    *,
+    lightweight: bool = False,
 ) -> BacktestOutput:
     """Simulate the strategy over ``df`` (OHLCV + the indicator columns its rules need).
 
     When ``intrabar`` (finer-resolution OHLC candles covering the same period) is supplied,
     protective exits (stop loss, take profit, trailing stops, the isolated-margin liquidation and
     the max-drawdown circuit breaker) are stepped through each real sub-bar inside every strategy
-    candle, recording the exact sub-bar exit timestamp and price.
+    candle, recording the exact sub-bar exit timestamp and price. A :class:`PreparedIntrabar`
+    (see :func:`prepare_intrabar`) is accepted too, for callers that reuse one frame many times.
 
     ``funding_rates`` is ``(event_times_ms, decimal_rates)`` from
     :func:`app.services.funding_fetcher.get_funding_rates`, used when
     ``config.funding_mode == "historical"``.
+
+    ``lightweight`` is for callers that only score the run (optimizer cells, walk-forward folds):
+    it skips the human-readable ``entry_detail`` / ``exit_detail`` strings, the per-candle
+    protective level arrays (returned all-NaN) and ``monthly_returns`` (returned empty). Trades,
+    every other metric and the equity curve are exactly what a full run produces.
     """
     n = len(df)
     fee_rate = EXCHANGE_FEES.get((config.exchange or "binance").lower(), EXCHANGE_FEES["binance"])
@@ -1293,15 +1384,31 @@ def run_backtest(
         ).tolist() if per_year > 0 else None
 
     # Optional finer-resolution sub-bars ("bar magnifier") for real-price intrabar execution.
-    sub_ms: np.ndarray | None = None
+    sub_ms: list | None = None
     sub_O = sub_H = sub_L = sub_C = None
+    # ``[sub_lo[i], sub_hi[i])`` are the sub-bars inside candle ``i``, resolved for every candle in
+    # one vectorised pass instead of two binary searches per candle visited.
+    sub_lo: list | None = None
+    sub_hi: list | None = None
     candle_span_ms = int(np.median(np.diff(times_ms))) if n >= 2 else 3_600_000
-    if intrabar is not None and len(intrabar) > 0:
-        sub_ms = _epoch_ms(intrabar["timestamp"])
-        sub_O = intrabar["open"].to_numpy(dtype=np.float64).tolist()
-        sub_H = intrabar["high"].to_numpy(dtype=np.float64).tolist()
-        sub_L = intrabar["low"].to_numpy(dtype=np.float64).tolist()
-        sub_C = intrabar["close"].to_numpy(dtype=np.float64).tolist()
+    # Plain Python ints: the loop below reads a candle's open/close instant several times.
+    T = times_ms.tolist()
+    T_close = T[1:] + [T[-1] + candle_span_ms] if n else []
+    sub = prepare_intrabar(intrabar)
+    if sub is not None:
+        sub_ms, sub_O, sub_H, sub_L, sub_C = sub.ms, sub.o, sub.h, sub.l, sub.c
+        sub_lo, sub_hi = sub.spans(times_ms, T_close)
+    # The protective walk's fast paths reason on price extremes, which a NaN would silently drop;
+    # a frame carrying any NaN price is checked bar by bar instead.
+    nan_in_ohlc = any(bool(np.isnan(cols.get(c)).any()) for c in ("open", "high", "low", "close"))
+    nan_in_sub = sub is not None and sub.has_nan
+    nan_in_bars = nan_in_ohlc or nan_in_sub
+    # Mark prices: a missing close (NaN) is "no new print", not a price of zero. Marking a position
+    # at NaN read as a total loss (``_mtm_value`` floors at 0), which faked a drawdown that could trip
+    # the drawdown halt, and closing at NaN settled it for nothing. Positions are therefore marked and
+    # settled at the last printed close; entries already refuse a missing price. Without any NaN this
+    # is ``C`` itself, so clean data is untouched.
+    M = pd.Series(C, dtype="float64").ffill().tolist() if nan_in_ohlc else C
 
     # ── Simulated slippage ──────────────────────────────────────────────────
     # A market order never fills at the printed level: it walks the book. ``slippage_pct`` moves
@@ -1387,6 +1494,12 @@ def run_backtest(
     # Filter verdict of the previous candle; intrabar entries on candle 0 have no filter data yet.
     prev_gate_ok = {side: not gates[side].rules for side in ("long", "short")}
     gate_ok = dict(prev_gate_ok)
+    # Resolved once: which sides have filter rules to evaluate, and which have a News Reactor
+    # threshold that can actually veto an entry (``news_gate_ok`` is True for every other side).
+    gate_long = gates["long"] if gates["long"].rules else None
+    gate_short = gates["short"] if gates["short"].rules else None
+    news_gates_long = news_sent is not None and news_block_long_below is not None
+    news_gates_short = news_sent is not None and news_block_short_above is not None
 
     def can_open(i: int) -> bool:
         """Entries are blocked after a circuit breaker, during the cooldown after an exit, and
@@ -1469,13 +1582,18 @@ def run_backtest(
         worst = max(s_val, k_val)
         return (True, worst) if worst >= news_exit_score else (False, 0.0)
 
-    def format_news_shock_detail(side: str, close_ts_ms: int, score: float) -> str:
+    def format_news_shock_detail(side: str, close_ts_ms: int, score: float) -> str | None:
+        if lightweight:
+            return None
         headline = triggering_headline_at(news_items, close_ts_ms, coin_sym, side)
         if headline is not None:
             return f"News shock ({score:+.0f}): {headline.title} [{headline.source}]"
         return f"News shock ({score:+.0f}, threshold ±{news_exit_score:g})"
 
-    def format_rules(rule_defs: list, compiled_rules: list[_Rule], fired: list[int], i: int) -> str:
+    def format_rules(rule_defs: list, compiled_rules: list[_Rule], fired: list[int],
+                     i: int) -> str | None:
+        if lightweight:
+            return None
         indices = fired if fired else list(range(len(rule_defs)))
         parts = [
             _format_rule_trigger(rule_defs[j], compiled_rules[j], cols, i)
@@ -1484,7 +1602,9 @@ def run_backtest(
         ]
         return " & ".join(parts)
 
-    def format_entry_detail(side: str, i: int, fired: list[int], intrabar_fill: bool) -> str:
+    def format_entry_detail(side: str, i: int, fired: list[int], intrabar_fill: bool) -> str | None:
+        if lightweight:
+            return None
         primary = format_rules(entry_rule_defs[side], entries[side].rules, fired, i)
         f_defs = filter_rule_defs[side]
         if not f_defs:
@@ -1493,7 +1613,10 @@ def run_backtest(
         filters_text = format_rules(f_defs, gates[side].rules, list(range(len(f_defs))), fi)
         return f"{primary}\nFilter: {filters_text}" if primary else f"Filter: {filters_text}"
 
-    def format_protective_detail(p: _Position, reason: str, exec_price: float, atr_now: float | None) -> str:
+    def format_protective_detail(p: _Position, reason: str, exec_price: float,
+                                 atr_now: float | None) -> str | None:
+        if lightweight:
+            return None
         long_side = p.side == "long"
         if reason == "stop_loss":
             sign = "-" if long_side else "+"
@@ -1635,6 +1758,8 @@ def run_backtest(
         """
         nonlocal balance, total_fees, last_exit_index, total_slippage
         nonlocal loss_streak, pause_index, loss_pauses
+        if price != price:
+            price = M[i]  # no print on this candle: settle at the last one (see ``M``)
         last_exit_index = i
         # Hard invariant: a trade can never exit before it was opened. Entry timestamps are
         # refined to sub-bar precision, so candle-close exits can land on the entry's own candle.
@@ -1690,7 +1815,8 @@ def run_backtest(
                     note = (f"Loss-streak pause: {pause_after} losing trade"
                             f"{'s' if pause_after != 1 else ''} in a row → no new entries for "
                             f"{pause_candles} candle{'s' if pause_candles != 1 else ''}")
-                    exit_detail = f"{exit_detail} · {note}" if exit_detail else note
+                    if not lightweight:
+                        exit_detail = f"{exit_detail} · {note}" if exit_detail else note
             else:
                 loss_streak = 0  # a winner (or a flat trade) breaks the streak, as in _streaks
 
@@ -1777,12 +1903,9 @@ def run_backtest(
 
     def sub_bar_span(i: int) -> tuple[int, int] | None:
         """``[lo, hi)`` sub-bar indices covering candle ``i``, or None when it has none."""
-        if sub_ms is None or sub_O is None:
+        if sub_lo is None:
             return None
-        c_ms = int(times_ms[i])
-        next_ms = int(times_ms[i + 1]) if i + 1 < n else c_ms + candle_span_ms
-        lo = int(np.searchsorted(sub_ms, c_ms, side="left"))
-        hi = int(np.searchsorted(sub_ms, next_ms, side="left"))
+        lo, hi = sub_lo[i], sub_hi[i]
         return (lo, hi) if lo < hi else None
 
     def first_touch(span: tuple[int, int], price: float, kind: int) -> int:
@@ -1837,30 +1960,125 @@ def run_backtest(
         Returns ``(exec_price, reason, exit_ms)``.
         """
         nonlocal peak_equity
-        c_ms = int(times_ms[i])
+        c_ms = T[i]
         sl_lvl = tp_lvl = trail_lvl = be_lvl = None
         idle = not has_protective and rule_price is None  # nothing on this candle can exit
+        long_side = p.side == "long"
         # Partial take profit still pending on this position (engine v7): its level is fixed off
         # the entry price, so it is known before the candle starts.
         ptp_lvl = None
         if ptp_pct and not p.partial_tp_taken and p.entry_price > 0:
-            ptp_lvl = p.entry_price * ((1.0 + ptp_pct / 100.0) if p.side == "long"
+            ptp_lvl = p.entry_price * ((1.0 + ptp_pct / 100.0) if long_side
                                        else (1.0 - ptp_pct / 100.0))
+        # Levels anchored at the entry never move while the position is open, so they are resolved
+        # once per candle rather than on every leg of every sub-bar.
+        sl_fixed = _fixed_sl_level(p.entry_price, p.side, sl_pct, sl_atr, p.entry_atr)
+        tp_fixed = _fixed_tp_level(p.entry_price, p.side, tp_pct, tp_atr, p.entry_atr)
+        # What makes ``_eval_protective_bar`` consider the partial at all, bar the "not taken yet".
+        ptp_in_play = ptp_lvl is not None and (
+            tp_fixed is None or ((ptp_lvl < tp_fixed) if long_side else (ptp_lvl > tp_fixed)))
+        dd_sign = 1.0 if long_side else -1.0
+
+        def settle_quiet(fav_px: float, adv_px: float) -> bool:
+            """Settle a stretch of price on which provably nothing can fire, without walking it.
+
+            ``fav_px`` / ``adv_px`` are the most favourable and most adverse prices the stretch
+            printed (one bar, or every remaining sub-bar of a candle). Applies exactly the state
+            :func:`_eval_protective_bar` would leave behind there (watermark, adverse watermark,
+            peak equity and the levels it reports) and returns True; returns False, touching
+            nothing, whenever any exit *might* fire, so the full walk runs instead.
+
+            Sound because everything the walk compares against only ever tightens along the path:
+            the watermark only rises (long) / falls (short), the equity peak only rises, and every
+            adverse level is monotone in both. The levels computed from the stretch's *final* state
+            therefore bound every level the walk could meet on the way, and a stretch whose adverse
+            extreme stays beyond that bound — while its favourable extreme stays short of the take
+            profit and the pending partial — cannot trigger anything. Marking to market is monotone
+            in price too, so the equity peak the walk would reach is the one at ``fav_px``.
+            Callers guarantee there is no NaN among the prices.
+            """
+            nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl
+            wm = p.watermark
+            if (fav_px > wm) if long_side else (fav_px < wm):
+                wm = fav_px
+            peak = peak_equity
+            eq = balance + _mtm_value(p, fav_px)
+            if eq > peak:
+                peak = eq
+            trail = _trailing_level(wm, atr_now, stop_mult, trail_pct, p.side)
+            be = _breakeven_level(p.entry_price, wm, be_trigger_pct, be_offset_pct, p.side,
+                                  force_armed=p.be_forced)
+            dd = None
+            if max_dd_pct and peak > 0 and p.qty > 0:
+                floor_eq = peak * (1.0 - max_dd_pct / 100.0)
+                if floor_eq > balance:
+                    dd = p.entry_price + dd_sign * (
+                        floor_eq - balance - p.basis - p.funding_pnl) / p.qty
+            bound = None
+            for level in (p.liq_price, sl_fixed, be, trail, dd):
+                if level is not None and (
+                        bound is None or ((level > bound) if long_side else (level < bound))):
+                    bound = level
+            partial_live = ptp_in_play and not p.partial_tp_taken
+            if long_side:
+                if (bound is not None and not adv_px > bound) \
+                        or (tp_fixed is not None and not fav_px < tp_fixed) \
+                        or (partial_live and not fav_px < ptp_lvl):
+                    return False
+                p.adverse_watermark = min(p.adverse_watermark, adv_px)
+            else:
+                if (bound is not None and not adv_px < bound) \
+                        or (tp_fixed is not None and not fav_px > tp_fixed) \
+                        or (partial_live and not fav_px > ptp_lvl):
+                    return False
+                p.adverse_watermark = max(p.adverse_watermark, adv_px)
+            p.watermark = wm
+            peak_equity = peak
+            sl_lvl, tp_lvl, trail_lvl, be_lvl = sl_fixed, tp_fixed, trail, be
+            return True
+
+        def quiet_bar(bar_o: float, bar_h: float, bar_l: float, bar_c: float,
+                      nan_possible: bool) -> bool:
+            """:func:`settle_quiet` for one whole bar that opened with the position already held.
+
+            The walk visits the open and the three leg targets. Whatever the bar's direction, the
+            highest of those prints is ``max(open, high)`` and the lowest ``min(open, low)``: the
+            close only joins the favourable side of a long on a bearish bar (where it sits below
+            the open) and the adverse side on a bullish one (where it sits above it).
+            """
+            if nan_possible and not (bar_o == bar_o and bar_h == bar_h
+                                     and bar_l == bar_l and bar_c == bar_c):
+                return False
+            hi_px = bar_h if bar_h > bar_o else bar_o
+            lo_px = bar_l if bar_l < bar_o else bar_o
+            return settle_quiet(hi_px, lo_px) if long_side else settle_quiet(lo_px, hi_px)
+
+        def quiet_span(lo: int, hi: int) -> bool:
+            """:func:`settle_quiet` for sub-bars ``[lo, hi)`` at once, none of them an entry bar."""
+            hi_px = max(max(sub_O[lo:hi]), max(sub_H[lo:hi]))
+            lo_px = min(min(sub_O[lo:hi]), min(sub_L[lo:hi]))
+            if rule_price is not None and (
+                    (hi_px >= rule_price) if rule_kind == _CROSS_ABOVE else (lo_px <= rule_price)):
+                return False  # the exit rule's level printed somewhere: find out where, bar by bar
+            return settle_quiet(hi_px, lo_px) if long_side else settle_quiet(lo_px, hi_px)
 
         def walk(bar_o: float, bar_h: float, bar_l: float, bar_c: float,
                  kind: int | None, bar_ms: int) -> tuple[float | None, str]:
             """Resolve one bar: the earlier of a protective exit and the exit-rule level."""
             nonlocal peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl
-            fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl = _eval_protective_bar(
-                p, bar_o, bar_h, bar_l, bar_c,
-                atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
-                balance, peak_equity, entry_kind=kind,
-                be_trigger_pct=be_trigger_pct, be_offset_pct=be_offset_pct,
-                sl_atr=sl_atr, tp_atr=tp_atr,
-                ptp_level=ptp_lvl,
-                on_partial=(lambda px: partial_close(p, bar_ms, px)) if ptp_lvl is not None else None,
-                rule_price=rule_price, rule_kind=rule_kind,
-            )
+            if kind is None and quiet_bar(bar_o, bar_h, bar_l, bar_c, nan_in_bars):
+                fill, reason = None, ""
+            else:
+                fill, reason, peak_equity, sl_lvl, tp_lvl, trail_lvl, be_lvl = _eval_protective_bar(
+                    p, bar_o, bar_h, bar_l, bar_c,
+                    atr_now, sl_pct, tp_pct, stop_mult, trail_pct, max_dd_pct,
+                    balance, peak_equity, entry_kind=kind,
+                    be_trigger_pct=be_trigger_pct, be_offset_pct=be_offset_pct,
+                    sl_atr=sl_atr, tp_atr=tp_atr,
+                    ptp_level=ptp_lvl,
+                    on_partial=(lambda px: partial_close(p, bar_ms, px)) if ptp_lvl is not None else None,
+                    rule_price=rule_price, rule_kind=rule_kind,
+                )
             if rule_price is not None:
                 high_px, low_px = _post_entry_extremes(bar_o, bar_h, bar_l, bar_c, kind)
                 reached = high_px >= rule_price if rule_kind == _CROSS_ABOVE else low_px <= rule_price
@@ -1882,6 +2100,8 @@ def run_backtest(
                 p.adverse_watermark = adv
 
         def record_levels() -> None:
+            if lightweight:
+                return  # nobody draws a scored-only run's levels
             if ptp_lvl is not None:
                 partial_tp_levels[i] = ptp_lvl
             if sl_lvl is not None:
@@ -1903,7 +2123,7 @@ def run_backtest(
                 # Falls through safely to ``hi`` when the threshold wasn't in the sub-bars.
                 start_s = first_touch(span, p.trigger_price or p.entry_price, entry_kind)
                 if start_s < hi:
-                    p.entry_ms = int(sub_ms[start_s])
+                    p.entry_ms = sub_ms[start_s]
                     # Funding only runs from the instant the order actually filled.
                     p.last_funding_ms = max(p.last_funding_ms, p.entry_ms)
             if start_s < hi:
@@ -1912,12 +2132,25 @@ def run_backtest(
                     # sub-bars still printed a range this trade lived through.
                     track_extremes(max(sub_H[start_s:hi]), min(sub_L[start_s:hi]))
                     return None, "", c_ms
-                for s in range(start_s, hi):
-                    fill, reason = walk(sub_O[s], sub_H[s], sub_L[s], sub_C[s],
-                                        entry_kind if s == start_s else None, int(sub_ms[s]))
+                first = start_s
+                if entry_kind is not None:
+                    # The entry's own sub-bar: only the path after the fill may exit.
+                    fill, reason = walk(sub_O[first], sub_H[first], sub_L[first], sub_C[first],
+                                        entry_kind, sub_ms[first])
                     if fill is not None:
                         record_levels()
-                        return fill, reason, int(sub_ms[s])
+                        return fill, reason, sub_ms[first]
+                    first += 1
+                # The usual case by far: nothing fires on the rest of the candle, which then
+                # settles in one step instead of one walk per sub-bar.
+                if first < hi and not nan_in_sub and quiet_span(first, hi):
+                    record_levels()
+                    return None, "", c_ms
+                for s in range(first, hi):
+                    fill, reason = walk(sub_O[s], sub_H[s], sub_L[s], sub_C[s], None, sub_ms[s])
+                    if fill is not None:
+                        record_levels()
+                        return fill, reason, sub_ms[s]
                 record_levels()
                 # Sub-bars are the authority on what printed when: a level the candle's own
                 # aggregate OHLC reached but no sub-bar did stays untriggered here.
@@ -1955,7 +2188,7 @@ def run_backtest(
         close_exit = False
         if exec_price is None and triggered and rule_kind is None:
             # Candle-close exit rule: it fills at the close, which comes after the intrabar entry.
-            exec_price, reason, exit_ms = rule_price, RULE_EXIT_REASON[p.side], int(times_ms[i])
+            exec_price, reason, exit_ms = rule_price, RULE_EXIT_REASON[p.side], T[i]
             close_exit = True
         return exec_price, reason, max(exit_ms, p.entry_ms), fired, close_exit
 
@@ -2000,17 +2233,18 @@ def run_backtest(
 
     for i in range(n):
         price = C[i]
-        c_ms = int(times_ms[i])
-        c_close_ms = int(times_ms[i + 1]) if i + 1 < n else c_ms + candle_span_ms
+        c_ms = T[i]
+        c_close_ms = T_close[i]
         atr_now = atr[i] if atr is not None else None
 
         # Filters are evaluated on every candle so their crossing state stays current. Each side
         # has its own: ``filters`` gate long entries, ``short_filters`` gate short entries, and
         # the News Reactor entry guardrails layer right on top with the exact same zero-lookahead
         # prev_gate_ok / gate_ok semantics.
-        for side in ("long", "short"):
-            rule_gate = gates[side].evaluate(i)[0] if gates[side].rules else True
-            gate_ok[side] = rule_gate and news_gate_ok(side, i)
+        gate_ok["long"] = (gate_long.evaluate(i)[0] if gate_long is not None else True) and (
+            not news_gates_long or news_gate_ok("long", i))
+        gate_ok["short"] = (gate_short.evaluate(i)[0] if gate_short is not None else True) and (
+            not news_gates_short or news_gate_ok("short", i))
 
         if pos is None:
             entry_side = entry_price = entry_kind = None
@@ -2143,7 +2377,7 @@ def run_backtest(
                     if flip_is_exit:
                         opp_label = "Short" if opp == "short" else "Long"
                         opp_text = format_entry_detail(opp, i, flip_fired, flip_kind is not None)
-                        detail = f"Reversed to {opp_label}: {opp_text}"
+                        detail = None if lightweight else f"Reversed to {opp_label}: {opp_text}"
                     else:
                         detail = format_rules(exit_rule_defs[cur], ex.rules, fired, i)
                 else:
@@ -2222,25 +2456,26 @@ def run_backtest(
         # Settle funding through this candle's close before marking to market, so the equity
         # curve carries the cost of holding the position through the bar.
         if pos is not None:
-            accrue_to(pos, c_close_ms, price)
+            accrue_to(pos, c_close_ms, M[i])
 
         # Mark to market after this candle's trades.
-        equity[i] = balance + (_mtm_value(pos, price) if pos else 0.0)
+        eq_now = balance + (_mtm_value(pos, M[i]) if pos else 0.0)
+        equity[i] = eq_now
         in_position[i] = pos is not None
 
         # Keep peak_equity current and catch flat/post-fee drawdown breaches too.
-        if equity[i] > peak_equity:
-            peak_equity = equity[i]
+        if eq_now > peak_equity:
+            peak_equity = equity[i]  # the stored float64, exactly as the curve holds it
         if max_dd_pct and not halted and peak_equity > 0 \
-                and (peak_equity - equity[i]) / peak_equity * 100.0 >= max_dd_pct:
+                and (peak_equity - eq_now) / peak_equity * 100.0 >= max_dd_pct:
             if pos is not None:
                 close_position(
                     pos,
                     i,
                     c_ms,
-                    price,
+                    M[i],
                     "max_drawdown",
-                    exit_detail=format_protective_detail(pos, "max_drawdown", price, atr_now),
+                    exit_detail=format_protective_detail(pos, "max_drawdown", M[i], atr_now),
                     funding_end_ms=c_close_ms,  # the breach is measured on this candle's close
                 )
                 pos = None
@@ -2251,7 +2486,9 @@ def run_backtest(
             halted = True
             halt_date = _iso(c_ms)
 
-        prev_gate_ok = dict(gate_ok)
+        # Every key of ``gate_ok`` is rewritten at the top of the next candle before anything reads
+        # it, so swapping the two dicts is the copy without the allocation.
+        prev_gate_ok, gate_ok = gate_ok, prev_gate_ok
 
     # Close anything still open at the last close.
     if pos is not None:
@@ -2259,9 +2496,9 @@ def run_backtest(
             pos,
             n - 1,
             int(times_ms[n - 1]),
-            C[n - 1],
+            M[n - 1],
             "end_of_data",
-            exit_detail=format_protective_detail(pos, "end_of_data", C[n - 1], None),
+            exit_detail=format_protective_detail(pos, "end_of_data", M[n - 1], None),
             # Already settled by the final mark-to-market; passing it again is idempotent.
             funding_end_ms=int(times_ms[n - 1]) + candle_span_ms,
         )
@@ -2297,7 +2534,12 @@ def run_backtest(
         peaks = np.maximum.accumulate(np.maximum(equity, initial))
         result.max_drawdown = round(float(((peaks - equity) / peaks).max()) * 100, 2)
         result.exposure_pct = round(float(in_position.mean()) * 100, 2)
-        result.buy_hold_roi_pct = round((C[-1] / C[0] - 1) * 100, 2)
+        # First and last *printed* closes: a leading/trailing NaN (or a zero) used to make this NaN
+        # or raise ZeroDivisionError. On clean data these are C[0] and C[-1], exactly as before.
+        first_px = next((c for c in C if c > 0), None)
+        last_px = next((c for c in reversed(C) if c > 0), None)
+        if first_px is not None and last_px is not None:
+            result.buy_hold_roi_pct = round((last_px / first_px - 1) * 100, 2)
         sharpe = _sharpe(equity, times_ms)
         result.sharpe_ratio = round(sharpe, 2) if sharpe is not None else None
         sortino = _sortino(equity, times_ms)
@@ -2306,7 +2548,8 @@ def run_backtest(
         result.cagr_pct = round(cagr, 2) if cagr is not None else None
         if result.cagr_pct is not None and result.max_drawdown > 0:
             result.calmar_ratio = round(result.cagr_pct / result.max_drawdown, 2)
-        result.monthly_returns = _monthly_returns(equity, times_ms, initial)
+        if not lightweight:
+            result.monthly_returns = _monthly_returns(equity, times_ms, initial)
     if trades:
         gross_win = sum(t.pnl for t in trades if t.pnl > 0)
         gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)

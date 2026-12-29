@@ -60,6 +60,10 @@ NONCE_TTL_SECONDS = 300  # a challenge is valid for 5 minutes
 GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
 JWKS_TTL_SECONDS = 3600
+# An unknown ``kid`` on a fresh key set forces a refresh (Google may just have rotated), but at most
+# this often: the ``kid`` is attacker-controlled, so forged credentials with random ids must not turn
+# every sign-in attempt into an outbound call to Google (and get us rate-limited there).
+JWKS_FORCED_REFRESH_SECONDS = 60
 CLOCK_SKEW_SECONDS = 60
 
 SIWE_STATEMENT = (
@@ -207,15 +211,17 @@ def close() -> None:
 
 _jwks: dict[str, dict] = {}
 _jwks_expiry: float = 0.0
+_jwks_forced_at: float = float("-inf")   # last refresh forced by an unknown kid
 _jwks_lock = threading.Lock()
 
 
 def reset_jwks_cache() -> None:
     """Forget the cached Google signing keys (used by tests)."""
-    global _jwks, _jwks_expiry
+    global _jwks, _jwks_expiry, _jwks_forced_at
     with _jwks_lock:
         _jwks = {}
         _jwks_expiry = 0.0
+        _jwks_forced_at = float("-inf")
 
 
 def _cache_seconds(response) -> int:
@@ -250,8 +256,14 @@ def _fetch_google_keys() -> dict[str, dict]:
 
 def _google_key(kid: str) -> dict:
     """One signing key, refreshing the cache once if ``kid`` is unknown (Google rotates them)."""
+    global _jwks_forced_at
     with _jwks_lock:
         cached, fresh = dict(_jwks), _jwks_expiry > time.time()
+        if fresh and kid not in cached:
+            now = time.time()
+            if now - _jwks_forced_at < JWKS_FORCED_REFRESH_SECONDS:
+                raise AuthError("This Google sign-in was signed with an unknown key")
+            _jwks_forced_at = now
     if fresh and kid in cached:
         return cached[kid]
     keys = _fetch_google_keys()

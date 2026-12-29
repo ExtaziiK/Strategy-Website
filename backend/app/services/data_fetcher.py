@@ -23,6 +23,7 @@ import logging
 import re
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
@@ -49,6 +50,12 @@ MAX_INTRABAR_BARS = 24_000                       # keeps cold sub-candle fetches
 WEEK_ORIGIN_MS = 4 * 86_400_000  # 1970-01-05, a Monday: Binance weeks open on Mondays
 TAIL_TTL_MS = 30_000
 MAX_CONCURRENCY = 8
+# Memory bounds for the candle cache (a cached candle costs 48 bytes). A single series never grows
+# past MAX_SERIES_CANDLES (~7 MB: the whole 1h history since 2017 still fits, while 5m/15m sub-candle
+# windows stop accumulating), and all series together stay under MAX_CACHED_CANDLES (~72 MB), the
+# least recently used series being dropped first.
+MAX_SERIES_CANDLES = 150_000
+MAX_CACHED_CANDLES = 1_500_000
 FALLBACK_BASE_URL = "https://data-api.binance.vision"
 BINANCE_FUTURES_BASE_URL = "https://fapi.binance.com"
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
@@ -131,6 +138,25 @@ def _switch_from(base: str) -> None:
             _base_index = (_base_index + 1) % len(_bases)
 
 
+def _retry_after_s(resp: httpx.Response, default: float = 1.0) -> float:
+    """``Retry-After`` in seconds (capped at 10 s). The header may also be an HTTP date, which is
+    not worth parsing: an unreadable value just means "back off a little"."""
+    try:
+        return min(max(float(resp.headers.get("Retry-After", default)), 0.0), 10.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_list(resp: httpx.Response) -> list | None:
+    """The response's JSON array, or None when the body is not one (an HTML error page served
+    with 200, a truncated body, an error object): a venue fault, never the caller's."""
+    try:
+        raw = resp.json()
+    except ValueError:
+        return None
+    return raw if isinstance(raw, list) else None
+
+
 def _request_klines(interval: str, start_ms: int, end_ms: int, symbol: str = SYMBOL) -> list:
     params = {"symbol": symbol, "interval": interval, "startTime": start_ms, "endTime": end_ms, "limit": PAGE_LIMIT}
     problem = "no response"
@@ -144,14 +170,19 @@ def _request_klines(interval: str, start_ms: int, end_ms: int, symbol: str = SYM
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
             continue
         if resp.status_code == 200:
-            return resp.json()
+            rows = _json_list(resp)
+            if rows is not None:
+                return rows
+            problem = f"unreadable response from {base}: {resp.text[:120]!r}"
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
         problem = f"HTTP {resp.status_code} from {base}"
         if resp.status_code in (403, 451):  # region-blocked: try the other endpoint
             log.warning("%s; switching Binance endpoint", problem)
             _switch_from(base)
             continue
         if resp.status_code in (418, 429):  # rate limited
-            time.sleep(min(float(resp.headers.get("Retry-After", 1)), 10.0))
+            time.sleep(_retry_after_s(resp))
             continue
         if resp.status_code >= 500:
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
@@ -171,10 +202,15 @@ def _request_futures_klines(interval: str, start_ms: int, end_ms: int, symbol: s
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
             continue
         if resp.status_code == 200:
-            return resp.json()
+            rows = _json_list(resp)
+            if rows is not None:
+                return rows
+            problem = f"unreadable response from {BINANCE_FUTURES_BASE_URL}: {resp.text[:120]!r}"
+            time.sleep(min(0.25 * 2 ** attempt, 4.0))
+            continue
         problem = f"HTTP {resp.status_code} from {BINANCE_FUTURES_BASE_URL}"
         if resp.status_code in (418, 429):
-            time.sleep(min(float(resp.headers.get("Retry-After", 1)), 10.0))
+            time.sleep(_retry_after_s(resp))
             continue
         if resp.status_code >= 500:
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
@@ -197,7 +233,12 @@ def _request_hyperliquid_candles(hl_coin: str, interval: str, start_ms: int, end
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
             continue
         if resp.status_code == 200:
-            raw = resp.json()
+            try:
+                raw = resp.json()
+            except ValueError:
+                problem = f"unreadable response from {HYPERLIQUID_INFO_URL}: {resp.text[:120]!r}"
+                time.sleep(min(0.25 * 2 ** attempt, 4.0))
+                continue
             if not isinstance(raw, list):
                 return []
             return [
@@ -207,7 +248,7 @@ def _request_hyperliquid_candles(hl_coin: str, interval: str, start_ms: int, end
             ]
         problem = f"HTTP {resp.status_code} from {HYPERLIQUID_INFO_URL}"
         if resp.status_code in (429,):
-            time.sleep(min(float(resp.headers.get("Retry-After", 1)), 10.0))
+            time.sleep(_retry_after_s(resp))
             continue
         if resp.status_code >= 500:
             time.sleep(min(0.25 * 2 ** attempt, 4.0))
@@ -258,7 +299,14 @@ def _fetch_from_source(source: str, coin: str, interval: str,
     rows = [row[:6] for page in pages for row in page]
     if not rows:
         return _EMPTY_TIMES, _EMPTY_DATA
-    arr = np.array(rows, dtype=np.float64)  # exchanges send prices as strings; numpy parses them
+    try:
+        arr = np.array(rows, dtype=np.float64)  # exchanges send prices as strings; numpy parses them
+        if arr.ndim != 2 or arr.shape[1] != 6:
+            raise ValueError(f"expected 6 fields per candle, got shape {arr.shape}")
+    except (TypeError, ValueError) as exc:
+        # A malformed page is the venue's fault: report it as such (502, and the coin's secondary
+        # source gets its chance) rather than as a ValueError the API would answer with a 400.
+        raise MarketDataError(f"Malformed candle data from {source}: {exc}") from None
     times = arr[:, 0].astype(np.int64)
     times, first = np.unique(times, return_index=True)  # sorted, de-duplicated
     return times, arr[first, 1:6]
@@ -306,9 +354,26 @@ class _IntervalCache:
         self.covered_from: int | None = None
         self.covered_to: int | None = None
 
+    @property
+    def size(self) -> int:
+        """Candles held (read without the lock: a slightly stale count is fine for budgeting)."""
+        return len(self.times)
+
+    def _would_outgrow(self, start_ms: int, end_ms: int, step_ms: int) -> bool:
+        """Would serving this request grow the contiguous span past :data:`MAX_SERIES_CANDLES`?"""
+        if self.covered_from <= start_ms and end_ms <= self.covered_to:
+            return False  # nothing to add (the tail refresh below keeps the span's size)
+        lo = min(start_ms, self.covered_from)
+        hi = max(end_ms, self.covered_to)
+        return (hi - lo) // step_ms + 1 > MAX_SERIES_CANDLES
+
     def get(self, start_ms: int, end_ms: int, now_ms: int) -> tuple[np.ndarray, np.ndarray]:
+        step_ms = UNIT_MS[self.interval[-1]] * int(self.interval[:-1])
         with self.lock:
-            if self.covered_from is None:
+            # Extending (or bridging a gap to) a far-away window would grow the span without bound,
+            # so such a request replaces the span with just its own window instead. Only assigned
+            # once the fetch succeeded, so a failure leaves the old span intact.
+            if self.covered_from is None or self._would_outgrow(start_ms, end_ms, step_ms):
                 self.times, self.data = _fetch_range(self.interval, start_ms, end_ms, coin=self.coin)
                 self.covered_from, self.covered_to = start_ms, end_ms
             else:
@@ -323,7 +388,6 @@ class _IntervalCache:
                 # as the closed 00:00 8h candle. Crossing a boundary therefore always re-fetches,
                 # and so does the first few seconds of a new candle, while the venue is still
                 # finalising the previous bar's close.
-                step_ms = UNIT_MS[self.interval[-1]] * int(self.interval[:-1])
                 origin_ms = _bucket_origin(self.interval[-1])
                 crossed_boundary = ((now_ms - origin_ms) // step_ms) != \
                     ((self.covered_to - origin_ms) // step_ms)
@@ -347,16 +411,45 @@ class _IntervalCache:
             return self.times[lo:hi].copy(), self.data[lo:hi].copy()
 
 
-_caches: dict[tuple[str, str], _IntervalCache] = {}
+_caches: OrderedDict[tuple[str, str], _IntervalCache] = OrderedDict()  # least recently used first
 _caches_lock = threading.Lock()
 
 
 def _cache_for(interval: str, coin: str = "BTC") -> _IntervalCache:
     key = (normalize_coin(coin), interval)
     with _caches_lock:
-        if key not in _caches:
-            _caches[key] = _IntervalCache(*key)
-        return _caches[key]
+        cache = _caches.get(key)
+        if cache is None:
+            cache = _caches[key] = _IntervalCache(*key)
+        else:
+            _caches.move_to_end(key)
+        return cache
+
+
+def _enforce_budget(keep: _IntervalCache) -> None:
+    """Drop least recently used series until every cached candle fits :data:`MAX_CACHED_CANDLES`.
+
+    Only ever takes ``_caches_lock`` (never a series lock), so it cannot deadlock with a fetch in
+    progress; a series dropped mid-fetch simply finishes for its caller and is not kept.
+    """
+    with _caches_lock:
+        total = sum(c.size for c in _caches.values())
+        for key in list(_caches):
+            if total <= MAX_CACHED_CANDLES:
+                break
+            cache = _caches[key]
+            if cache is keep:
+                continue
+            total -= cache.size
+            del _caches[key]
+
+
+def _cached_candles(interval: str, coin: str, start_ms: int, end_ms: int,
+                    now_ms: int) -> tuple[np.ndarray, np.ndarray]:
+    cache = _cache_for(interval, coin)
+    out = cache.get(start_ms, end_ms, now_ms)
+    _enforce_budget(keep=cache)
+    return out
 
 
 def clear_cache() -> None:
@@ -453,7 +546,7 @@ def get_intrabar_data(timeframe: str, start_ms: int, end_ms: int,
     clamped_end = min(end_ms, now_ms)
     if clamped_end < start_ms:
         return None
-    times, data = _cache_for(interval, coin).get(start_ms, clamped_end, now_ms)
+    times, data = _cached_candles(interval, coin, start_ms, clamped_end, now_ms)
     if len(times) == 0:
         return None
     return pd.DataFrame({
@@ -483,7 +576,7 @@ def get_market_data(coin: str = "BTC", timeframe: str = "1h", lookback_days: int
         if start_ms > end_ms:
             raise ValueError(f"The selected period is shorter than one {amount}{unit} candle")
 
-    times, data = _cache_for(interval, spec.symbol).get(start_ms, end_ms, now_ms)
+    times, data = _cached_candles(interval, spec.symbol, start_ms, end_ms, now_ms)
     if resample:
         times, data = _resample(times, data, amount * UNIT_MS[unit], _bucket_origin(unit))
     if len(times) == 0:
@@ -520,7 +613,7 @@ def get_chart_candles(coin: str = "BTC", interval: str = "1h", bars: int = 180) 
     if key in ("5m", "15m"):
         step_ms = UNIT_MS["m"] * int(key[:-1])
         start_ms = now_ms - (bars + 5) * step_ms
-        times, data = _cache_for(key, spec.symbol).get(start_ms, now_ms, now_ms)
+        times, data = _cached_candles(key, spec.symbol, start_ms, now_ms, now_ms)
         if len(times) == 0:
             raise ValueError(f"No {spec.pair} {key} candle data available")
         if len(times) > bars:

@@ -47,7 +47,12 @@ from app.models_research import (
     WalkForwardRequest,
     WalkForwardResponse,
 )
-from app.services.backtester import BacktestOutput, run_backtest
+from app.services.backtester import (
+    BacktestOutput,
+    PreparedIntrabar,
+    prepare_intrabar,
+    run_backtest,
+)
 # The canonical annualisation of the equity curve, shared with the backtester so a walk-forward
 # Sharpe is computed exactly the way a single-run Sharpe is.
 from app.services.backtester import _sharpe as sharpe_of, _sortino as sortino_of
@@ -379,6 +384,14 @@ class _Market:
     intrabar: Optional[pd.DataFrame] = None
     funding_rates: Optional[tuple[np.ndarray, np.ndarray]] = None
     htf_cache: dict = field(default_factory=dict)
+    # ``intrabar`` converted once for the whole sweep (see :func:`sub_bars`).
+    _prepared: Optional[PreparedIntrabar] = field(default=None, repr=False)
+
+    def sub_bars(self) -> Optional[PreparedIntrabar]:
+        """The sub-candles in the form every backtest of the sweep reads, built on first use."""
+        if self._prepared is None and self.intrabar is not None:
+            self._prepared = prepare_intrabar(self.intrabar)
+        return self._prepared
 
 
 def _active_rules(config: StrategyConfig) -> list:
@@ -484,10 +497,15 @@ def _slice_intrabar(market: _Market, start_ms: int, end_ms: int) -> Optional[pd.
 
 
 def _evaluate(market: _Market, config: StrategyConfigInput) -> BacktestOutput:
-    """One backtest over the shared frame, computing only the indicators it still needs."""
+    """One scored backtest over the shared frame, computing only the indicators it still needs.
+
+    Lightweight: a grid cell only ever reads the summary metrics, so the run skips formatting trade
+    descriptions and recording per-candle stop levels nobody will draw.
+    """
     ensure_missing_indicators(market, config)
     return run_backtest(
-        market.df, config, intrabar=market.intrabar, funding_rates=market.funding_rates,
+        market.df, config, intrabar=market.sub_bars(), funding_rates=market.funding_rates,
+        lightweight=True,
     )
 
 
@@ -775,10 +793,11 @@ def run_walk_forward(req: WalkForwardRequest) -> WalkForwardResponse:
     for index, fold in enumerate(folds):
         is_df = market.df.iloc[fold.is_start:fold.is_end].reset_index(drop=True)
         oos_df = market.df.iloc[fold.oos_start:fold.oos_end].reset_index(drop=True)
-        is_intrabar = _slice_intrabar(
-            market, int(all_times_ms[fold.is_start]), int(all_times_ms[fold.is_end - 1]) + tf_ms)
-        oos_intrabar = _slice_intrabar(
-            market, int(all_times_ms[fold.oos_start]), int(all_times_ms[fold.oos_end - 1]) + tf_ms)
+        # Converted once per fold: every candidate of the in-sample grid reuses the same slice.
+        is_intrabar = prepare_intrabar(_slice_intrabar(
+            market, int(all_times_ms[fold.is_start]), int(all_times_ms[fold.is_end - 1]) + tf_ms))
+        oos_intrabar = prepare_intrabar(_slice_intrabar(
+            market, int(all_times_ms[fold.oos_start]), int(all_times_ms[fold.oos_end - 1]) + tf_ms))
 
         chosen_params: dict[str, float] = {}
         chosen = req.config
@@ -790,7 +809,7 @@ def run_walk_forward(req: WalkForwardRequest) -> WalkForwardResponse:
             best_combo: Optional[tuple[float, ...]] = None
             for combo, config in candidates:
                 output = run_backtest(is_df, config, intrabar=is_intrabar,
-                                      funding_rates=market.funding_rates)
+                                      funding_rates=market.funding_rates, lightweight=True)
                 cell = _cell(float(combo[0]), float(combo[1]) if len(combo) > 1 else None,
                              output.result, req.metric, req.min_trades)
                 if _is_candidate(cell) and (best_cell is None or _sort_key(cell) > _sort_key(best_cell)):
@@ -805,11 +824,12 @@ def run_walk_forward(req: WalkForwardRequest) -> WalkForwardResponse:
                 # rather than trading the least-bad overfit.
                 chosen, is_output = req.config, None
 
+        # Both runs are scored, never displayed trade by trade: lightweight.
         if is_output is None:
             is_output = run_backtest(is_df, chosen, intrabar=is_intrabar,
-                                     funding_rates=market.funding_rates)
+                                     funding_rates=market.funding_rates, lightweight=True)
         oos_output = run_backtest(oos_df, chosen, intrabar=oos_intrabar,
-                                  funding_rates=market.funding_rates)
+                                  funding_rates=market.funding_rates, lightweight=True)
 
         oos_times_ms = (oos_df["timestamp"].astype("int64") // 1_000_000).to_numpy()
         closes = oos_df["close"].to_numpy(dtype=np.float64)

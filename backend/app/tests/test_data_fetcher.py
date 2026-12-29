@@ -306,3 +306,123 @@ def test_get_intrabar_data_fetches_finer_interval(binance):
     assert binance.requests[0]["interval"] == "5m"
     assert list(sub.columns) == ["timestamp", "open", "high", "low", "close"]
     assert len(sub) > 1000
+
+
+# ── Memory bounds & concurrency (Milestone 4A) ───────────────────────────────
+
+def test_a_far_away_window_replaces_the_series_instead_of_bridging(binance, monkeypatch):
+    """Regression: the cache kept one contiguous span per series, so a short window far from it
+    fetched (and then held forever) every candle in between."""
+    monkeypatch.setattr(fetcher, "MAX_SERIES_CANDLES", 2_000)
+    get_btc_data("1h", lookback_days=10)
+    seen = len(binance.requests)
+    df = get_btc_data("1h", start_date="2023-01-01", end_date="2023-01-10")
+    new = binance.new_requests(seen)
+    assert len(new) == 1 and new[0]["start"] == ms("2023-01-01")   # not ~12k bridging candles
+    assert len(df) == 240 and df["timestamp"].iloc[0] == pd.Timestamp("2023-01-01", tz="UTC")
+    cache = fetcher._caches[("BTC", "1h")]
+    assert cache.size == 240 and cache.covered_from == ms("2023-01-01")
+
+
+def test_a_series_never_outgrows_its_cap(binance, monkeypatch):
+    """Regression: adjacent windows (e.g. walking a backtest through the years) grew one series
+    without bound; it now stays under MAX_SERIES_CANDLES and every answer stays exact."""
+    monkeypatch.setattr(fetcher, "MAX_SERIES_CANDLES", 500)
+    for month in range(1, 7):
+        df = get_btc_data("1h", start_date=f"2023-{month:02d}-01", end_date=f"2023-{month:02d}-10")
+        assert len(df) == 240 and df["timestamp"].iloc[0] == pd.Timestamp(f"2023-{month:02d}-01", tz="UTC")
+        assert fetcher._caches[("BTC", "1h")].size <= 500
+
+
+def test_a_window_inside_an_oversized_span_is_still_served_from_cache(binance, monkeypatch):
+    get_btc_data("1h", lookback_days=30)
+    monkeypatch.setattr(fetcher, "MAX_SERIES_CANDLES", 100)
+    seen = len(binance.requests)
+    get_btc_data("1h", start_date="2024-05-10", end_date="2024-05-12")
+    assert binance.new_requests(seen) == []
+
+
+def test_least_recently_used_series_are_evicted_past_the_budget(binance, monkeypatch):
+    monkeypatch.setattr(fetcher, "MAX_CACHED_CANDLES", 600)
+    get_btc_data("1h", lookback_days=10)      # 240 candles
+    get_btc_data("4h", lookback_days=40)      # 240
+    get_btc_data("1h", lookback_days=10)      # touch 1h: 4h is now the oldest
+    get_btc_data("2h", lookback_days=20)      # 240 -> 720 > 600: evict the least recently used
+    assert set(fetcher._caches) == {("BTC", "1h"), ("BTC", "2h")}
+    assert sum(c.size for c in fetcher._caches.values()) <= 600
+    seen = len(binance.requests)
+    get_btc_data("1h", lookback_days=10)      # survivors are still cached
+    assert binance.new_requests(seen) == []
+
+
+def test_concurrent_requests_for_one_series_fetch_it_once(binance, monkeypatch):
+    """Per-series locks make concurrent misses single-flight: the first fetches, the rest wait."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate = threading.Event()
+    inner = binance.handler
+
+    def slow(request):
+        gate.wait(5)
+        return inner(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(slow))
+    monkeypatch.setattr(fetcher, "_http", lambda: client)
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(get_btc_data, "1h", 10) for _ in range(6)]
+            gate.set()
+            frames = [f.result(timeout=10) for f in futures]
+    finally:
+        client.close()
+    assert len(binance.requests) == 1
+    assert all(len(f) == 240 for f in frames)
+
+
+# ── Unexpected response shapes (Milestone 4A) ────────────────────────────────
+
+def _serve(monkeypatch, handler):
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(fetcher, "_http", lambda: client)
+    return client
+
+
+@pytest.mark.parametrize("body", [
+    "<html><body>502 Bad Gateway</body></html>",        # an error page served with 200
+    '[[1717200000000, "1", "2"',                        # a truncated body
+    '{"code": -1003, "msg": "Too many requests"}',      # an error object instead of candles
+    '[[1717200000000, "1"]]',                           # rows too short to be candles
+])
+def test_an_unreadable_venue_response_is_a_market_data_error(binance, monkeypatch, body):
+    """Regression: these surfaced as ``ValueError`` (JSONDecodeError / numpy parsing), which the
+    API answered with a 400 as if the request were wrong, and which skipped the fallback venue."""
+    _serve(monkeypatch, lambda request: httpx.Response(200, text=body))
+    with pytest.raises(MarketDataError):
+        get_btc_data("1h", lookback_days=10)
+
+
+def test_a_retry_after_date_does_not_abort_the_retry(binance, monkeypatch):
+    """``Retry-After`` may be an HTTP date; parsing it with float() raised mid-retry."""
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"})
+        return binance.handler(request)
+
+    _serve(monkeypatch, handler)
+    assert len(get_btc_data("1h", lookback_days=10)) == 240
+    assert calls["n"] == 2
+
+
+def test_a_transient_unreadable_page_is_retried(binance, monkeypatch):
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, text="<html>") if calls["n"] == 1 else binance.handler(request)
+
+    _serve(monkeypatch, handler)
+    assert len(get_btc_data("1h", lookback_days=10)) == 240

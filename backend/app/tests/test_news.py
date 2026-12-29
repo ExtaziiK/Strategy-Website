@@ -360,3 +360,38 @@ def test_backtest_endpoint_includes_news_series_and_events(fake_market, monkeypa
     assert "news_shock" in body["indicators"]
     assert len(body.get("news_events") or []) >= 1
     assert any("Spot Bitcoin ETF" in ev["title"] for ev in body["news_events"])
+
+
+# ── Bounded caches (Milestone 4A) ────────────────────────────────────────────
+
+def test_historical_slice_cache_is_bounded_and_purges_expired(monkeypatch):
+    """Regression: slices are keyed by date window, so a long-running server kept every window it
+    ever saw (expired entries were never removed) and the cache grew without bound."""
+    clock = {"now": 1000.0}
+    fetched: list[str] = []
+    monkeypatch.setattr(news_fetcher.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(news_fetcher, "_fetch_rss_url",
+                        lambda url, src, hint_coins=(): fetched.append(url) or [])
+    cap = news_fetcher.MAX_HIST_CACHE_ENTRIES
+    for day in range(cap + 50):
+        news_fetcher._fetch_historical_slice("BTC", f"d{day:05d}", f"d{day + 1:05d}")
+    assert len(news_fetcher._hist_cache) == cap                     # LRU cap holds
+
+    clock["now"] += news_fetcher.HIST_CACHE_TTL_SEC + 1            # everything is now stale
+    news_fetcher._fetch_historical_slice("BTC", "fresh", "fresh2")
+    assert len(news_fetcher._hist_cache) == 1                       # expired entries purged
+
+
+def test_historical_slice_cache_still_serves_fresh_hits(monkeypatch):
+    clock = {"now": 50.0}
+    calls: list[str] = []
+    monkeypatch.setattr(news_fetcher.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(news_fetcher, "_fetch_rss_url",
+                        lambda url, src, hint_coins=(): calls.append(url) or [])
+    news_fetcher._fetch_historical_slice("ETH", "2024-01-01", "2024-02-01")
+    clock["now"] += news_fetcher.HIST_CACHE_TTL_SEC - 1
+    news_fetcher._fetch_historical_slice("ETH", "2024-01-01", "2024-02-01")
+    assert len(calls) == 1                                          # an empty result is cached too
+    clock["now"] += 2
+    news_fetcher._fetch_historical_slice("ETH", "2024-01-01", "2024-02-01")
+    assert len(calls) == 2                                          # ...until it expires

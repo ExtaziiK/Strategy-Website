@@ -945,3 +945,14 @@ def test_a_session_token_is_not_a_bot_token(client, secret):
     _, token = wallet_token(client)
     assert client.get("/bots/", headers=auth_header(token)).status_code == 401
     assert client.get("/bots/status", headers=auth_header(token)).json()["authenticated"] is False
+
+
+def test_unknown_kids_cannot_force_a_google_fetch_per_request(client, google):
+    """Regression: every credential naming an unknown ``kid`` re-downloaded Google's keys, so a
+    stream of forged tokens with random kids became one outbound request each."""
+    google_login(client, google)
+    for i in range(5):
+        resp = client.post("/auth/google", json={"credential": google.token(kid=f"forged-{i}")})
+        assert resp.status_code == 401
+    assert google.requests == 2      # the first unknown kid refreshed once; the rest were refused
+    assert google_login(client, google).status_code == 200   # real sign-ins still work
