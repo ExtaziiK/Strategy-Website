@@ -1080,6 +1080,142 @@ def test_hyperliquid_account_snapshot(hl):
     assert snapshot.position.liquidation_price == pytest.approx(40_000.0)
 
 
+class UnifiedInfo(FakeInfo):
+    """A FakeInfo that answers ``userAbstraction`` and ``spotClearinghouseState``.
+
+    ``mode`` is the ``userAbstraction`` answer, or an exception to raise from ``post``.
+    """
+
+    def __init__(self, mode="unifiedAccount", account_value="0.0", withdrawable="0.0",
+                 spot_balances=None):
+        super().__init__()
+        self.mode = mode
+        self.account_value = account_value
+        self.withdrawable = withdrawable
+        self.spot_balances = spot_balances if spot_balances is not None else []
+        self.posts = []
+        self.spot_reads = 0
+
+    def user_state(self, address, dex=""):
+        state = super().user_state(address, dex)
+        state["marginSummary"] = {"accountValue": self.account_value}
+        state["withdrawable"] = self.withdrawable
+        return state
+
+    def post(self, url_path, payload=None):
+        self.posts.append((url_path, payload))
+        if isinstance(self.mode, BaseException):
+            raise self.mode
+        return self.mode
+
+    def spot_user_state(self, address):
+        self.spot_reads += 1
+        return {"balances": self.spot_balances}
+
+
+def unified_broker(monkeypatch, info):
+    monkeypatch.setattr(hyperliquid_client, "Info", lambda *a, **k: info)
+    monkeypatch.setattr(hyperliquid_client, "Exchange", lambda *a, **k: FakeExchange())
+    return HyperliquidBroker("mainnet", TEST_ACCOUNT, TEST_KEY)
+
+
+def test_unified_account_flat_reads_free_spot_usdc(monkeypatch):
+    """A flat Unified Account reports 0 on the perp side; its equity is the spot USDC."""
+    info = UnifiedInfo(spot_balances=[
+        {"coin": "HYPE", "total": "3.5", "hold": "0.0"},
+        {"coin": "USDC", "total": "999.603306", "hold": "0.0"},
+    ])
+    snapshot = unified_broker(monkeypatch, info).get_account_snapshot()
+    assert info.posts == [("/info", {"type": "userAbstraction", "user": TEST_ACCOUNT})]
+    assert snapshot.account_value_usd == pytest.approx(999.603306)
+    assert snapshot.withdrawable_usd == pytest.approx(999.603306)
+    assert round(snapshot.account_value_usd, 2) == 999.60
+    assert snapshot.position is None
+
+
+def test_unified_account_counts_only_the_unheld_spot_usdc(monkeypatch):
+    """Held USDC backs the open position and is already inside the perp accountValue."""
+    info = UnifiedInfo(account_value="210.0", spot_balances=[
+        {"coin": "USDC", "total": "1000.0", "hold": "200.0"}])
+    info.position = {"szi": "0.01", "pnl": "10.0"}
+    snapshot = unified_broker(monkeypatch, info).get_account_snapshot()
+    assert snapshot.withdrawable_usd == pytest.approx(800.0)
+    assert snapshot.account_value_usd == pytest.approx(1010.0)
+    assert snapshot.position.side == "long"
+
+
+@pytest.mark.parametrize("mode", ["unifiedAccount", "UNIFIEDACCOUNT", "portfolioMargin",
+                                  "PortfolioMargin"])
+def test_unified_account_modes_are_case_insensitive(monkeypatch, mode):
+    info = UnifiedInfo(mode=mode, spot_balances=[{"coin": "USDC", "total": "50", "hold": "0"}])
+    assert unified_broker(monkeypatch, info).get_account_snapshot().withdrawable_usd == \
+        pytest.approx(50.0)
+
+
+def test_unified_account_spot_hold_above_total_floors_at_zero(monkeypatch):
+    info = UnifiedInfo(account_value="5.0", withdrawable="1.0", spot_balances=[
+        {"coin": "USDC", "total": "100.0", "hold": "150.0"}])
+    snapshot = unified_broker(monkeypatch, info).get_account_snapshot()
+    assert snapshot.account_value_usd == pytest.approx(5.0)
+    assert snapshot.withdrawable_usd == pytest.approx(1.0)
+
+    # No USDC entry at all also adds nothing.
+    info.spot_balances = [{"coin": "HYPE", "total": "10", "hold": "0"}]
+    assert unified_broker(monkeypatch, info).get_account_snapshot().withdrawable_usd == \
+        pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("mode", ["default", "disabled", "dexAbstraction"])
+def test_standard_account_never_counts_spot_usdc_as_perp_margin(monkeypatch, mode):
+    """Spot USDC that was never moved to perps cannot margin a perp order."""
+    info = UnifiedInfo(mode=mode, account_value="1234.5", withdrawable="1000.0",
+                       spot_balances=[{"coin": "USDC", "total": "999.603306", "hold": "0.0"}])
+    snapshot = unified_broker(monkeypatch, info).get_account_snapshot()
+    assert snapshot.account_value_usd == pytest.approx(1234.5)
+    assert snapshot.withdrawable_usd == pytest.approx(1000.0)
+    assert info.spot_reads == 0
+
+
+def test_account_mode_check_falls_back_to_standard_when_it_fails(monkeypatch):
+    info = UnifiedInfo(mode=RuntimeError("Failed to deserialize the JSON body"),
+                       account_value="1234.5", withdrawable="1000.0",
+                       spot_balances=[{"coin": "USDC", "total": "500", "hold": "0"}])
+    broker = unified_broker(monkeypatch, info)
+    snapshot = broker.get_account_snapshot()
+    assert snapshot.account_value_usd == pytest.approx(1234.5)
+    assert snapshot.withdrawable_usd == pytest.approx(1000.0)
+    assert info.spot_reads == 0
+
+    # A failure is not cached: once the venue answers, the next snapshot picks it up.
+    info.mode = "unifiedAccount"
+    assert broker.get_account_snapshot().withdrawable_usd == pytest.approx(1500.0)
+
+    # A non-string answer is not a mode either.
+    info = UnifiedInfo(mode={"error": "Could not parse JSON"}, account_value="7.0",
+                       spot_balances=[{"coin": "USDC", "total": "500", "hold": "0"}])
+    assert unified_broker(monkeypatch, info).get_account_snapshot().account_value_usd == \
+        pytest.approx(7.0)
+
+
+def test_account_mode_check_without_post_is_a_standard_account(hl):
+    """Mocks and SDKs without ``Info.post`` keep the perp-only numbers."""
+    broker, info, _ = hl
+    assert not hasattr(info, "post")
+    assert broker._is_unified_account() is False
+    snapshot = broker.get_account_snapshot()
+    assert snapshot.account_value_usd == pytest.approx(1234.5)
+    assert snapshot.withdrawable_usd == pytest.approx(1000.0)
+
+
+def test_account_mode_is_cached_per_broker(monkeypatch):
+    info = UnifiedInfo(spot_balances=[{"coin": "USDC", "total": "100", "hold": "0"}])
+    broker = unified_broker(monkeypatch, info)
+    broker.get_account_snapshot()
+    broker.get_account_snapshot()
+    assert len(info.posts) == 1       # one mode check per broker (rebuilt every tick)
+    assert info.spot_reads == 2       # the balance itself is always fresh
+
+
 # ── Bot lifecycle over the API (paper) ───────────────────────────────────────
 
 @pytest.fixture

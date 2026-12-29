@@ -54,6 +54,8 @@ NETWORK_URLS = {
 # automatically ONLY on idempotent reads and SDK client init — never on order placement.
 HL_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 HL_RETRY_DELAYS: tuple[float, ...] = (0.3, 0.8)
+# ``userAbstraction`` answers (lower-cased) whose free collateral lives in spot USDC.
+UNIFIED_ACCOUNT_MODES = frozenset({"unifiedaccount", "portfoliomargin"})
 _HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
@@ -618,6 +620,7 @@ class HyperliquidBroker(ExecutionBroker):
         self._exchange: Exchange | None = None
         self._sz_decimals: int | None = None
         self._max_leverage: float | None = None
+        self._is_unified: bool | None = None
 
     # -- plumbing ---------------------------------------------------------
     def _safe(self, exc: BaseException) -> str:
@@ -735,6 +738,44 @@ class HyperliquidBroker(ExecutionBroker):
     def btc_mid_price(self) -> float:
         return self.mid_price()
 
+    def _is_unified_account(self) -> bool:
+        """Whether the account runs Hyperliquid's Unified Account (or Portfolio Margin) mode.
+
+        In that mode the free USDC collateral stays in ``spotClearinghouseState`` and the perp
+        ``clearinghouseState`` reports ``accountValue``/``withdrawable`` of 0 while flat. Any
+        failure (an SDK without ``post``, an unknown request type, a network error) reads as a
+        standard account, so the perp-only numbers are kept. Only a real answer is cached.
+        """
+        if self._is_unified is not None:
+            return self._is_unified
+        try:
+            post = getattr(self.info(), "post", None)
+            if not callable(post):
+                return False
+            mode = self._retry_read(
+                post, "/info", {"type": "userAbstraction", "user": self.account_address},
+            )
+        except Exception as exc:  # noqa: BLE001 - a missing mode check must not break snapshots
+            log.warning("Could not read the Hyperliquid %s account mode (%s); treating it as a "
+                        "standard account", self.network, self._safe(exc))
+            return False
+        if not isinstance(mode, str):
+            return False
+        self._is_unified = mode.strip().lower() in UNIFIED_ACCOUNT_MODES
+        return self._is_unified
+
+    def _spot_usdc_available(self) -> float:
+        """Free spot USDC (``total - hold``, floored at 0) from ``spotClearinghouseState``."""
+        state = self._call_read("Fetching the spot account state",
+                                self.info().spot_user_state, self.account_address)
+        for entry in (state or {}).get("balances") or []:
+            if entry.get("coin") != "USDC":
+                continue
+            total = float(entry.get("total") or 0.0)
+            hold = float(entry.get("hold") or 0.0)
+            return max(0.0, total - hold)
+        return 0.0
+
     def get_account_snapshot(self) -> AccountSnapshot:
         state = self._call_read("Fetching the account state", self.info().user_state, self.account_address)
         price = self.mid_price()
@@ -759,10 +800,20 @@ class HyperliquidBroker(ExecutionBroker):
                 margin_usd=float(item.get("marginUsed") or 0.0),
             )
             break
+        account_value = float(summary.get("accountValue") or 0.0)
+        withdrawable = float((state or {}).get("withdrawable") or 0.0)
+        if self._is_unified_account():
+            # Unified collateral lives in spot USDC. Only its free part is added: the held part
+            # already backs open positions and is counted in the perp accountValue.
+            spot_avail = self._spot_usdc_available()
+            account_value += spot_avail
+            withdrawable += spot_avail
+        # A standard (split) account keeps the perp numbers: spot USDC that was never
+        # transferred to perps cannot margin a perp order.
         return AccountSnapshot(
             network=self.network,
-            account_value_usd=float(summary.get("accountValue") or 0.0),
-            withdrawable_usd=float((state or {}).get("withdrawable") or 0.0),
+            account_value_usd=account_value,
+            withdrawable_usd=withdrawable,
             btc_mid_price=price,
             position=position,
             coin=self.coin,
