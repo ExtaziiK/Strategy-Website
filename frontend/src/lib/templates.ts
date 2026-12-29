@@ -534,6 +534,36 @@ export const TEMPLATES: Template[] = [
       loss_pause_candles: 18, // three days of 4h candles
     },
   },
+  {
+    key: "ema-8h-drawdown-regime-rpt-ls",
+    name: "8H EMA 105/60 + Drawdown(120) · Risk-per-Trade 8% (L+S, ≤2×) · v7",
+    description:
+      "Lower-drawdown version of the 8H EMA flagship: identical entries and exits, but each trade is sized so its 3× ATR(14) stop costs about 8% of equity, capped at the flagship's 2× (it only ever trades smaller). BTC 2018–2026 with 0.05% slippage + funding: max drawdown 40% vs 64%, Sharpe 1.36 vs 1.14, CAGR 80% vs 84%. Trails the flagship in calm years (2024–26), and is BTC-only: on ETH/SOL/DOGE/XMR drawdowns still reach 60–80%.",
+    config: {
+      ...base,
+      timeframe: "8h",
+      lookback_days: 3650,
+      exchange: "hyperliquid",
+      direction: "both",
+      leverage: 2,
+      buy_rules: [rule("price", ">", "ema_105", undefined, 1)],
+      sell_rules: [rule("price", "<", "ema_105", undefined, 1)],
+      filters: [],
+      short_rules: [rule("price", "<", "ema_60", undefined, 1)],
+      cover_rules: [rule("price", ">", "ema_60", undefined, 1)],
+      short_filters: [rule("drawdown", ">", 30, 120)],
+      stop_loss_pct: 22,
+      breakeven_trigger_pct: 5,
+      breakeven_offset_pct: 2,
+      cooldown_candles: 6,
+      // The 3× ATR stop is the tightest initial stop, so it is what risk-per-trade sizes against.
+      stop_loss_atr: 3,
+      trailing_stop_atr_period: 14,
+      sizing_mode: "risk_per_trade",
+      risk_per_trade_pct: 8,
+      position_size_pct: 100, // the cap (2× notional) risk-per-trade sizing scales down from
+    },
+  },
 ];
 
 export function findTemplate(key: string | null | undefined): Template | undefined {
